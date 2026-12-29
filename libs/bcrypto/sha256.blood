@@ -1,0 +1,236 @@
+/// Pure Blood FIPS 180-4 SHA-256 streaming hasher and one-shot digest helpers.
+namespace bcrypto
+
+// blood-polyfill(0.0.26): audited_local_sha256_hmac -> evaluate graduation when std.crypto completes security audit
+
+priv const SHA256_K: [u32; 64] = [
+    0x428a_2f98u32, 0x7137_4491u32, 0xb5c0_fbcfu32, 0xe9b5_dba5u32,
+    0x3956_c25bu32, 0x59f1_11f1u32, 0x923f_82a4u32, 0xab1c_5ed5u32,
+    0xd807_aa98u32, 0x1283_5b01u32, 0x2431_85beu32, 0x550c_7dc3u32,
+    0x72be_5d74u32, 0x80de_b1feu32, 0x9bdc_06a7u32, 0xc19b_f174u32,
+    0xe49b_69c1u32, 0xefbe_4786u32, 0x0fc1_9dc6u32, 0x240c_a1ccu32,
+    0x2de9_2c6fu32, 0x4a74_84aau32, 0x5cb0_a9dcu32, 0x76f9_88dau32,
+    0x983e_5152u32, 0xa831_c66du32, 0xb003_27c8u32, 0xbf59_7fc7u32,
+    0xc6e0_0bf3u32, 0xd5a7_9147u32, 0x06ca_6351u32, 0x1429_2967u32,
+    0x27b7_0a85u32, 0x2e1b_2138u32, 0x4d2c_6dfcu32, 0x5338_0d13u32,
+    0x650a_7354u32, 0x766a_0abbu32, 0x81c2_c92eu32, 0x9272_2c85u32,
+    0xa2bf_e8a1u32, 0xa81a_664bu32, 0xc24b_8b70u32, 0xc76c_51a3u32,
+    0xd192_e819u32, 0xd699_0624u32, 0xf40e_3585u32, 0x106a_a070u32,
+    0x19a4_c116u32, 0x1e37_6c08u32, 0x2748_774cu32, 0x34b0_bcb5u32,
+    0x391c_0cb3u32, 0x4ed8_aa4au32, 0x5b9c_ca4fu32, 0x682e_6ff3u32,
+    0x748f_82eeu32, 0x78a5_636fu32, 0x84c8_7814u32, 0x8cc7_0208u32,
+    0x90be_fffau32, 0xa450_6cebu32, 0xbef9_a3f7u32, 0xc671_78f2u32,
+]
+
+priv const SHA256_H0: [u32; 8] = [
+    0x6a09_e667u32, 0xbb67_ae85u32, 0x3c6e_f372u32, 0xa54f_f53au32,
+    0x510e_527fu32, 0x9b05_688cu32, 0x1f83_d9abu32, 0x5be0_cd19u32,
+]
+
+/// Streaming FIPS 180-4 SHA-256 hasher.
+pub struct Sha256 {
+    priv state: [u32; 8],
+    priv buffer: [u8; 64],
+    priv buffer_len: u64,
+    priv total_len: u64,
+}
+
+/// Creates a new SHA-256 hasher initialized with FIPS 180-4 IV constants.
+pub fn Sha256.new() -> Sha256 {
+    Sha256 {
+        state: SHA256_H0,
+        buffer: [0u8; 64],
+        buffer_len: 0u64,
+        total_len: 0u64,
+    }
+}
+
+/// Feeds `data` bytes into the streaming SHA-256 hasher.
+pub fn Sha256.update(mut h: Sha256, data: [u8]) {
+    let n = data.len()
+    h.total_len = h.total_len.wrapping_add(n)
+    let pos: u64 = 0u64
+
+    if h.buffer_len > 0u64 {
+        let needed = 64u64 - h.buffer_len
+        if n < needed {
+            for i in 0..n {
+                h.buffer[h.buffer_len + i] = data[i]
+            }
+            h.buffer_len += n
+            return
+        }
+        for i in 0..needed {
+            h.buffer[h.buffer_len + i] = data[i]
+        }
+        let block = h.buffer
+        sha256_compress(mut h.state, block)
+        h.buffer_len = 0u64
+        pos = needed
+    }
+
+    while n - pos >= 64u64 {
+        let block: [u8; 64] = [0u8; 64]
+        for i in 0..64u64 {
+            block[i] = data[pos + i]
+        }
+        sha256_compress(mut h.state, block)
+        pos += 64u64
+    }
+
+    let rem = n - pos
+    if rem > 0u64 {
+        for i in 0..rem {
+            h.buffer[i] = data[pos + i]
+        }
+        h.buffer_len = rem
+    }
+}
+
+/// Feeds UTF-8 string bytes into the streaming SHA-256 hasher.
+pub fn Sha256.update_str(mut h: Sha256, text: str) {
+    let raw: [u8] = text
+    h.update(raw)
+}
+
+/// Consumes the hasher and returns the 32-byte FIPS 180-4 SHA-256 digest.
+pub fn Sha256.finalize(move h: Sha256) -> [u8; 32] {
+    let bit_len = h.total_len.wrapping_mul(8u64)
+    h.buffer[h.buffer_len] = 0x80u8
+    h.buffer_len += 1u64
+
+    if h.buffer_len > 56u64 {
+        for i in h.buffer_len..64u64 {
+            h.buffer[i] = 0u8
+        }
+        let block = h.buffer
+        sha256_compress(mut h.state, block)
+        h.buffer_len = 0u64
+    }
+
+    for i in h.buffer_len..56u64 {
+        h.buffer[i] = 0u8
+    }
+    h.buffer[56] = ((bit_len >> 56u64) & 0xffu64).to_u8()
+    h.buffer[57] = ((bit_len >> 48u64) & 0xffu64).to_u8()
+    h.buffer[58] = ((bit_len >> 40u64) & 0xffu64).to_u8()
+    h.buffer[59] = ((bit_len >> 32u64) & 0xffu64).to_u8()
+    h.buffer[60] = ((bit_len >> 24u64) & 0xffu64).to_u8()
+    h.buffer[61] = ((bit_len >> 16u64) & 0xffu64).to_u8()
+    h.buffer[62] = ((bit_len >> 8u64) & 0xffu64).to_u8()
+    h.buffer[63] = (bit_len & 0xffu64).to_u8()
+
+    let final_block = h.buffer
+    sha256_compress(mut h.state, final_block)
+
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 {
+        let w = h.state[i]
+        out[i * 4u64] = ((w >> 24u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 1u64] = ((w >> 16u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 2u64] = ((w >> 8u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 3u64] = (w & 0xffu32).to_u8()
+    }
+    out
+}
+
+/// Consumes the hasher and returns the lowercase 64-character hex SHA-256 digest.
+pub fn Sha256.finalize_hex(move h: Sha256) -> str {
+    let digest = Sha256.finalize(move h)
+    bytes_to_hex(digest)
+}
+
+@overflow(wrap)
+priv fn sha256_compress(mut state: [u32; 8], block: [u8; 64]) {
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0..16u64 {
+        let j = i * 4u64
+        w[i] = (block[j].to_u32() << 24u32) |
+            (block[j + 1u64].to_u32() << 16u32) |
+            (block[j + 2u64].to_u32() << 8u32) |
+            block[j + 3u64].to_u32()
+    }
+    for i in 16..64u64 {
+        let w15 = w[i - 15u64]
+        let s0 = w15.rotate_right(7u32) ^ w15.rotate_right(18u32) ^ (w15 >> 3u32)
+        let w2 = w[i - 2u64]
+        let s1 = w2.rotate_right(17u32) ^ w2.rotate_right(19u32) ^ (w2 >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+    }
+
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    let e = state[4]
+    let f = state[5]
+    let g = state[6]
+    let hh = state[7]
+
+    for i in 0..64u64 {
+        let s1 = e.rotate_right(6u32) ^ e.rotate_right(11u32) ^ e.rotate_right(25u32)
+        let ch = (e & f) ^ ((~e) & g)
+        let temp1 = hh + s1 + ch + SHA256_K[i] + w[i]
+        let s0 = a.rotate_right(2u32) ^ a.rotate_right(13u32) ^ a.rotate_right(22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = s0 + maj
+
+        hh = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+    }
+
+    state[0] = state[0] + a
+    state[1] = state[1] + b
+    state[2] = state[2] + c
+    state[3] = state[3] + d
+    state[4] = state[4] + e
+    state[5] = state[5] + f
+    state[6] = state[6] + g
+    state[7] = state[7] + hh
+}
+
+/// Computes the raw 32-byte SHA-256 digest of `data`.
+pub fn sha256_bytes(data: [u8]) -> [u8; 32] {
+    let h = Sha256.new()
+    h.update(data)
+    Sha256.finalize(move h)
+}
+
+/// Computes the lowercase 64-character hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = sha256_bytes(data)
+    bytes_to_hex(digest)
+}
+
+/// Computes the lowercase 64-character hex SHA-256 digest of UTF-8 `text`.
+pub fn sha256_text(text: str) -> str {
+    let raw: [u8] = text
+    sha256_hex(raw)
+}
+
+/// Formats `bytes` as a lowercase hexadecimal string.
+pub fn bytes_to_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+/// Returns `true` iff `value` is a 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_valid_sha256_hex(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    let raw: [u8] = value
+    for i in 0..64u64 {
+        let b = raw[i]
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}

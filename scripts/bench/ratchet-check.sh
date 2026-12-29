@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Permanent binary-size ratchet and fast adversarial smoke gate (<5s) for all 22 busyblood binaries.
+# Permanent binary-size ratchet and fast adversarial smoke gate (<5s) for all 24 busyblood binaries.
 # Portable POSIX sh; self-contained temp fixtures via mktemp -d.
 # Usage: sh scripts/bench/ratchet-check.sh [BIN_DIR]
 
@@ -14,7 +14,7 @@ if [ ! -d "$BIN_DIR_ARG" ]; then
 fi
 BIN_DIR=$(CDPATH='' cd -- "$BIN_DIR_ARG" && pwd)
 
-ALL_TOOLS="blog bmap byq bgit bpdf bgguf bxml bparq bmermaid bimg bdiff bsql bbin benv bdoc barc bjsonl bpty bdeps bwatch bslot busyblood"
+ALL_TOOLS="blog bmap byq bgit bpdf bgguf bxml bparq bmermaid bimg bdiff bsql bbin benv bdoc barc bjsonl bpty bdeps bwatch bslot bpoly bmcp busyblood"
 
 TMP_ROOT=$(mktemp -d)
 export BSLOT_CACHE_DIR="$TMP_ROOT/bslot-cache"
@@ -64,7 +64,7 @@ require("node:fs").writeFileSync(process.argv[2], Buffer.concat([hdr, Buffer.all
 T_START=$(now_ms)
 
 # ---------------------------------------------------------------------------
-# 1. Presence, executability, and binary size ratchet ceilings (all 21 tools)
+# 1. Presence, executability, and binary size ratchet ceilings (all 24 binaries)
 # ---------------------------------------------------------------------------
 check_bin_size() {
     tool="$1"; max_bytes="$2"; bin_path="$BIN_DIR/$tool"
@@ -105,6 +105,8 @@ check_bin_size bpty      1700000
 check_bin_size bdeps     1200000
 check_bin_size bwatch    780000
 check_bin_size bslot     1100000
+check_bin_size bpoly     1350000
+check_bin_size bmcp      8200000
 check_bin_size busyblood 350000
 
 if [ "$FAIL" -ne 0 ]; then
@@ -259,8 +261,20 @@ case "$bdeps_cyc_out" in *'"cyclic":true'*'"cycle_count":1'*) [ "$bdeps_cyc_rc" 
 [ "$bw_miss_rc" -eq 2 ] && ok || fail "bwatch_missing" "expected rc=2, got $bw_miss_rc"
 case "$bw_to_out" in *'"timed_out":true'*) [ "$bw_to_rc" -eq 124 ] && ok || fail "bwatch_timeout" "rc=$bw_to_rc" ;; *) fail "bwatch_timeout" "$bw_to_out" ;; esac
 
+# 2k. v0.3.0 adversarial smoke checks: bpoly untagged --strict & caps, bmcp --list-tools & invalid --max-bytes
+POLY_DIR="$TMP_ROOT/poly_smoke"; mkdir -p "$POLY_DIR"
+printf '/// smoke\nnamespace smoke\n// TODO(blood 0.0.26): untagged shim\npub fn f() -> u64 { 1 }\n' > "$POLY_DIR/smoke.blood"
+set +e
+bpoly_scan_out=$(run_bounded "$BIN_DIR/bpoly" scan "$POLY_DIR" --toolchain 0.0.26 --strict --json 2>/dev/null); bpoly_scan_rc=$?
+bmcp_list_out=$(run_bounded "$BIN_DIR/bmcp" --list-tools --json 2>/dev/null); bmcp_list_rc=$?
+run_bounded "$BIN_DIR/bmcp" --max-bytes 0 --json >/dev/null 2>&1; bmcp_bad_rc=$?
+set -e
+case "$bpoly_scan_out" in *'"schema_version":"bpoly.scan.v1"'*'"untagged":['*) [ "$bpoly_scan_rc" -eq 1 ] && ok || fail "bpoly_scan_strict" "rc=$bpoly_scan_rc" ;; *) fail "bpoly_scan_strict" "$bpoly_scan_out" ;; esac
+case "$bmcp_list_out" in *'"bgit_snap"'*'"bpoly_caps"'*) [ "$bmcp_list_rc" -eq 0 ] && ok || fail "bmcp_list_tools" "rc=$bmcp_list_rc" ;; *) fail "bmcp_list_tools" "$bmcp_list_out" ;; esac
+[ "$bmcp_bad_rc" -eq 2 ] && ok || fail "bmcp_max_bytes_zero" "expected rc=2, got $bmcp_bad_rc"
+
 # ---------------------------------------------------------------------------
-# 3. All 21 tools: --version --json, --help, -- --help, --json=false|true|xyz, empty & garbage
+# 3. All 24 binaries: --version --json, --help, -- --help, --json=false|true|xyz, empty & garbage
 # ---------------------------------------------------------------------------
 GARBAGE_FILE="$TMP_ROOT/garbage.bin"; dd if=/dev/urandom of="$GARBAGE_FILE" bs=4096 count=1 2>/dev/null
 SAMPLE_YML="$TMP_ROOT/simple.yml"; printf 'a: 1\n' > "$SAMPLE_YML"
@@ -330,6 +344,8 @@ for tool in $ALL_TOOLS; do
             [ "$bw_jx" -eq 2 ] && ok || fail "bwatch_json_xyz" "expected rc=2, got $bw_jx"
             ;;
         bslot)     check_json_contract "$tool" "$BIN_DIR/bslot" status ;;
+        bpoly)     check_json_contract "$tool" "$BIN_DIR/bpoly" scan "$WATCH_DIR" ;;
+        bmcp)      check_json_contract "$tool" "$BIN_DIR/bmcp" --list-tools ;;
         busyblood) check_json_contract "$tool" "$BIN_DIR/busyblood" --list ;;
     esac
 
@@ -361,6 +377,8 @@ for tool in $ALL_TOOLS; do
                 else fail "${tool}_${kind}" "unexpected rc=$bw_rc"; fi
                 ;;
             bslot)     check_no_crash "${tool}_${kind}" "$BIN_DIR/bslot" run --no-cgroup -- "$fpath" ;;
+            bpoly)     check_no_crash "${tool}_${kind}" "$BIN_DIR/bpoly" scan "$fpath" ;;
+            bmcp)      check_no_crash "${tool}_${kind}" "$BIN_DIR/bmcp" --root "$fpath" ;;
             busyblood) check_no_crash "${tool}_${kind}" "$BIN_DIR/busyblood" for "$fpath" ;;
         esac
     done
@@ -369,7 +387,7 @@ if bun -e 'const fs=require("fs"); for (const ln of fs.readFileSync(process.argv
 
 ELAPSED_MS=$(( $(now_ms) - T_START ))
 if [ "$FAIL" -eq 0 ]; then
-    echo "Ratchet gate summary: PASS=$PASS FAIL=0 elapsed=${ELAPSED_MS}ms (22 bins, byq_mergebomb=${mb_ms}ms)"
+    echo "Ratchet gate summary: PASS=$PASS FAIL=0 elapsed=${ELAPSED_MS}ms (24 bins, byq_mergebomb=${mb_ms}ms)"
     exit 0
 else
     echo "Ratchet gate summary: FAIL ($FAIL failure(s), elapsed=${ELAPSED_MS}ms)" >&2

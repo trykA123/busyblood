@@ -1,0 +1,113 @@
+/// CLI entry point for `bmcp`: read-only capability-confined pure-Blood MCP stdio server.
+namespace bmcp
+
+priv struct CliConfig {
+    priv root: Option<str>
+    priv max_bytes: u64
+    priv list_tools: bool
+    priv as_json: bool
+    priv help: bool
+}
+
+priv fn help_text() -> str {
+    "bmcp - read-only capability-confined pure-Blood MCP JSON-RPC 2.0 stdio server\n\n"
+        .concat("Usage:\n")
+        .concat("  bmcp [--root <DIR>] [--max-bytes <N>]\n")
+        .concat("  bmcp --list-tools [--json]\n")
+        .concat("  bmcp --version [--json]\n\n")
+        .concat("Options:\n")
+        .concat("  --root <DIR>       Confine all file/repo paths strictly inside <DIR>\n")
+        .concat("  --max-bytes <N>    Max tool output bytes (default 32768, clamped <= 262144)\n")
+        .concat("  --list-tools       Print the 7 MCP tools and schemas without starting stdio\n")
+        .concat("  --json             Emit JSON for --list-tools or --version\n")
+        .concat("  -V, --version      Print version info\n")
+        .concat("  -h, --help         Show this help\n\n")
+        .concat("Capabilities: [.Env, .Fs, .Stdio, .Clock, .Random, .Scheduler] (zero .Net, zero .Process, zero FFI block)\n")
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
+    let cur = bcore.ArgCursor.new(args)
+    let root: Option<str> = .None
+    let max_bytes: u64 = DEFAULT_MAX_OUTPUT_BYTES
+    let list_tools = false
+    let as_json = false
+    let help = false
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline)?
+                    help = true
+                } else if name == "--root" {
+                    let v = cur.take_value("--root", move inline)?
+                    root = .Some(move v)
+                } else if name == "--max-bytes" {
+                    let n = cur.take_u64("--max-bytes", move inline)?
+                    if n == 0 {
+                        fail bcore.FlagError { msg: "--max-bytes must be >= 1" }
+                    }
+                    max_bytes = if n > HARD_MAX_OUTPUT_BYTES { HARD_MAX_OUTPUT_BYTES } else { n }
+                } else if name == "--list-tools" {
+                    list_tools = bcore.parse_bool_flag("--list-tools", move inline)?
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline)?
+                } else {
+                    fail bcore.FlagError { msg: "unknown flag: ${name}" }
+                }
+            },
+            .Pos { value, .. } => {
+                fail bcore.FlagError { msg: "unexpected positional argument: ${value}" }
+            },
+        }
+    }
+    CliConfig { root, max_bytes, list_tools, as_json, help }
+}
+
+/// Runs `bmcp` CLI with explicit `args` (excluding argv[0]) and host architecture label `arch`.
+pub fn run_cli_with_arch(
+    args: Vec<str>,
+    arch: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bmcp", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bmcp", bcore.format_version_output("bmcp", bcore.TOOLKIT_VERSION, arch, vjson))
+    }
+
+    let cfg = parse_cli(args) catch {
+        e => return bio.emit_cli_error("bmcp", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if cfg.help {
+        return bio.write_stdout("bmcp", help_text())
+    }
+    if cfg.list_tools {
+        return bio.write_stdout("bmcp", format_tools_cli(cfg.as_json))
+    }
+
+    let guard = RootGuard.from_opt(cfg.root) catch {
+        e => return bio.emit_cli_error("bmcp", cfg.as_json, e.code, e.message, .None, 1u8),
+    }
+    let sip_key = bseed.random_sip_key() catch {
+        e => return bio.emit_cli_error("bmcp", cfg.as_json, "random_error", bseed.format_random_error(e), .None, 1u8),
+    }
+    let srv = ServerConfig { guard, max_bytes: cfg.max_bytes, sip_key }
+    run_stdio_server(srv, MAX_RPC_MSG_BYTES)
+}
+
+/// Process entrypoint providing narrow explicit layers (zero `.Net`, zero `.Process`, zero ambient host bundle).
+pub fn main() -> u8 {
+    let arch = bcore.cpu_arch_name(std.os.host_arch_raw())
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+    } {
+        run_cli_with_arch(std.os.args(), arch)
+    }
+}

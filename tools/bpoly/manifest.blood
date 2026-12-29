@@ -1,0 +1,411 @@
+/// Pure Blood manifest parser for `workspace.blood`, `package.blood`, and `package.lock`.
+namespace bpoly
+
+/// Parsed dependency declaration inside `deps` or `test_deps` of a `package.blood` manifest.
+@derive(Eq, Show)
+pub struct DepSpec {
+    pub name: str
+    pub source_kind: str
+    pub path: str
+    pub git_url: str
+    pub git_rev: str
+    pub git_tag: str
+    pub git_branch: str
+    pub caps: Vec<str>
+    pub has_caps: bool
+    pub caps_count: u64
+    pub allow_ffi: bool
+    pub is_test_dep: bool
+}
+
+/// Parsed top-level `Package { ... }` manifest.
+@derive(Eq, Show)
+pub struct PackageManifest {
+    pub rel_path: str
+    pub name: str
+    pub version: str
+    pub toolchain: Option<str>
+    pub is_lib: bool
+    pub caps: Vec<str>
+    pub has_caps: bool
+    pub caps_count: u64
+    pub test_caps: Vec<str>
+    pub test_caps_count: u64
+    pub has_ffi: bool
+    pub ffi_nonempty: bool
+    pub deps_count: u64
+    pub deps: Vec<DepSpec>
+    pub test_deps: Vec<DepSpec>
+    pub parse_error: Option<str>
+}
+
+/// Parsed top-level `Workspace { ... }` manifest.
+@derive(Eq, Show)
+pub struct WorkspaceManifest {
+    pub rel_path: str
+    pub toolchain: Option<str>
+    pub members: Vec<str>
+    pub grants: Vec<str>
+    pub has_grants: bool
+    pub parse_error: Option<str>
+}
+
+priv fn parse_dep_source(dep_inner: str) -> (str, str, str, str, str, str) {
+    let positions = find_top_level_fields(dep_inner, "source")
+    if positions.is_empty() {
+        return ("bare", "", "", "", "", "")
+    }
+    let b: [u8] = dep_inner
+    let p = positions[0]
+    if p >= b.len() || b[p] != '.' {
+        return ("other", "", "", "", "", "")
+    }
+    let j = p + 1
+    while j < b.len() && blex.is_ident_b(b[j]) {
+        j += 1
+    }
+    let kind = dep_inner[(p + 1)..j].clone()
+    if kind == "Blood" {
+        return ("Blood", "", "", "", "", "")
+    }
+    let open_pos = skip_ws(b, j)
+    if open_pos >= b.len() || b[open_pos] != '{' {
+        return (move kind, "", "", "", "", "")
+    }
+    let .Some((lo, hi)) = extract_balanced(b, open_pos, '{', '}') else {
+        return (move kind, "", "", "", "", "")
+    }
+    let body = dep_inner[lo..hi].clone()
+    let path = read_first_string_field(body, "path") ?? ""
+    let url = read_first_string_field(body, "url") ?? ""
+    let rev = read_first_string_field(body, "rev") ?? ""
+    let tag = read_first_string_field(body, "tag") ?? ""
+    let branch = read_first_string_field(body, "branch") ?? ""
+    (move kind, move path, move url, move rev, move tag, move branch)
+}
+
+priv fn parse_deps_from_list(list_inner: str, is_test_dep: bool) -> (Vec<DepSpec>, Option<str>) {
+    let blocks = find_named_blocks(list_inner, "Dep")
+    let out: Vec<DepSpec> = Vec.with_capacity(blocks.len())
+    for idx in 0..blocks.len() {
+        let .Some(body) = blocks[idx].clone() else {
+            return (move out, .Some("unbalanced Dep #${idx + 1} block"))
+        }
+        let name = read_first_string_field(body, "name") ?? ""
+        let (source_kind, path, git_url, git_rev, git_tag, git_branch) = parse_dep_source(body)
+        let cap_lists = read_list_fields(body, "caps")
+        let caps: Vec<str> = if !cap_lists.is_empty() {
+            match cap_lists[0].clone() {
+                .Some(ci) => parse_cap_list(ci),
+                .None => [],
+            }
+        } else {
+            []
+        }
+        let allow_ffi = read_bool_field(body, "allow_ffi")
+        out.push(DepSpec {
+            name,
+            source_kind,
+            path,
+            git_url,
+            git_rev,
+            git_tag,
+            git_branch,
+            caps,
+            has_caps: !cap_lists.is_empty(),
+            caps_count: cap_lists.len(),
+            allow_ffi,
+            is_test_dep,
+        })
+    }
+    (move out, .None)
+}
+
+priv fn inspect_ffi_fields(inner: str) -> (bool, bool) {
+    let ffi_positions = find_top_level_fields(inner, "ffi")
+    let has_ffi = !ffi_positions.is_empty()
+    let ffi_nonempty = false
+    let ib: [u8] = inner
+    for fp in ffi_positions {
+        let j = fp
+        while j < ib.len() && blex.is_ident_b(ib[j]) {
+            j += 1
+        }
+        let open_pos = skip_ws(ib, j)
+        if open_pos < ib.len() && ib[open_pos] == '{' {
+            match extract_balanced(ib, open_pos, '{', '}') {
+                .Some((lo, hi)) => {
+                    if !inner[lo..hi].trim().is_empty() {
+                        ffi_nonempty = true
+                    }
+                },
+                .None => {
+                    ffi_nonempty = true
+                },
+            }
+        } else {
+            ffi_nonempty = true
+        }
+    }
+    (has_ffi, ffi_nonempty)
+}
+
+priv fn empty_package_error(rel_path: str, is_lib: bool, msg: str) -> PackageManifest {
+    PackageManifest {
+        rel_path: rel_path.clone(),
+        name: "",
+        version: "",
+        toolchain: .None,
+        is_lib,
+        caps: [],
+        has_caps: false,
+        caps_count: 0,
+        test_caps: [],
+        test_caps_count: 0,
+        has_ffi: false,
+        ffi_nonempty: false,
+        deps_count: 0,
+        deps: [],
+        test_deps: [],
+        parse_error: .Some(msg.clone()),
+    }
+}
+
+/// Returns `true` if `rel_path` refers to a manifest or file under `libs/` or `libs-ui/`.
+pub fn is_library_manifest_path(rel_path: str) -> bool {
+    rel_path.starts_with("libs/")
+        || rel_path.starts_with("libs-ui/")
+        || rel_path.contains("/libs/")
+        || rel_path.contains("/libs-ui/")
+}
+
+/// Parses a `workspace.blood` manifest text into `WorkspaceManifest`.
+pub fn parse_workspace_manifest(rel_path: str, src: str) -> WorkspaceManifest {
+    let cleaned = blex.strip_comments(src, "blood")
+    let blocks = find_named_blocks(cleaned, "Workspace")
+    if blocks.len() != 1 {
+        return WorkspaceManifest {
+            rel_path: rel_path.clone(),
+            toolchain: .None,
+            members: [],
+            grants: [],
+            has_grants: false,
+            parse_error: .Some("expected exactly one top-level Workspace { ... } block"),
+        }
+    }
+    let .Some(inner) = blocks[0].clone() else {
+        return WorkspaceManifest {
+            rel_path: rel_path.clone(),
+            toolchain: .None,
+            members: [],
+            grants: [],
+            has_grants: false,
+            parse_error: .Some("unbalanced Workspace { ... } block"),
+        }
+    }
+    let toolchain = read_first_string_field(inner, "toolchain")
+    let member_lists = read_list_fields(inner, "members")
+    let members: Vec<str> = if !member_lists.is_empty() {
+        match member_lists[0].clone() {
+            .Some(mi) => parse_string_list(mi),
+            .None => [],
+        }
+    } else {
+        []
+    }
+    let grant_lists = read_list_fields(inner, "grants")
+    let grants: Vec<str> = if !grant_lists.is_empty() {
+        match grant_lists[0].clone() {
+            .Some(gi) => parse_cap_list(gi),
+            .None => [],
+        }
+    } else {
+        []
+    }
+    WorkspaceManifest {
+        rel_path: rel_path.clone(),
+        toolchain,
+        members,
+        grants,
+        has_grants: !grant_lists.is_empty(),
+        parse_error: .None,
+    }
+}
+
+/// Parses a `package.blood` manifest text into `PackageManifest`.
+pub fn parse_package_manifest(rel_path: str, src: str) -> PackageManifest {
+    let cleaned = blex.strip_comments(src, "blood")
+    let is_lib = is_library_manifest_path(rel_path)
+    let blocks = find_named_blocks(cleaned, "Package")
+    if blocks.len() != 1 {
+        return empty_package_error(rel_path, is_lib, "expected exactly one top-level Package { ... } block")
+    }
+    let .Some(inner) = blocks[0].clone() else {
+        return empty_package_error(rel_path, is_lib, "unbalanced Package { ... } block")
+    }
+    let name = read_first_string_field(inner, "name") ?? ""
+    let version = read_first_string_field(inner, "version") ?? ""
+    let toolchain = read_first_string_field(inner, "toolchain")
+    let cap_lists = read_list_fields(inner, "caps")
+    let caps: Vec<str> = if !cap_lists.is_empty() {
+        match cap_lists[0].clone() {
+            .Some(ci) => parse_cap_list(ci),
+            .None => [],
+        }
+    } else {
+        []
+    }
+    let test_cap_lists = read_list_fields(inner, "test_caps")
+    let test_caps: Vec<str> = if !test_cap_lists.is_empty() {
+        match test_cap_lists[0].clone() {
+            .Some(ci) => parse_cap_list(ci),
+            .None => [],
+        }
+    } else {
+        []
+    }
+    let (has_ffi, ffi_nonempty) = inspect_ffi_fields(inner)
+
+    let parse_err: Option<str> = .None
+    let dep_lists = read_list_fields(inner, "deps")
+    let deps: Vec<DepSpec> = []
+    if !dep_lists.is_empty() {
+        match dep_lists[0].clone() {
+            .Some(dl) => {
+                let (parsed, err) = parse_deps_from_list(dl, false)
+                deps = move parsed
+                if err is .Some(m) {
+                    parse_err = .Some(move m)
+                }
+            },
+            .None => {
+                parse_err = .Some("unbalanced deps: [...] list")
+            },
+        }
+    }
+    let test_dep_lists = read_list_fields(inner, "test_deps")
+    let test_deps: Vec<DepSpec> = []
+    if !test_dep_lists.is_empty() {
+        match test_dep_lists[0].clone() {
+            .Some(tdl) => {
+                let (parsed, err) = parse_deps_from_list(tdl, true)
+                test_deps = move parsed
+                if parse_err.is_none() && err is .Some(m) {
+                    parse_err = .Some(move m)
+                }
+            },
+            .None => {
+                if parse_err.is_none() {
+                    parse_err = .Some("unbalanced test_deps: [...] list")
+                }
+            },
+        }
+    }
+    PackageManifest {
+        rel_path: rel_path.clone(),
+        name,
+        version,
+        toolchain,
+        is_lib,
+        caps,
+        has_caps: !cap_lists.is_empty(),
+        caps_count: cap_lists.len(),
+        test_caps,
+        test_caps_count: test_cap_lists.len(),
+        has_ffi,
+        ffi_nonempty,
+        deps_count: dep_lists.len(),
+        deps,
+        test_deps,
+        parse_error: parse_err,
+    }
+}
+
+/// Parses `LockedDep { name: "...", caps: [...] }` ceilings from a `package.lock` file.
+pub fn parse_lock_caps(src: str) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    let cleaned = blex.strip_comments(src, "blood")
+    let lock_blocks = find_named_blocks(cleaned, "Lock")
+    let search_src = if !lock_blocks.is_empty() {
+        match lock_blocks[0].clone() {
+            .Some(body) => {
+                let lists = read_list_fields(body, "deps")
+                if !lists.is_empty() {
+                    lists[0].clone() ?? body
+                } else {
+                    body
+                }
+            },
+            .None => cleaned,
+        }
+    } else {
+        cleaned
+    }
+    let deps = find_named_blocks(search_src, "LockedDep")
+    for blk in deps {
+        let .Some(inner) = blk else { continue }
+        let .Some(name) = read_first_string_field(inner, "name") else { continue }
+        let cap_lists = read_list_fields(inner, "caps")
+        let caps: Vec<str> = if !cap_lists.is_empty() {
+            match cap_lists[0].clone() {
+                .Some(ci) => parse_cap_list(ci),
+                .None => [],
+            }
+        } else {
+            []
+        }
+        out.insert(move name, move caps)
+    }
+    out
+}
+
+/// Parses any `Dep { ... }` blocks inside a `workspace.blood` manifest (if present).
+pub fn parse_workspace_deps(src: str) -> Vec<DepSpec> {
+    let cleaned = blex.strip_comments(src, "blood")
+    let blocks = find_named_blocks(cleaned, "Workspace")
+    if blocks.len() != 1 {
+        return []
+    }
+    let .Some(inner) = blocks[0].clone() else {
+        return []
+    }
+    let dep_lists = read_list_fields(inner, "deps")
+    if dep_lists.is_empty() {
+        return []
+    }
+    match dep_lists[0].clone() {
+        .Some(dl) => {
+            let (parsed, _) = parse_deps_from_list(dl, false)
+            parsed
+        },
+        .None => [],
+    }
+}
+
+/// Detects the active Blood toolchain for `root` from `workspace.blood` or `package.blood`,
+/// falling back to `bcore.BLOOD_TOOLCHAIN_VERSION`.
+pub fn detect_root_toolchain(root: str) -> str needs { std.sys.Fs } {
+    let ws_path = std.path.join(root, "workspace.blood")
+    if bwalk.path_exists_safe(ws_path) {
+        if read_text_checked(ws_path, MAX_BLOOD_FILE_BYTES) is .Ok { text } {
+            let ws = parse_workspace_manifest("workspace.blood", text)
+            if ws.toolchain is .Some(tc) {
+                if !tc.is_empty() {
+                    return tc
+                }
+            }
+        }
+    }
+    let pkg_path = std.path.join(root, "package.blood")
+    if bwalk.path_exists_safe(pkg_path) {
+        if read_text_checked(pkg_path, MAX_BLOOD_FILE_BYTES) is .Ok { text } {
+            let pkg = parse_package_manifest("package.blood", text)
+            if pkg.toolchain is .Some(tc) {
+                if !tc.is_empty() {
+                    return tc
+                }
+            }
+        }
+    }
+    bcore.BLOOD_TOOLCHAIN_VERSION
+}

@@ -1,0 +1,7 @@
+/// bcrypto: pure Blood FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, constant-time equality, and SplitMix64/Xoshiro256** PRNGs.
+Package {
+    name: "bcrypto"
+    src: "."
+    caps: []
+    test_caps: []
+}

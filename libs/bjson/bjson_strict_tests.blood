@@ -1,0 +1,301 @@
+/// Comprehensive unit and Rust/Python parity tests for `libs/bjson` strict RFC 8259 parser
+/// and canonical ASCII-safe JSON emitter.
+namespace bjson
+
+test "parse_strict accepts valid RFC 8259 primitives, escapes, surrogates, and nested structures" {
+    let lim = ParseLimits.default()
+    assert parse_strict("null", lim)? is .Null
+    assert parse_strict(" true ", lim)? is .Bool(true)
+    assert parse_strict("\t\r\nfalse\n", lim)? is .Bool(false)
+
+    let n0 = parse_strict("-0", lim)?
+    assert n0 is .Int(0)
+    let n1 = parse_strict("-42", lim)?
+    assert n1 is .Int(-42)
+    let f1 = parse_strict("1.5e-2", lim)?
+    match f1 {
+        .Float(v) => assert (v - 0.015).abs() < 1e-18,
+        _ => assert false,
+    }
+
+    // Surrogate pair U+1F600 (\ud83d\ude00) + BMP escape + standard escapes
+    let s = parse_strict("\"\\b\\f\\n\\r\\t\\/\\\\\\\"\\u0070\\ud83d\\ude00\"", lim)?
+    match s {
+        .Str(v) => assert v == "\u{08}\u{0c}\n\r\t/\\\"p\u{1F600}",
+        _ => assert false,
+    }
+
+    // Preserves object insertion order in JValue.Obj
+    let obj = parse_strict("{\"z\":1,\"a\":[true,null,\"ok\"],\"m\":{\"k\":2.5}}", lim)?
+    match obj {
+        .Obj(fields) => {
+            assert fields.len() == 3u64
+            assert fields[0].key == "z"
+            assert fields[1].key == "a"
+            assert fields[2].key == "m"
+        },
+        _ => assert false,
+    }
+    assert obj.field_index("a") == .Some(1u64)
+    assert obj.field_index("missing") == .None
+}
+
+test "parse_strict rejects duplicate keys across small, large-no-key, and large-with-SipKey objects" {
+    let lim = ParseLimits.default()
+
+    // Small object duplicate key (including escaped equivalent key \u0061 == "a")
+    let r1 = try parse_strict("{\"a\":1,\"a\":2}", lim)
+    assert r1 == .Err(StrictJsonError.DuplicateKey { key: "a" })
+
+    let r2 = try parse_strict("{\"a\":1,\"\\u0061\":2}", lim)
+    assert r2 == .Err(StrictJsonError.DuplicateKey { key: "a" })
+
+    // Large object (> 32 keys) duplicate detection WITHOUT SipKey (O(k log k) sorted check)
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('{')
+    for i in 0..45u64 {
+        buf.push_str("\"k")
+        buf.push_u64(i)
+        buf.push_str("\":")
+        buf.push_u64(i)
+        buf.push_byte(',')
+    }
+    buf.push_str("\"k12\":999}")
+    let large_dup = buf.into_str_lossy()
+
+    let r3 = try parse_strict(large_dup, lim)
+    assert r3 == .Err(StrictJsonError.DuplicateKey { key: "k12" })
+
+    // Large object duplicate detection WITH deterministic SipKey (SecureMap O(1) path)
+    let key_bytes: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let sk = std.crypto.SipKey.from_bytes(key_bytes)
+    let r4 = try parse_strict_with_key(large_dup, lim, sk)
+    assert r4 == .Err(StrictJsonError.DuplicateKey { key: "k12" })
+}
+
+test "parse_strict rejects RFC 8259 violations, non-finite numbers, lone surrogates, and cap breaches" {
+    let lim = ParseLimits.default()
+
+    // Trailing content, leading zeros, invalid numbers, non-finite tokens
+    assert (try parse_strict("1 2", lim)).is_err()
+    assert (try parse_strict("01", lim)).is_err()
+    assert (try parse_strict("-01", lim)).is_err()
+    assert (try parse_strict("+1", lim)).is_err()
+    assert (try parse_strict("1.", lim)).is_err()
+    assert (try parse_strict(".5", lim)).is_err()
+    assert (try parse_strict("1e", lim)).is_err()
+    assert (try parse_strict("1e+", lim)).is_err()
+    assert (try parse_strict("NaN", lim)).is_err()
+    assert (try parse_strict("Infinity", lim)).is_err()
+    assert (try parse_strict("-Infinity", lim)).is_err()
+    assert (try parse_strict("1e500", lim)).is_err()
+    assert (try parse_strict("", lim)) == .Err(StrictJsonError.UnexpectedEof)
+
+    // Bare control chars, invalid escapes, signed \u+070, lone surrogates
+    assert (try parse_strict("\"a\nb\"", lim)).is_err()
+    assert (try parse_strict("\"a\tb\"", lim)).is_err()
+    assert (try parse_strict("\"\\x20\"", lim)).is_err()
+    assert (try parse_strict("\"\\u+070\"", lim)).is_err()
+    assert (try parse_strict("\"\\u-001\"", lim)).is_err()
+    assert (try parse_strict("\"\\ud800\"", lim)).is_err()
+    assert (try parse_strict("\"\\ud800abc\"", lim)).is_err()
+    assert (try parse_strict("\"\\ud800\\u0041\"", lim)).is_err()
+    assert (try parse_strict("\"\\udc00\"", lim)).is_err()
+
+    // Trailing comma, invalid UTF-8 bytes
+    assert (try parse_strict("[1,]", lim)).is_err()
+    assert (try parse_strict("{\"a\":1,}", lim)).is_err()
+    let bad_utf8: [u8; 3] = ['"', 0xffu8, '"']
+    let utf8_res = try parse_strict_bytes(bad_utf8, lim)
+    assert utf8_res is .Err(StrictJsonError.InvalidUtf8 { .. })
+
+    // Size, depth, container, and key caps
+    let tight = ParseLimits {
+        max_bytes: 10u64,
+        max_depth: 2u64,
+        max_containers: 2u64,
+        max_keys_per_object: 2u64,
+    }
+    assert (try parse_strict("[1,2,3,4,5,6]", tight)) is .Err(StrictJsonError.SizeLimitExceeded { .. })
+    assert (try parse_strict("[[[]]]", tight)) is .Err(StrictJsonError.DepthLimitExceeded { .. })
+    assert (try parse_strict("[[],[],[]]", tight)) is .Err(StrictJsonError.ContainerLimitExceeded { .. })
+    assert (try parse_strict("{\"a\":1,\"b\":2,\"c\":3}", ParseLimits {
+        max_bytes: 64u64,
+        max_depth: 8u64,
+        max_containers: 8u64,
+        max_keys_per_object: 2u64,
+    })) is .Err(StrictJsonError.KeyLimitExceeded { .. })
+}
+
+test "parse_strict_raw preserves exact numeric lexemes verbatim for canonical re-emission" {
+    let lim = ParseLimits.default()
+    let raw_val = parse_strict_raw("{\"b\":1e-400,\"a\":100000000000000000000e-20,\"c\":-0.0}", lim)?
+    assert emit_canonical(raw_val)? == "{\"a\":100000000000000000000e-20,\"b\":1e-400,\"c\":-0.0}"
+}
+
+test "format_canonical_f64 matches Python json.dumps and Rust rsi-core on all 25 interop floats" {
+    assert format_canonical_f64(0.0)? == "0.0"
+    assert format_canonical_f64(-0.0)? == "-0.0"
+    assert format_canonical_f64(1.0)? == "1.0"
+    assert format_canonical_f64(-1.0)? == "-1.0"
+    assert format_canonical_f64(0.5)? == "0.5"
+    assert format_canonical_f64(1e-4)? == "0.0001"
+    assert format_canonical_f64(1e-5)? == "1e-05"
+    assert format_canonical_f64(9.999_999_999_999_999e-5)? == "9.999999999999999e-05"
+    assert format_canonical_f64(1.23e-5)? == "1.23e-05"
+    assert format_canonical_f64(1.23e-4)? == "0.000123"
+    assert format_canonical_f64(1e-100)? == "1e-100"
+    assert format_canonical_f64(5e-324)? == "5e-324"
+    assert format_canonical_f64(1e15)? == "1000000000000000.0"
+    assert format_canonical_f64(1e15 + 0.25)? == "1000000000000000.2"
+    assert format_canonical_f64(1e15 + 0.125)? == "1000000000000000.1"
+    assert format_canonical_f64(1e15 + 0.375)? == "1000000000000000.4"
+    assert format_canonical_f64(1e15 + 0.75)? == "1000000000000000.8"
+    assert format_canonical_f64(4_503_599_627_370_495.5)? == "4503599627370495.5"
+    assert format_canonical_f64(9_007_199_254_740_991.0)? == "9007199254740991.0"
+    assert format_canonical_f64(1e16)? == "1e+16"
+    assert format_canonical_f64(1.234_567_890_123_456_8e16)? == "1.2345678901234568e+16"
+    assert format_canonical_f64(1e100)? == "1e+100"
+    assert format_canonical_f64(1.797_693_134_862_315_7e308)? == "1.7976931348623157e+308"
+    assert format_canonical_f64(-1e-5)? == "-1e-05"
+    assert format_canonical_f64(-1e16)? == "-1e+16"
+    assert format_canonical_f64(0.1 + 0.2)? == "0.30000000000000004"
+    assert format_canonical_f64(1e22)? == "1e+22"
+    assert format_canonical_f64(1e23)? == "1e+23"
+    assert format_canonical_f64(1.5e23)? == "1.5e+23"
+    assert format_canonical_f64(4_503_599_627_370_496.0)? == "4503599627370496.0"
+    assert format_canonical_f64(9_007_199_254_740_992.0)? == "9007199254740992.0"
+    assert format_canonical_f64(9_007_199_254_740_994.0)? == "9007199254740994.0"
+    assert format_canonical_f64(2.225_073_858_507_201_4e-308)? == "2.2250738585072014e-308"
+    assert format_canonical_f64(2.225_073_858_507_201e-308)? == "2.225073858507201e-308"
+    assert format_canonical_f64(1e15 + 0.5)? == "1000000000000000.5"
+    assert format_canonical_f64(1e15 + 0.625)? == "1000000000000000.6"
+    assert format_canonical_f64(1e15 + 0.875)? == "1000000000000000.9"
+    assert format_canonical_f64(-1e-9)? == "-1e-09"
+    assert format_canonical_f64(-1e-10)? == "-1e-10"
+    assert format_canonical_f64(1e-6)? == "1e-06"
+
+    assert (try format_canonical_f64(std.f64.NAN)).is_err()
+    assert (try format_canonical_f64(std.f64.INFINITY)).is_err()
+    assert (try format_canonical_f64(std.f64.NEG_INFINITY)).is_err()
+}
+
+test "parse_strict handles i64 extremes, sibling keys, non-RFC whitespace, and full Python/Rust canonical fixture" {
+    let lim = ParseLimits.default()
+    assert parse_strict("9223372036854775807", lim)? == JValue.Int(9223372036854775807i64)
+    assert parse_strict("-9223372036854775808", lim)? == JValue.Int(std.i64.MIN)
+    assert (try parse_strict("9223372036854775808", lim)).is_err()
+
+    // Non-RFC-8259 whitespace (\x0b VT, \x0c FF, U+00A0 NBSP) rejected
+    assert (try parse_strict("\u{000b}1", lim)).is_err()
+    assert (try parse_strict("\u{000c}1", lim)).is_err()
+    assert (try parse_strict("\u{00a0}1", lim)).is_err()
+
+    // Same key in sibling objects is valid; nested duplicate is rejected
+    assert (try parse_strict("{\"a\":{\"x\":1},\"b\":{\"x\":2}}", lim)).is_ok()
+    assert (try parse_strict("{\"a\":{\"x\":1,\"x\":2}}", lim)) == .Err(StrictJsonError.DuplicateKey { key: "x" })
+
+    // Exact 498-byte canonical JSON parity fixture against Python json.dumps / Rust rsi-core
+    let ctrl_buf = std.bytes.Bytes.new()
+    for cp in 0..0x20u32 {
+        let _ = ctrl_buf.push_scalar(cp)
+    }
+    ctrl_buf.push_byte(0x7fu8)
+    let _ = ctrl_buf.push_scalar(0x00e9u32)
+    let _ = ctrl_buf.push_scalar(0x0219u32)
+    let _ = ctrl_buf.push_scalar(0x1f600u32)
+    let all_ctrl = ctrl_buf.into_str()?
+
+    let doc = JValue.Obj([
+        JField {
+            key: "zeta",
+            value: JValue.Arr([
+                JValue.Bool(true),
+                JValue.Bool(false),
+                JValue.Null,
+                JValue.Int(std.i64.MIN),
+                JValue.Int(std.i64.MAX),
+                JValue.Float(-0.0),
+                JValue.Float(0.0),
+            ]),
+        },
+        JField {
+            key: "alpha",
+            value: JValue.Obj([
+                JField { key: "controls", value: JValue.Str(move all_ctrl) },
+                JField {
+                    key: "ties",
+                    value: JValue.Arr([
+                        JValue.Float(1e15 + 0.125),
+                        JValue.Float(1e15 + 0.25),
+                        JValue.Float(1e15 + 0.375),
+                        JValue.Float(1e15 + 0.5),
+                        JValue.Float(1e15 + 0.75),
+                    ]),
+                },
+                JField {
+                    key: "sci",
+                    value: JValue.Arr([
+                        JValue.Float(1e-5),
+                        JValue.Float(-1e-9),
+                        JValue.Float(1e-10),
+                        JValue.Float(1e16),
+                        JValue.Float(1e23),
+                        JValue.Float(5e-324),
+                        JValue.Float(1.797_693_134_862_315_7e308),
+                    ]),
+                },
+            ]),
+        },
+        JField { key: "unicode_\u{00e9}", value: JValue.Str("ok") },
+    ])
+
+    let canon = emit_canonical(doc)?
+    let expected = "{\"alpha\":{\"controls\":\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\\u00e9\\u0219\\ud83d\\ude00\",\"sci\":[1e-05,-1e-09,1e-10,1e+16,1e+23,5e-324,1.7976931348623157e+308],\"ties\":[1000000000000000.1,1000000000000000.2,1000000000000000.4,1000000000000000.5,1000000000000000.8]},\"unicode_\\u00e9\":\"ok\",\"zeta\":[true,false,null,-9223372036854775808,9223372036854775807,-0.0,0.0]}"
+    assert canon == expected
+    assert canon.len() == 498u64
+
+    // Round-trip: parse_strict(canon) -> emit_canonical must be byte-identical
+    let reparsed = parse_strict(canon, lim)?
+    assert emit_canonical(reparsed)? == expected
+}
+
+test "emit_canonical sorts keys, escapes ASCII/DEL/BMP/astral chars, and rejects manual duplicate keys" {
+    // Controls 0x00, 0x0b, DEL 0x7f, BMP non-ASCII U+00E9 + U+0219, astral U+1F600
+    assert escape_canonical_str("\u{0000}\u{000b}\t\n\u{007f}\u{00e9}\u{0219}\u{1f600}") ==
+        "\"\\u0000\\u000b\\t\\n\\u007f\\u00e9\\u0219\\ud83d\\ude00\""
+
+    let parsed = parse_strict("{\"z\":1,\"a\":{\"d\":-0.0,\"b\":[1e16,1e-5,\"\u{00e9}\u{1f600}\",null,false]}}", ParseLimits.default())?
+    let canon = emit_canonical(parsed)?
+    assert canon == "{\"a\":{\"b\":[1e+16,1e-05,\"\\u00e9\\ud83d\\ude00\",null,false],\"d\":-0.0},\"z\":1}"
+
+    // Manual Obj with duplicate keys must fail closed during canonical emission
+    let dup_obj = JValue.Obj([
+        JField { key: "x", value: JValue.Int(1) },
+        JField { key: "x", value: JValue.Int(2) },
+    ])
+    assert (try emit_canonical(dup_obj)) == .Err(StrictJsonError.DuplicateKey { key: "x" })
+}
+
+test "emit_canonical validates JValue.RawNum lexemes and rejects injection, malformed, and non-finite inputs" {
+    // Valid RFC 8259 finite lexemes succeed
+    assert emit_canonical(JValue.RawNum { raw: "42", is_float: false })? == "42"
+    assert emit_canonical(JValue.RawNum { raw: "-0.0", is_float: true })? == "-0.0"
+    assert emit_canonical(JValue.RawNum { raw: "1e-5", is_float: true })? == "1e-5"
+    assert emit_canonical(JValue.RawNum { raw: "0", is_float: false })? == "0"
+    assert emit_canonical(JValue.RawNum { raw: "-123.45e+6", is_float: true })? == "-123.45e+6"
+
+    // Injection attempt, non-finite tokens, leading zeros, whitespace, and malformed numbers MUST fail closed
+    assert (try emit_canonical(JValue.RawNum { raw: "0,\"admin\":true", is_float: false })).is_err()
+    assert (try emit_canonical(JValue.RawNum { raw: "NaN", is_float: true })).is_err()
+    assert (try emit_canonical(JValue.RawNum { raw: "Infinity", is_float: true })).is_err()
+    assert (try emit_canonical(JValue.RawNum { raw: "-Infinity", is_float: true })).is_err()
+    assert (try emit_canonical(JValue.RawNum { raw: "1e500", is_float: true })).is_err()
+    assert (try emit_canonical(JValue.RawNum { raw: "01", is_float: false })).is_err()
+    assert (try emit_canonical(JValue.RawNum { raw: "-01", is_float: false })).is_err()
+    assert (try emit_canonical(JValue.RawNum { raw: " 42", is_float: false })).is_err()
+    assert (try emit_canonical(JValue.RawNum { raw: "42 ", is_float: false })).is_err()
+    assert (try emit_canonical(JValue.RawNum { raw: "", is_float: false })).is_err()
+    assert (try emit_canonical(JValue.RawNum { raw: "1.", is_float: true })).is_err()
+    assert (try emit_canonical(JValue.RawNum { raw: "1e", is_float: true })).is_err()
+}

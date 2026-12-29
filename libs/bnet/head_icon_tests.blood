@@ -1,0 +1,129 @@
+/// Focused security and post-unescape revalidation tests for both head icon extractors (`caps: []`).
+namespace bnet
+
+priv fn assert_both_rejected(html: [u8]) {
+    assert extract_head_icon_href(html) == .None
+    let buf: [u8; 256] = [0xAAu8; 256]
+    assert extract_head_icon_href_into(html, mut buf) == 0
+}
+
+priv fn assert_both_accepted(html: [u8], expected: str) fails { std.Malformed } {
+    assert extract_head_icon_href(html) == .Some(expected.clone())
+    let buf: [u8; 256] = [0u8; 256]
+    let n = extract_head_icon_href_into(html, mut buf)
+    assert n == expected.len()
+    assert std.text.from_utf8_slice(buf[0..n])? == expected
+}
+
+priv fn build_html_with_raw_href(raw_href: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64 + raw_href.len())
+    b.push_str("<head><link rel=\"icon\" href=\"")
+    b.push_bytes(raw_href)
+    b.push_str("\"></head>")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "both extractors reject double-encoded and numeric entity scheme smuggling" {
+    // &amp;#106;avascript: unescapes to &#106;avascript: and must be rejected by BOTH variants.
+    assert_both_rejected("<head><link rel=\"icon\" href=\"&amp;#106;avascript:alert(1)\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"&amp;#x6a;avascript:alert(1)\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"&#106;avascript:alert(1)\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"&#x6a;avascript:alert(1)\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"&amp;colon;alert(1)\"></head>")
+    // Entity-encoded colon/whitespace inside scheme prefix (e.g. javascript&#58;alert(1)) must be rejected.
+    assert_both_rejected("<head><link rel=\"icon\" href=\"javascript&#58;alert(1)\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"javascript&#x3a;alert(1)\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"javascript&colon;alert(1)\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"java&Tab;script:alert(1)\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"javascript&amp;#58;alert(1)\"></head>")
+
+    // Malicious entity-encoded first link must fall through to a subsequent safe link in BOTH variants.
+    let fallback = "<head><link rel=\"icon\" href=\"&amp;#106;avascript:alert(1)\"><link rel=\"icon\" href=\"/safe.png\"></head>"
+    assert_both_accepted(fallback, "/safe.png")?
+}
+
+test "both extractors enforce strict scheme allowlist and reject non-http schemes" {
+    assert_both_rejected("<head><link rel=\"icon\" href=\"javascript:alert(1)\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"vbscript:msgbox(1)\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"data:image/png;base64,AAAA\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"file:///etc/passwd\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"blob:https://example.com/1\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"about:blank\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"ftp://cdn.example.com/icon.png\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"mailto:a@example.com\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"https:evil.com/icon.png\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"https:///missing-host.png\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"///triple-slash.png\"></head>")
+    assert_both_rejected("<head><link rel=\"icon\" href=\"custom-scheme:payload\"></head>")
+}
+
+test "both extractors reject invalid UTF-8 sequences in href" {
+    // Stray continuation byte 0x80
+    let stray = build_html_with_raw_href(['/', 'i', 'c', 'o', 'n', '-', 0x80u8, '.', 'p', 'n', 'g'])
+    assert_both_rejected(stray.view_of())
+
+    // Overlong 2-byte encoding of '/' (0xC0 0xAF)
+    let overlong = build_html_with_raw_href(['/', 'a', 0xC0u8, 0xAFu8, 'f', '.', 'p', 'n', 'g'])
+    assert_both_rejected(overlong.view_of())
+
+    // UTF-16 surrogate U+D800 (0xED 0xA0 0x80)
+    let surrogate = build_html_with_raw_href(['/', 'a', 0xEDu8, 0xA0u8, 0x80u8, '.', 'p', 'n', 'g'])
+    assert_both_rejected(surrogate.view_of())
+
+    // Code point > U+10FFFF (0xF4 0x90 0x80 0x80)
+    let too_high = build_html_with_raw_href(['/', 'a', 0xF4u8, 0x90u8, 0x80u8, 0x80u8, '.', 'p', 'n', 'g'])
+    assert_both_rejected(too_high.view_of())
+}
+
+test "both extractors accept legitimate relative, protocol-relative, HTTP, and HTTPS icon URLs with amp params" {
+    assert_both_accepted(
+        "<head><link rel=\"icon\" href=\"https://cdn.example.com/icon.png?v=1&amp;size=32\"></head>",
+        "https://cdn.example.com/icon.png?v=1&size=32",
+    )?
+    assert_both_accepted(
+        "<head><link rel=\"icon\" href=\"http://cdn.example.com:8080/icon.ico?a=1&amp;b=2\"></head>",
+        "http://cdn.example.com:8080/icon.ico?a=1&b=2",
+    )?
+    assert_both_accepted(
+        "<head><link rel=\"icon\" href=\"//cdn.example.com/fav.png?v=2&amp;s=64\"></head>",
+        "//cdn.example.com/fav.png?v=2&s=64",
+    )?
+    assert_both_accepted(
+        "<head><link rel=\"icon\" href=\"/assets/icon.png?v=1&amp;theme=dark\"></head>",
+        "/assets/icon.png?v=1&theme=dark",
+    )?
+    assert_both_accepted(
+        "<head><link rel=\"icon\" href=\"assets/v1:2/favicon.ico?t=12:30&amp;q=1\"></head>",
+        "assets/v1:2/favicon.ico?t=12:30&q=1",
+    )?
+    assert_both_accepted(
+        "<head><link rel=\"icon\" href=\"assets/icon.png?a=1&amp;b=2\"></head>",
+        "assets/icon.png?a=1&b=2",
+    )?
+    assert_both_accepted(
+        "<head><link rel=\"icon\" href=\"favicon.ico#v1\"></head>",
+        "favicon.ico#v1",
+    )?
+    assert_both_accepted(
+        "<head><link rel=\"icon\" href=\"favicon.ico\"></head>",
+        "favicon.ico",
+    )?
+}
+
+test "write_unescaped_href_into revalidates post-unescape output and wipes buffer on failure" {
+    let smuggled: [u8] = "&amp;#106;avascript:alert(1)"
+    let out: [u8; 64] = [0xCCu8; 64]
+    assert write_unescaped_href_into(smuggled, 0, smuggled.len(), mut out) == 0
+    assert out[0] == 0u8
+
+    let bad_utf8: [u8; 6] = ['/', 'a', 0xEDu8, 0xA0u8, 0x80u8, 'b']
+    let out2: [u8; 16] = [0xCCu8; 16]
+    assert write_unescaped_href_into(bad_utf8, 0, bad_utf8.len(), mut out2) == 0
+    assert out2[0] == 0u8
+
+    let edge_ws: [u8] = " /icon.png"
+    let out3: [u8; 16] = [0xCCu8; 16]
+    assert write_unescaped_href_into(edge_ws, 0, edge_ws.len(), mut out3) == 0
+    assert out3[0] == 0u8
+}
+

@@ -1,0 +1,89 @@
+/// Pure Blood RFC 2104 HMAC-SHA256 streaming authenticator and constant-time equality.
+namespace bcrypto
+
+// blood-polyfill(0.0.26): audited_local_sha256_hmac -> evaluate graduation when std.crypto completes security audit
+
+priv const HMAC_BLOCK_SIZE: u64 = 64u64
+
+/// Streaming RFC 2104 HMAC-SHA256 authenticator.
+pub struct HmacSha256 {
+    priv inner: Sha256,
+    priv opad: [u8; 64],
+}
+
+/// Creates a new streaming HMAC-SHA256 state keyed with `key`.
+pub fn HmacSha256.new(key: [u8]) -> HmacSha256 {
+    let key_block: [u8; 64] = [0u8; 64]
+    if key.len() > HMAC_BLOCK_SIZE {
+        let hashed = sha256_bytes(key)
+        for i in 0..32u64 {
+            key_block[i] = hashed[i]
+        }
+    } else {
+        for i in 0..key.len() {
+            key_block[i] = key[i]
+        }
+    }
+
+    let ipad: [u8; 64] = [0x36u8; 64]
+    let opad: [u8; 64] = [0x5cu8; 64]
+    for i in 0..HMAC_BLOCK_SIZE {
+        ipad[i] = ipad[i] ^ key_block[i]
+        opad[i] = opad[i] ^ key_block[i]
+    }
+
+    let inner = Sha256.new()
+    inner.update(ipad)
+    HmacSha256 { inner, opad }
+}
+
+/// Feeds message bytes into the streaming HMAC-SHA256 authenticator.
+pub fn HmacSha256.update(mut h: HmacSha256, data: [u8]) {
+    h.inner.update(data)
+}
+
+/// Feeds UTF-8 text bytes into the streaming HMAC-SHA256 authenticator.
+pub fn HmacSha256.update_str(mut h: HmacSha256, text: str) {
+    let raw: [u8] = text
+    h.inner.update(raw)
+}
+
+/// Consumes the authenticator and returns the 32-byte RFC 2104 HMAC-SHA256 tag.
+pub fn HmacSha256.finalize(move h: HmacSha256) -> [u8; 32] {
+    let inner_hash = Sha256.finalize(move h.inner)
+    let outer = Sha256.new()
+    outer.update(h.opad)
+    outer.update(inner_hash)
+    Sha256.finalize(move outer)
+}
+
+/// Consumes the authenticator and returns the lowercase 64-character hex HMAC-SHA256 tag.
+pub fn HmacSha256.finalize_hex(move h: HmacSha256) -> str {
+    let tag = HmacSha256.finalize(move h)
+    bytes_to_hex(tag)
+}
+
+/// Computes the raw 32-byte RFC 2104 HMAC-SHA256 authentication tag.
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> [u8; 32] {
+    let h = HmacSha256.new(key)
+    h.update(msg)
+    HmacSha256.finalize(move h)
+}
+
+/// Computes the lowercase 64-character hex RFC 2104 HMAC-SHA256 authentication tag.
+pub fn hmac_sha256_hex(key: [u8], msg: [u8]) -> str {
+    let tag = hmac_sha256(key, msg)
+    bytes_to_hex(tag)
+}
+
+/// Constant-time equality comparison for digests and authentication tags.
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u64 = 0u64
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i]).to_u64()
+    }
+    std.u64.black_box(diff) == 0u64
+}

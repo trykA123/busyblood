@@ -1,0 +1,339 @@
+/// Unit tests for `libs/bmotion` (`caps: []`).
+namespace bmotion
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff <= eps
+}
+
+test "lucire house spring presets and default overshoot cap match specification" {
+    assert PRESET_LEADING.k == 620.0 && PRESET_LEADING.c == 40.0
+    assert PRESET_TRAILING.k == 300.0 && PRESET_TRAILING.c == 29.0
+    assert PRESET_POURED.k == 320.0 && PRESET_POURED.c == 26.0
+    assert PRESET_FOLD.k == 300.0 && PRESET_FOLD.c == 32.0
+    assert PRESET_ROW.k == 260.0 && PRESET_ROW.c == 28.0
+    assert PRESET_SHEET.k == 240.0 && PRESET_SHEET.c == 26.0
+    assert LIQUID_DEFAULT_OVERSHOOT_PERMILLE == 30
+}
+
+test "spring_step converges cleanly and snaps to exact zero-frame rest" {
+    let presets = [
+        PRESET_LEADING,
+        PRESET_TRAILING,
+        PRESET_POURED,
+        PRESET_FOLD,
+        PRESET_ROW,
+        PRESET_SHEET,
+    ]
+    for preset in presets {
+        let s = spring_state_with_preset(0.0, 100.0, preset)
+        assert !spring_is_settled(s)
+
+        let settled = false
+        for _ in 0..300 {
+            let moving = spring_step(mut s, 0.016)
+            if !moving {
+                settled = true
+                break
+            }
+        }
+        assert settled
+        assert s.x == 100.0
+        assert s.v == 0.0
+        assert s.carry == 0.0
+        assert spring_is_settled(s)
+
+        // Calling spring_step again at rest stays settled with zero drift.
+        assert !spring_step(mut s, 0.016)
+        assert s.x == 100.0 && s.v == 0.0 && s.carry == 0.0
+    }
+}
+
+test "liquid_spring_step enforces directional overshoot cap and exact rest snap" {
+    // Underdamped forward step (0 -> 100) must never exceed target + 3% (103.0).
+    let pos: f64 = 0.0
+    let vel: f64 = 0.0
+    let max_seen: f64 = 0.0
+    let settled = false
+    for _ in 0..400 {
+        let res = liquid_spring_step(LiquidSpringInput {
+            pos,
+            vel,
+            target: 100.0,
+            start: 0.0,
+            k: 320.0,
+            c: 10.0,
+            dt: 0.016,
+            max_overshoot_permille: LIQUID_DEFAULT_OVERSHOOT_PERMILLE,
+        })
+        pos = res.pos
+        vel = res.vel
+        if pos > max_seen {
+            max_seen = pos
+        }
+        if res.settled {
+            settled = true
+            break
+        }
+    }
+    assert settled
+    assert pos == 100.0
+    assert vel == 0.0
+    assert max_seen <= 103.000001
+
+    // Underdamped reverse step (100 -> 0) with 0 permille cap must never dip below 0.0.
+    let rpos: f64 = 100.0
+    let rvel: f64 = 0.0
+    let min_seen: f64 = 100.0
+    let rsettled = false
+    for _ in 0..400 {
+        let res = liquid_spring_step(LiquidSpringInput {
+            pos: rpos,
+            vel: rvel,
+            target: 0.0,
+            start: 100.0,
+            k: 320.0,
+            c: 10.0,
+            dt: 0.016,
+            max_overshoot_permille: 0,
+        })
+        rpos = res.pos
+        rvel = res.vel
+        if rpos < min_seen {
+            min_seen = rpos
+        }
+        if res.settled {
+            rsettled = true
+            break
+        }
+    }
+    assert rsettled
+    assert rpos == 0.0
+    assert rvel == 0.0
+    assert min_seen >= 0.0
+}
+
+test "reduced_motion_snap and reduced_motion_liquid_snap settle immediately" {
+    let s = SpringState {
+        x: 12.5,
+        v: 420.0,
+        to: 240.0,
+        k: PRESET_POURED.k,
+        c: PRESET_POURED.c,
+        carry: 0.003,
+    }
+    assert !reduced_motion_snap(mut s)
+    assert s.x == 240.0
+    assert s.v == 0.0
+    assert s.carry == 0.0
+    assert spring_is_settled(s)
+
+    let lres = reduced_motion_liquid_snap(LiquidSpringInput {
+        pos: 5.0,
+        vel: 100.0,
+        target: 88.0,
+        start: 0.0,
+        k: PRESET_SHEET.k,
+        c: PRESET_SHEET.c,
+        dt: 0.016,
+        max_overshoot_permille: LIQUID_DEFAULT_OVERSHOOT_PERMILLE,
+    })
+    assert lres.settled
+    assert lres.pos == 88.0
+    assert lres.vel == 0.0
+
+    // Non-finite target fails safe to 0.0 settled.
+    let nan = 0.0 / 0.0
+    let bad = spring_state_with_preset(10.0, nan, PRESET_ROW)
+    assert !reduced_motion_snap(mut bad)
+    assert bad.x == 0.0 && bad.v == 0.0 && bad.carry == 0.0
+    let bad_liq = reduced_motion_liquid_snap(LiquidSpringInput {
+        pos: 10.0,
+        vel: 5.0,
+        target: nan,
+        start: 0.0,
+        k: 300.0,
+        c: 20.0,
+        dt: 0.016,
+        max_overshoot_permille: 30,
+    })
+    assert bad_liq.settled && bad_liq.pos == 0.0 && bad_liq.vel == 0.0
+}
+
+test "stretch_bounds, gleam_step, and smoothstep invariants" {
+    let min_clamped = stretch_bounds(50.0, 54.0, 50.0, 54.0, 20.0, 80.0)
+    assert approx_eq(min_clamped.a, 42.0, 0.0001)
+    assert approx_eq(min_clamped.b, 62.0, 0.0001)
+
+    let max_clamped_right = stretch_bounds(0.0, 120.0, 100.0, 140.0, 20.0, 80.0)
+    assert approx_eq(max_clamped_right.a, 40.0, 0.0001)
+    assert approx_eq(max_clamped_right.b, 120.0, 0.0001)
+
+    let max_clamped_left = stretch_bounds(0.0, 120.0, 0.0, 20.0, 20.0, 80.0)
+    assert approx_eq(max_clamped_left.a, 0.0, 0.0001)
+    assert approx_eq(max_clamped_left.b, 80.0, 0.0001)
+
+    let g_elapsed: f64 = 0.0
+    assert !gleam_step(mut g_elapsed, false, 0.016)
+    let active = true
+    let ticks: u64 = 0
+    while active && ticks < 100 {
+        active = gleam_step(mut g_elapsed, active, 0.050)
+        ticks += 1
+    }
+    assert !active
+    assert g_elapsed == 0.0
+    assert ticks == 16
+
+    assert smoothstep(-1.0) == 0.0
+    assert smoothstep(0.0) == 0.0
+    assert approx_eq(smoothstep(0.5), 0.5, 0.0001)
+    assert smoothstep(1.0) == 1.0
+    assert smoothstep(2.0) == 1.0
+    assert smoothstep(0.0 / 0.0) == 0.0
+}
+
+test "gooey_bridge active, inactive at reach, symmetry, pull cap, and diagonal geometry" {
+    // At exact reach boundary (gap = 20, reach = 20) and beyond (gap = 25): inactive (0 draw at rest).
+    let at_reach = gooey_bridge(GooeyBridgeInput {
+        ax: 0.0, ay: 0.0, aw: 40.0, ah: 30.0,
+        bx: 60.0, by: 0.0, bw: 40.0, bh: 30.0,
+        reach: 20.0,
+    })
+    assert !at_reach.active
+    assert at_reach.strength_permille == 0
+    assert at_reach.neck_half_w == 0.0
+    assert at_reach.pull_x == 0.0 && at_reach.pull_y == 0.0
+
+    let far = gooey_bridge(GooeyBridgeInput {
+        ax: 0.0, ay: 0.0, aw: 40.0, ah: 30.0,
+        bx: 65.0, by: 0.0, bw: 40.0, bh: 30.0,
+        reach: 20.0,
+    })
+    assert !far.active && far.strength_permille == 0
+
+    // Within reach (gap = 10, reach = 20): active and symmetric when swapping A and B.
+    let ab = gooey_bridge(GooeyBridgeInput {
+        ax: 0.0, ay: 10.0, aw: 40.0, ah: 30.0,
+        bx: 50.0, by: 10.0, bw: 40.0, bh: 30.0,
+        reach: 20.0,
+    })
+    let ba = gooey_bridge(GooeyBridgeInput {
+        ax: 50.0, ay: 10.0, aw: 40.0, ah: 30.0,
+        bx: 0.0, by: 10.0, bw: 40.0, bh: 30.0,
+        reach: 20.0,
+    })
+    assert ab.active && ba.active
+    assert ab.strength_permille == 250 && ba.strength_permille == 250
+    assert approx_eq(ab.neck_half_w, ba.neck_half_w, 0.0001)
+    assert approx_eq(ab.mid_x, 45.0, 0.0001) && approx_eq(ba.mid_x, 45.0, 0.0001)
+    assert approx_eq(ab.mid_y, 25.0, 0.0001) && approx_eq(ba.mid_y, 25.0, 0.0001)
+    assert ab.pull_x > 0.0 && approx_eq(ab.pull_x, -ba.pull_x, 0.0001)
+    assert approx_eq(ab.pull_y, 0.0, 0.0001) && approx_eq(ba.pull_y, 0.0, 0.0001)
+
+    // Touching rects (d = 0 -> t = 1.0): strength = 1000, pull strictly capped at <= 4.0 px.
+    let touch = gooey_bridge(GooeyBridgeInput {
+        ax: 0.0, ay: 0.0, aw: 40.0, ah: 30.0,
+        bx: 40.0, by: 0.0, bw: 40.0, bh: 30.0,
+        reach: 20.0,
+    })
+    assert touch.active && touch.strength_permille == 1000
+    assert touch.pull_x <= GOOEY_MAX_PULL_PX + 0.000001
+    assert approx_eq(touch.pull_x, GOOEY_MAX_PULL_PX, 0.0001)
+
+    // Tiny center distance (dist_c = 2.0): pull capped at 0.5 * dist_c = 1.0.
+    let close_centers = gooey_bridge(GooeyBridgeInput {
+        ax: 0.0, ay: 0.0, aw: 20.0, ah: 20.0,
+        bx: 2.0, by: 0.0, bw: 20.0, bh: 20.0,
+        reach: 20.0,
+    })
+    assert close_centers.active
+    assert approx_eq(close_centers.pull_x, 1.0, 0.0001)
+
+    // Diagonal separation (dx = 6, dy = 8 => d = 10 < reach = 20).
+    let diag = gooey_bridge(GooeyBridgeInput {
+        ax: 0.0, ay: 0.0, aw: 10.0, ah: 10.0,
+        bx: 16.0, by: 18.0, bw: 10.0, bh: 10.0,
+        reach: 20.0,
+    })
+    assert diag.active && diag.strength_permille == 250
+    let pull_sq = diag.pull_x * diag.pull_x + diag.pull_y * diag.pull_y
+    assert pull_sq <= GOOEY_MAX_PULL_PX * GOOEY_MAX_PULL_PX + 0.0001
+}
+
+test "adversarial NaN, Inf, negative dt, and invalid parameters fail safely" {
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+
+    // NaN/Inf elapsed snaps spring safely to target.
+    let s1 = spring_state_with_preset(0.0, 50.0, PRESET_POURED)
+    assert !spring_step(mut s1, nan)
+    assert s1.x == 50.0 && s1.v == 0.0 && s1.carry == 0.0
+
+    let s2 = spring_state_with_preset(0.0, 50.0, PRESET_POURED)
+    assert !spring_step(mut s2, pos_inf)
+    assert s2.x == 50.0 && s2.v == 0.0
+
+    let s3 = spring_state_with_preset(0.0, 50.0, PRESET_POURED)
+    assert !spring_step(mut s3, neg_inf)
+    assert s3.x == 50.0 && s3.v == 0.0
+
+    // Negative dt clamps to 0.0 without moving backwards or corrupting state.
+    let s4 = spring_state_with_preset(10.0, 100.0, PRESET_LEADING)
+    assert spring_step(mut s4, -0.050)
+    assert s4.x == 10.0 && s4.v == 0.0 && s4.carry == 0.0
+
+    // Invalid k <= 0 or c < 0 snaps safely.
+    let bad_k = SpringState { x: 0.0, v: 0.0, to: 42.0, k: 0.0, c: 10.0, carry: 0.0 }
+    assert !spring_step(mut bad_k, 0.016)
+    assert bad_k.x == 42.0 && bad_k.v == 0.0
+
+    let bad_c = SpringState { x: 0.0, v: 0.0, to: 42.0, k: 100.0, c: -5.0, carry: 0.0 }
+    assert !spring_step(mut bad_c, 0.016)
+    assert bad_c.x == 42.0 && bad_c.v == 0.0
+
+    // Liquid spring adversarial NaN, Inf, negative dt, invalid k/c.
+    let l_nan = liquid_spring_step(LiquidSpringInput {
+        pos: 0.0, vel: 0.0, target: 75.0, start: 0.0,
+        k: 300.0, c: 25.0, dt: nan, max_overshoot_permille: 30,
+    })
+    assert l_nan.settled && l_nan.pos == 75.0 && l_nan.vel == 0.0
+
+    let l_inf = liquid_spring_step(LiquidSpringInput {
+        pos: pos_inf, vel: 0.0, target: 75.0, start: 0.0,
+        k: 300.0, c: 25.0, dt: 0.016, max_overshoot_permille: 30,
+    })
+    assert l_inf.settled && l_inf.pos == 75.0 && l_inf.vel == 0.0
+
+    let l_neg_dt = liquid_spring_step(LiquidSpringInput {
+        pos: 10.0, vel: 0.0, target: 75.0, start: 0.0,
+        k: 300.0, c: 25.0, dt: -0.020, max_overshoot_permille: 30,
+    })
+    assert !l_neg_dt.settled && l_neg_dt.pos == 10.0 && l_neg_dt.vel == 0.0
+
+    // Gooey bridge adversarial NaN, Inf, zero/negative dimensions or reach.
+    let g_nan = gooey_bridge(GooeyBridgeInput {
+        ax: nan, ay: 0.0, aw: 10.0, ah: 10.0,
+        bx: 5.0, by: 0.0, bw: 10.0, bh: 10.0,
+        reach: 20.0,
+    })
+    assert !g_nan.active && g_nan.strength_permille == 0
+
+    let g_neg_reach = gooey_bridge(GooeyBridgeInput {
+        ax: 0.0, ay: 0.0, aw: 10.0, ah: 10.0,
+        bx: 5.0, by: 0.0, bw: 10.0, bh: 10.0,
+        reach: -5.0,
+    })
+    assert !g_neg_reach.active
+
+    let g_zero_w = gooey_bridge(GooeyBridgeInput {
+        ax: 0.0, ay: 0.0, aw: 0.0, ah: 10.0,
+        bx: 5.0, by: 0.0, bw: 10.0, bh: 10.0,
+        reach: 20.0,
+    })
+    assert !g_zero_w.active
+
+    let sb_nan = stretch_bounds(nan, 10.0, 0.0, 10.0, 5.0, 20.0)
+    assert sb_nan.a == 0.0 && sb_nan.b == 0.0
+}

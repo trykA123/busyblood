@@ -1,0 +1,113 @@
+/// Fail-closed sorted directory walker (`Fs.lstat` + `Fs.list` + canonical root confinement).
+namespace bpoly
+
+/// One fail-closed directory or entry traversal error recorded by `walk_tree_checked`.
+@derive(Eq, Show)
+pub struct WalkTreeError {
+    pub path: str
+    pub code: str
+    pub detail: str
+}
+
+/// Output of `walk_tree_checked`: deterministic sorted regular file paths plus every traversal error.
+pub struct WalkTreeResult {
+    pub files: Vec<str>
+    pub errors: Vec<WalkTreeError>
+}
+
+priv fn should_skip_tree_dir(name: str) -> bool {
+    bwalk.is_default_skip_dir(name) || name == ".blood" || name == ".crew" || name == ".rsi-scratch"
+}
+
+priv fn cmp_walk_errors(a: WalkTreeError, b: WalkTreeError) -> Ordering {
+    let c1 = std.text.cmp(a.path, b.path)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = std.text.cmp(a.code, b.code)
+    if !(c2 is .Equal) { return c2 }
+    std.text.cmp(a.detail, b.detail)
+}
+
+// blood-polyfill(0.0.26): openat_dirfd_confinement -> retire when std.sys.Fs adds openat/RESOLVE_BENEATH
+/// Verifies `dir` is a non-symlink directory whose canonical `Fs.resolve` stays strictly under `root_res`.
+priv fn check_canonical_dir_confined(dir: str, root_res: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let lst = std.sys.Fs.lstat(dir) catch {
+        e => return .Err(("unreadable_dir", bcore.format_io_error_with_path(e, dir))),
+    }
+    if lst.kind == .Symlink {
+        return .Err(("symlink_rejected", "refused symlink directory: ${dir}"))
+    }
+    if lst.kind != .Dir {
+        return .Err(("unreadable_dir", "not a directory: ${dir}"))
+    }
+    let resolved = std.sys.Fs.resolve(dir) catch {
+        e => return .Err(("unreadable_dir", bcore.format_io_error_with_path(e, dir))),
+    }
+    if !bwalk.is_under_root(resolved, root_res) {
+        return .Err(("symlink_rejected", "directory escapes canonical root: ${dir}"))
+    }
+    .Ok(())
+}
+
+/// Walks canonical directory `root_res` in deterministic sorted order, recording EVERY `Fs.list`,
+/// `Fs.lstat`, and canonical-confinement error fail-closed instead of swallowing errors.
+pub fn walk_tree_checked(root_res: str) -> WalkTreeResult needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let errors: Vec<WalkTreeError> = []
+    let stack: Vec<str> = [root_res.clone()]
+    while stack.len() > 0 {
+        let dir = stack.pop() catch { std.NotFound { .. } => break }
+        let dir_rel = if dir == root_res { "." } else { bwalk.rel_display(dir, root_res) }
+        if check_canonical_dir_confined(dir, root_res) is .Err((code, detail)) {
+            errors.push(WalkTreeError { path: dir_rel, code, detail })
+            continue
+        }
+        let entries = std.sys.Fs.list(dir) catch {
+            e => {
+                errors.push(WalkTreeError {
+                    path: dir_rel,
+                    code: "unreadable_dir",
+                    detail: bcore.format_io_error_with_path(e, dir),
+                })
+                continue
+            },
+        }
+        let names: Vec<str> = Vec.with_capacity(entries.len())
+        for ent in entries {
+            names.push(ent.name.clone())
+        }
+        names.sort_by { a, b => std.text.cmp(a, b) }
+        let subdirs: Vec<str> = []
+        for nm in names {
+            let child = std.path.join(dir, nm)
+            let rel = bwalk.rel_display(child, root_res)
+            let lst = std.sys.Fs.lstat(child) catch {
+                e => {
+                    errors.push(WalkTreeError {
+                        path: rel,
+                        code: "unreadable_file",
+                        detail: bcore.format_io_error_with_path(e, child),
+                    })
+                    continue
+                },
+            }
+            if lst.kind == .Symlink {
+                continue
+            }
+            if lst.kind == .Dir {
+                if !should_skip_tree_dir(nm) {
+                    subdirs.push(move child)
+                }
+            } else if lst.kind == .File && bwalk.is_under_root(child, root_res) {
+                files.push(move child)
+            }
+        }
+        let k = subdirs.len()
+        while k > 0 {
+            k -= 1
+            stack.push(subdirs[k].clone())
+        }
+    }
+    files.sort_by { a, b => std.text.cmp(bwalk.rel_display(a, root_res), bwalk.rel_display(b, root_res)) }
+    errors.sort_by { a, b => cmp_walk_errors(a, b) }
+    WalkTreeResult { files: move files, errors: move errors }
+}

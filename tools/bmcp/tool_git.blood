@@ -1,0 +1,367 @@
+/// `bgit_snap` MCP tool handler: read-only Git repository snapshot via `pkg/git` (zero shell-outs).
+namespace bmcp
+
+priv const MAX_WT_FILE_BYTES: u64 = 65_536u64
+
+priv struct GitCommitSummary {
+    priv oid: str
+    priv short: str
+    priv summary: str
+    priv author: str
+    priv time: str
+}
+
+priv struct GitWorktreeSummary {
+    priv name: str
+    priv path: str
+    priv head: str
+    priv branch: Option<str>
+    priv detached: bool
+    priv stale: bool
+}
+
+priv fn fmt_git_error(e: git.Error) -> str {
+    match e {
+        .NotARepo => "not a git repository",
+        .BadGitFile => "malformed .git or commondir file",
+        .InvalidOid => "invalid git object ID",
+        .ObjectNotFound => "git object not found",
+        .AmbiguousPrefix => "ambiguous git object ID prefix",
+        git.Error.BadObject { .. } => "corrupt git object",
+        git.Error.BadPack { .. } => "corrupt git packfile",
+        git.Error.BadPackIndex { .. } => "corrupt git pack index",
+        git.Error.BadDelta { .. } => "corrupt git pack delta",
+        .DeltaDepthExceeded => "git pack delta depth exceeded",
+        .DeltaCycle => "git pack delta cycle detected",
+        git.Error.ObjectTooLarge { .. } => "git object exceeds size limit",
+        .ChecksumMismatch => "git checksum mismatch",
+        .DecompressFailed => "zlib decompression failed",
+        .RefNotFound => "git ref not found",
+        .BadRef => "malformed git ref",
+        .RefLoop => "symbolic ref loop detected",
+        .BadRevSpec => "invalid revision specifier",
+        .PathNotFound => "path not found in tree",
+        .UnsupportedFormat => "unsupported git repository format",
+        git.Error.Index { .. } => "git index error",
+    }
+}
+
+priv fn fmt_git_time(timestamp: i64, tz_offset_min: i32) -> str {
+    if timestamp < -9_000_000_000i64 || timestamp > 9_000_000_000i64 {
+        let fb: str = ""
+        std.text.push_i64(mut fb, timestamp)
+        return fb
+    }
+    let ts = std.time.Timestamp { ns: timestamp * 1_000_000_000i64 }
+    let dt = std.time.at_offset(ts, tz_offset_min.to_i64() * 60i64)
+    let out: str = ""
+    std.time.push_date(mut out, dt.date)
+    out.push("T")
+    std.time.push_time(mut out, dt.time)
+    if tz_offset_min == 0i32 {
+        out.push("Z")
+    } else {
+        let sign = if tz_offset_min < 0i32 { "-" } else { "+" }
+        let abs_m: u64 = if tz_offset_min < 0i32 {
+            (0i64 - tz_offset_min.to_i64()).to_u64()
+        } else {
+            tz_offset_min.to_u64()
+        }
+        let hh = abs_m / 60u64
+        let mm = abs_m % 60u64
+        out.push(sign)
+        if hh < 10 { out.push("0") }
+        std.text.push_u64(mut out, hh)
+        out.push(":")
+        if mm < 10 { out.push("0") }
+        std.text.push_u64(mut out, mm)
+    }
+    out
+}
+
+priv fn git_first_line(raw: str) -> str {
+    let nl = std.bytes.find_byte(raw, 0, raw.len(), '\n')
+    raw[0..nl].trim().clone()
+}
+
+priv fn parse_wt_head(raw: str) -> (Option<str>, str, bool) {
+    let line = git_first_line(raw)
+    if line.is_empty() {
+        return (.None, "(unknown)", true)
+    }
+    if line.starts_with("ref:") {
+        let target = line[4..line.len()].trim().clone()
+        if target.starts_with("refs/heads/") {
+            let br = target[11..target.len()].clone()
+            return (.Some(br.clone()), br, false)
+        }
+        return (.Some(target.clone()), target, false)
+    }
+    let slen = if line.len() > 7 { line.floor_char_boundary(7) } else { line.len() }
+    (.None, line[0..slen].clone(), true)
+}
+
+priv fn read_small_wt_text(path: str, guard: RootGuard) -> Option<str> needs { std.sys.Fs } {
+    let res = try guard.read_confined_text_lossy(path, MAX_WT_FILE_BYTES)
+    match res {
+        .Ok((_, txt)) => .Some(move txt),
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_valid_repo_dir(repo: git.Repo) -> bool needs { std.sys.Fs } {
+    let head_ok = try {
+        std.sys.Fs.stat(std.path.join(repo.git_dir, "HEAD"))?.kind is .File
+    } catch { std.sys.IoError { .. } => false }
+    if !head_ok { return false }
+    try {
+        std.sys.Fs.stat(std.path.join(repo.common_dir, "objects"))?.kind is .Dir
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn open_git_repo(path: str) -> git.Repo needs { std.sys.Fs } fails { ToolError } {
+    let cur = path.clone()
+    loop {
+        let repo = git.open(cur) catch {
+            std.sys.IoError { kind, path: ep } => fail tool_err(
+                bcore.io_error_code(kind),
+                bcore.format_io_error(std.sys.IoError { kind, path: ep }),
+            ),
+            e => fail tool_err("git_error", fmt_git_error(e)),
+        }
+        if is_valid_repo_dir(repo) {
+            return repo
+        }
+        if repo.bare || repo.root.is_empty() {
+            fail tool_err("git_error", "not a git repository")
+        }
+        let parent = std.path.parent(repo.root) catch { std.NotFound { .. } => fail tool_err("git_error", "not a git repository") }
+        if parent == repo.root || parent == cur {
+            fail tool_err("git_error", "not a git repository")
+        }
+        cur = parent
+    }
+}
+
+priv fn collect_git_commits(
+    repo: git.Repo,
+    head_oid: Option<git.Oid>,
+    max_commits: u64,
+) -> Vec<GitCommitSummary> needs { std.sys.Fs } fails { ToolError } {
+    if max_commits == 0 { return [] }
+    let .Some(hid) = head_oid else { return [] }
+    let store = git.object.Store.open(repo) catch {
+        std.sys.IoError { kind, path: ep } => fail tool_err(
+            bcore.io_error_code(kind),
+            bcore.format_io_error(std.sys.IoError { kind, path: ep }),
+        ),
+        e => fail tool_err("git_error", fmt_git_error(e)),
+    }
+    let w = git.rev.Walk.new(git.rev.WalkOptions { max_count: max_commits })
+    w.push(hid)
+    let walked = w.walk(mut store) catch {
+        std.sys.IoError { kind, path: ep } => fail tool_err(
+            bcore.io_error_code(kind),
+            bcore.format_io_error(std.sys.IoError { kind, path: ep }),
+        ),
+        e => fail tool_err("git_error", fmt_git_error(e)),
+    }
+    let out: Vec<GitCommitSummary> = Vec.with_capacity(walked.len())
+    for item in walked {
+        out.push(GitCommitSummary {
+            oid: item.oid.to_hex(),
+            short: item.oid.short_hex(7),
+            summary: item.commit.summary.clone(),
+            author: item.commit.author.name.clone(),
+            time: fmt_git_time(item.commit.author.timestamp, item.commit.author.tz_offset_min),
+        })
+    }
+    out
+}
+
+priv fn collect_git_worktrees(repo: git.Repo, guard: RootGuard) -> Vec<GitWorktreeSummary> needs { std.sys.Fs } {
+    let wt_base = std.path.join(repo.common_dir, "worktrees")
+    let entries = match (try guard.list_confined_dir(wt_base)) {
+        .Ok((_, ents)) => ents,
+        .Err(_) => return [],
+    }
+    let out: Vec<GitWorktreeSummary> = []
+    for de in entries {
+        if !(de.kind is .Dir) || de.name.is_empty() || de.name.byte(0) == '.' { continue }
+        let admin_dir = std.path.join(wt_base, de.name)
+        let wt_path: str = ""
+        let stale = false
+        if read_small_wt_text(std.path.join(admin_dir, "gitdir"), guard) is .Some(gd_text) {
+            let line = git_first_line(gd_text)
+            if line.is_empty() {
+                stale = true
+            } else {
+                let joined = if std.path.is_abs(line) {
+                    std.path.normalize(line)
+                } else {
+                    std.path.normalize(std.path.join(admin_dir, line))
+                }
+                wt_path = if std.path.file_name_view(joined) is .Some(leaf) && leaf == ".git" {
+                    match std.path.parent_view(joined) {
+                        .Some(par) => par.to_owned(),
+                        .None => joined.clone(),
+                    }
+                } else {
+                    joined.clone()
+                }
+                // Never probe filesystem existence outside `--root`.
+                let allow_probe = match guard.root {
+                    .Some(r) => bwalk.is_under_root(wt_path, r) && bwalk.is_under_root(joined, r),
+                    .None => true,
+                }
+                if wt_path.is_empty() || !allow_probe || !bwalk.path_exists_safe(wt_path) || !bwalk.path_exists_safe(joined) {
+                    stale = true
+                }
+            }
+        } else {
+            stale = true
+        }
+        let (branch, head, detached): (Option<str>, str, bool) = match read_small_wt_text(std.path.join(admin_dir, "HEAD"), guard) {
+            .Some(h) => parse_wt_head(h),
+            .None => (.None, "(missing)", true),
+        }
+        out.push(GitWorktreeSummary { name: de.name.clone(), path: wt_path, head, branch, detached, stale })
+    }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+priv fn push_str_arr(mut w: bjson.PrettyJson, items: [str]) {
+    w.begin_array()
+    for i in 0..items.len() {
+        w.sep(i == 0)
+        w.str_val(items[i])
+    }
+    w.end_array()
+}
+
+/// Runs `bgit_snap` on `{ path, max_commits?, max_files? }` and returns compact JSON.
+pub fn run_bgit_snap(args: bjson.JValue, guard: RootGuard) -> str needs { std.sys.Fs } fails { ToolError } {
+    let raw_path = jobj_req_str(args, "path")?
+    let max_commits = jobj_opt_u64(args, "max_commits", 10u64, 100u64)?
+    let max_files = jobj_opt_u64(args, "max_files", 50u64, 500u64)?
+    let resolved = guard.resolve_path(raw_path)?
+    let repo = open_git_repo_confined(resolved, guard)?
+    verify_git_repo_confined(repo, guard)?
+    let display_root = if repo.bare { repo.git_dir.clone() } else { repo.root.clone() }
+    guard.check_canonical_inside(display_root)?
+
+    let branch = git.refs.head_branch(repo) catch {
+        std.sys.IoError { kind, path: ep } => fail tool_err(
+            bcore.io_error_code(kind),
+            bcore.format_io_error(std.sys.IoError { kind, path: ep }),
+        ),
+        e => fail tool_err("git_error", fmt_git_error(e)),
+    }
+    let head_oid_opt = git.refs.resolve_head(repo) catch {
+        std.sys.IoError { kind, path: ep } => fail tool_err(
+            bcore.io_error_code(kind),
+            bcore.format_io_error(std.sys.IoError { kind, path: ep }),
+        ),
+        e => fail tool_err("git_error", fmt_git_error(e)),
+    }
+    let detached = branch is .None && head_oid_opt is .Some(_)
+    let unborn = head_oid_opt is .None
+    let head_oid = match head_oid_opt { .Some(o) => o.to_hex(), .None => "" }
+    let head_short = match head_oid_opt { .Some(o) => o.short_hex(7), .None => "" }
+
+    let raw_status = git.status.status(repo, git.status.Options.default()) catch {
+        std.sys.IoError { kind, path: ep } => fail tool_err(
+            bcore.io_error_code(kind),
+            bcore.format_io_error(std.sys.IoError { kind, path: ep }),
+        ),
+        e => fail tool_err("git_error", fmt_git_error(e)),
+    }
+    let staged: u64 = 0
+    let unstaged: u64 = 0
+    let untracked: u64 = 0
+    let conflicts: u64 = 0
+    let staged_files: Vec<str> = []
+    let unstaged_files: Vec<str> = []
+    let untracked_files: Vec<str> = []
+    let conflict_files: Vec<str> = []
+    for e in raw_status {
+        if !(e.conflict is .None) {
+            conflicts += 1
+            if conflict_files.len() < max_files { conflict_files.push(e.path.clone()) }
+            continue
+        }
+        if e.worktree is .Untracked {
+            untracked += 1
+            if untracked_files.len() < max_files { untracked_files.push(e.path.clone()) }
+            continue
+        }
+        if e.worktree is .Ignored { continue }
+        if !(e.index is .Unchanged) {
+            staged += 1
+            if staged_files.len() < max_files { staged_files.push(e.path.clone()) }
+        }
+        if !(e.worktree is .Unchanged) {
+            unstaged += 1
+            if unstaged_files.len() < max_files { unstaged_files.push(e.path.clone()) }
+        }
+    }
+    let clean = staged == 0 && unstaged == 0 && untracked == 0 && conflicts == 0
+    let commits = collect_git_commits(repo, head_oid_opt, max_commits)?
+    let worktrees = collect_git_worktrees(repo, guard)
+
+    let w = bjson.PrettyJson.with_capacity(1024, false)
+    w.begin_object()
+    w.key("root", true); w.str_val(display_root)
+    w.key("bare", false); w.bool_val(repo.bare)
+    w.key("branch", false)
+    match branch { .Some(b) => w.str_val(b), .None => w.null_val() }
+    w.key("detached", false); w.bool_val(detached)
+    w.key("unborn", false); w.bool_val(unborn)
+    w.key("head_oid", false); w.str_val(head_oid)
+    w.key("head_short", false); w.str_val(head_short)
+    w.key("status", false)
+    w.begin_object()
+    w.key("clean", true); w.bool_val(clean)
+    w.key("staged", false); w.u64_val(staged)
+    w.key("unstaged", false); w.u64_val(unstaged)
+    w.key("untracked", false); w.u64_val(untracked)
+    w.key("conflicts", false); w.u64_val(conflicts)
+    w.key("staged_files", false); push_str_arr(mut w, staged_files.view_of())
+    w.key("unstaged_files", false); push_str_arr(mut w, unstaged_files.view_of())
+    w.key("untracked_files", false); push_str_arr(mut w, untracked_files.view_of())
+    w.key("conflict_files", false); push_str_arr(mut w, conflict_files.view_of())
+    w.end_object()
+    w.key("commits", false)
+    w.begin_array()
+    for i in 0..commits.len() {
+        let c = commits[i]
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("oid", true); w.str_val(c.oid)
+        w.key("short", false); w.str_val(c.short)
+        w.key("summary", false); w.str_val(c.summary)
+        w.key("author", false); w.str_val(c.author)
+        w.key("time", false); w.str_val(c.time)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("worktrees", false)
+    w.begin_array()
+    for i in 0..worktrees.len() {
+        let wt = worktrees[i]
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("name", true); w.str_val(wt.name)
+        w.key("path", false); w.str_val(wt.path)
+        w.key("head", false); w.str_val(wt.head)
+        w.key("branch", false)
+        match wt.branch { .Some(b) => w.str_val(b), .None => w.null_val() }
+        w.key("detached", false); w.bool_val(wt.detached)
+        w.key("stale", false); w.bool_val(wt.stale)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.into_str()
+}

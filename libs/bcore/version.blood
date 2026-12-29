@@ -2,7 +2,7 @@
 namespace bcore
 
 /// Release version of the `busyblood` toolkit.
-pub const TOOLKIT_VERSION: str = "0.2.2"
+pub const TOOLKIT_VERSION: str = "0.3.0"
 
 /// Pinned Blood toolchain version used to build this workspace.
 pub const BLOOD_TOOLCHAIN_VERSION: str = "0.0.26"

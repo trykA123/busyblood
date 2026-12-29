@@ -1,0 +1,330 @@
+/// Bounded ring-buffer multi-subscriber broadcast channel for SSE fan-out (`caps: []`).
+// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+namespace basync
+
+/// Error returned when receiving from a `BroadcastRx<T>`.
+@derive(Eq, Show, Copy)
+pub enum BroadcastError {
+    /// Subscriber fell behind the ring buffer and missed `skipped` messages; cursor advanced to oldest retained item.
+    Lagged { skipped: u64 },
+    /// All senders closed and all retained messages at or after the cursor were consumed.
+    Closed,
+    /// Non-blocking `try_recv` found no unread messages while at least one sender remains open.
+    Empty,
+    /// Wait deadline elapsed before a new message arrived or senders closed.
+    Timeout,
+    /// Supplied cancellation token or enclosing task scope was cancelled.
+    Cancelled,
+}
+
+/// Internal mutex-guarded ring buffer and waiter state for broadcast pub/sub.
+priv linear struct BroadcastState<T: std.Clone + std.Portable + std.Storable> {
+    cap: u64,
+    ring: Vec<Option<T>>,
+    tail: u64,
+    tx_count: u64,
+    rx_count: u64,
+    closed: bool,
+    next_id: u64,
+    waiters: Vec<WaiterEntry>,
+}
+
+/// Publishing handle for a bounded multi-subscriber broadcast ring buffer.
+pub struct BroadcastTx<T: std.Clone + std.Portable + std.Storable> {
+    priv inner: Shared<Mutex<BroadcastState<T>>>,
+}
+
+/// Subscribing handle reading from a bounded broadcast ring buffer via a monotonic sequence cursor.
+pub struct BroadcastRx<T: std.Clone + std.Portable + std.Storable> {
+    priv inner: Shared<Mutex<BroadcastState<T>>>,
+    priv next_seq: std.sync.Atomic<u64>,
+}
+
+/// Drops linear waiter entries inside `BroadcastState<T>` on final release.
+priv fn drop_broadcast_state<T: std.Clone + std.Portable + std.Storable>(move st: BroadcastState<T>) {
+    let BroadcastState {
+        cap: _, ring: _, tail: _, tx_count: _, rx_count: _, closed: _, next_id: _, waiters,
+    } = move st
+    drop_waiters(move waiters)
+}
+
+/// Allocates a bounded broadcast sender with zero initial subscribers (`cap` clamped to `>= 1`).
+pub fn BroadcastTx.new<T: std.Clone + std.Portable + std.Storable>(cap: u64) -> BroadcastTx<T> {
+    let eff_cap = if cap == 0u64 { 1u64 } else { cap }
+    let ring: Vec<Option<T>> = Vec.with_capacity(eff_cap)
+    for _ in 0u64..eff_cap {
+        ring.push(.None)
+    }
+    let st = BroadcastState<T> {
+        cap: eff_cap,
+        ring: move ring,
+        tail: 0u64,
+        tx_count: 1u64,
+        rx_count: 0u64,
+        closed: false,
+        next_id: 1u64,
+        waiters: Vec.new_linear(),
+    }
+    BroadcastTx<T> { inner: Shared.new_mutex(move st) }
+}
+
+/// Creates a bounded broadcast channel with an initial subscriber `(BroadcastTx<T>, BroadcastRx<T>)`.
+pub fn broadcast<T: std.Clone + std.Portable + std.Storable>(cap: u64) -> (BroadcastTx<T>, BroadcastRx<T>) {
+    let tx = BroadcastTx.new<T>(cap)
+    let rx = tx.subscribe()
+    (move tx, move rx)
+}
+
+/// Shares another producer handle; channel closes when the final `BroadcastTx` closes.
+pub fn BroadcastTx.share<T: std.Clone + std.Portable + std.Storable>(tx: BroadcastTx<T>) -> BroadcastTx<T> {
+    tx.inner.with_mutex { mut st =>
+        st.tx_count += 1u64
+    }
+    BroadcastTx<T> { inner: tx.inner.share() }
+}
+
+/// Publishes `value` into the ring buffer, wakes all parked subscribers, and returns active subscriber count.
+pub fn BroadcastTx.send<T: std.Clone + std.Portable + std.Storable>(tx: BroadcastTx<T>, move value: T) -> u64 {
+    let (rx_n, batch): (u64, Vec<WaiterEntry>) = tx.inner.with_mutex { mut st =>
+        let idx = st.tail % st.cap
+        st.ring[idx] = .Some(value.clone())
+        st.tail += 1u64
+        (st.rx_count, take_all_waiters(mut st.waiters))
+    }
+    wake_and_release_waiters(move batch)
+    rx_n
+}
+
+/// Creates a new subscriber starting at the current ring tail (receives messages published afterwards).
+pub fn BroadcastTx.subscribe<T: std.Clone + std.Portable + std.Storable>(tx: BroadcastTx<T>) -> BroadcastRx<T> {
+    let start_seq: u64 = tx.inner.with_mutex { mut st =>
+        st.rx_count += 1u64
+        st.tail
+    }
+    BroadcastRx<T> {
+        inner: tx.inner.share(),
+        next_seq: std.sync.Atomic.new(start_seq),
+    }
+}
+
+/// Returns the number of active subscribers.
+pub fn BroadcastTx.receiver_count<T: std.Clone + std.Portable + std.Storable>(tx: BroadcastTx<T>) -> u64 {
+    tx.inner.with_mutex { mut st => st.rx_count }
+}
+
+/// Returns the number of subscribers currently parked waiting for new messages.
+pub fn BroadcastTx.waiter_count<T: std.Clone + std.Portable + std.Storable>(tx: BroadcastTx<T>) -> u64 {
+    tx.inner.with_mutex { mut st => Vec.len_linear(st.waiters) }
+}
+
+/// Returns the bounded ring-buffer capacity.
+pub fn BroadcastTx.capacity<T: std.Clone + std.Portable + std.Storable>(tx: BroadcastTx<T>) -> u64 {
+    tx.inner.with_mutex { mut st => st.cap }
+}
+
+/// Returns the total number of messages published so far.
+pub fn BroadcastTx.len_sent<T: std.Clone + std.Portable + std.Storable>(tx: BroadcastTx<T>) -> u64 {
+    tx.inner.with_mutex { mut st => st.tail }
+}
+
+/// Closes this sender handle; when the last sender closes, wakes all parked subscribers.
+pub fn BroadcastTx.close<T: std.Clone + std.Portable + std.Storable>(move tx: BroadcastTx<T>) {
+    let BroadcastTx { inner } = move tx
+    let batch: Vec<WaiterEntry> = inner.with_mutex { mut st =>
+        if st.tx_count > 0u64 {
+            st.tx_count -= 1u64
+        }
+        if st.tx_count == 0u64 {
+            st.closed = true
+            take_all_waiters(mut st.waiters)
+        } else {
+            Vec.new_linear()
+        }
+    }
+    wake_and_release_waiters(move batch)
+    Shared.release_mutex_with(move inner) { move st =>
+        drop_broadcast_state(move st)
+    }
+}
+
+/// Reads next item or lag/closed/empty state under an already-locked `BroadcastState`.
+priv fn broadcast_read_locked<T: std.Clone + std.Portable + std.Storable>(
+    mut st: BroadcastState<T>,
+    next_seq: std.sync.Atomic<u64>,
+) -> Result<T, BroadcastError> {
+    let cur = next_seq.load(std.sync.Ordering.Acquire)
+    let oldest = if st.tail > st.cap { st.tail - st.cap } else { 0u64 }
+    if cur < oldest {
+        let skipped = oldest - cur
+        next_seq.store(oldest, std.sync.Ordering.Release)
+        return .Err(BroadcastError.Lagged { skipped: skipped })
+    }
+    if cur < st.tail {
+        let idx = cur % st.cap
+        let item_opt: Option<T> = match st.ring.get_cloned(idx) {
+            .Some(slot_opt) => move slot_opt,
+            .None => .None,
+        }
+        next_seq.store(cur + 1u64, std.sync.Ordering.Release)
+        if item_opt is .Some(val) {
+            return .Ok(val.clone())
+        }
+    }
+    if st.closed {
+        .Err(.Closed)
+    } else {
+        .Err(.Empty)
+    }
+}
+
+/// Attempts to receive the next message without blocking.
+/// Returns `BroadcastError.Lagged { skipped }` if this subscriber fell behind the ring buffer.
+pub fn BroadcastRx.try_recv<T: std.Clone + std.Portable + std.Storable>(rx: BroadcastRx<T>) -> Result<T, BroadcastError> {
+    rx.inner.with_mutex { mut st =>
+        broadcast_read_locked(mut st, rx.next_seq)
+    }
+}
+
+/// Atomically reads a message/lag/close or enqueues a waiter.
+priv fn broadcast_poll_or_arm<T: std.Clone + std.Portable + std.Storable>(
+    rx: BroadcastRx<T>,
+) -> PollOrArm<Result<T, BroadcastError>> {
+    rx.inner.with_mutex { mut st =>
+        let read_res = broadcast_read_locked(mut st, rx.next_seq)
+        if read_res is .Err(.Empty) {
+            let id = st.next_id
+            st.next_id = id + 1u64
+            let wf = new_wait_flag()
+            let queued = wf.share()
+            Vec.push_linear(mut st.waiters, WaiterEntry { id: id, flag: move queued })
+            PollOrArm.Wait { id: id, flag: move wf }
+        } else {
+            PollOrArm.Done { res: move read_res }
+        }
+    }
+}
+
+/// Unlinks a timed-out or cancelled broadcast waiter if still queued.
+priv fn broadcast_unlink<T: std.Clone + std.Portable + std.Storable>(rx: BroadcastRx<T>, id: u64) {
+    let removed: Option<WaiterEntry> = rx.inner.with_mutex { mut st =>
+        remove_waiter_by_id(mut st.waiters, id)
+    }
+    release_waiter_opt(move removed)
+}
+
+/// Blocks until the next message arrives, lag is reported, or all senders close.
+pub fn BroadcastRx.recv<T: std.Clone + std.Portable + std.Storable>(rx: BroadcastRx<T>) -> Result<T, BroadcastError> {
+    loop {
+        match move broadcast_poll_or_arm(rx) {
+            .Done { res } => return move res,
+            .Wait { id: _, flag } => {
+                wait_flag_forever(flag)
+                release_wait_flag(move flag)
+            },
+        }
+    }
+}
+
+/// Waits up to `timeout_ns` nanoseconds for the next message, lag notice, or channel close.
+pub fn BroadcastRx.recv_timeout<T: std.Clone + std.Portable + std.Storable>(
+    rx: BroadcastRx<T>,
+    timeout_ns: u64,
+) -> Result<T, BroadcastError> {
+    let start_ns = std.sync.wait_clock_ns()
+    let spent_ns: u64 = 0u64
+    loop {
+        match move broadcast_poll_or_arm(rx) {
+            .Done { res } => return move res,
+            .Wait { id, flag } => {
+                let rem = if timeout_ns == 0u64 { 0u64 } else { remaining_timeout_ns(start_ns, timeout_ns, spent_ns) }
+                if rem == 0u64 {
+                    broadcast_unlink(rx, id)
+                    release_wait_flag(move flag)
+                    let r2 = rx.try_recv()
+                    return std.Result.map_err(move r2) { move err =>
+                        if err == BroadcastError.Empty { BroadcastError.Timeout } else { err }
+                    }
+                }
+                let woke = wait_flag_timeout(flag, rem)
+                release_wait_flag(move flag)
+                if !woke {
+                    spent_ns = std.u64.saturating_add(spent_ns, rem)
+                    broadcast_unlink(rx, id)
+                    let r2 = rx.try_recv()
+                    return std.Result.map_err(move r2) { move err =>
+                        if err == BroadcastError.Empty { BroadcastError.Timeout } else { err }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Waits for the next message with a cancellation token and optional timeout.
+pub fn BroadcastRx.recv_cancel<T: std.Clone + std.Portable + std.Storable>(
+    rx: BroadcastRx<T>,
+    tok: std.tasks.CancelToken,
+    timeout_ns: Option<u64>,
+) -> Result<T, BroadcastError> needs { std.tasks.Tasks } {
+    if tok.is_cancelled() || std.tasks.scope_cancelled() {
+        return .Err(.Cancelled)
+    }
+    let start_ns = std.sync.wait_clock_ns()
+    let spent_ns: u64 = 0u64
+    loop {
+        match move broadcast_poll_or_arm(rx) {
+            .Done { res } => return move res,
+            .Wait { id, flag } => {
+                let rem_opt: Option<u64> = match timeout_ns {
+                    .Some(total) => .Some(remaining_timeout_ns(start_ns, total, spent_ns)),
+                    .None => .None,
+                }
+                let status = wait_flag_cancel(flag, tok, rem_opt)
+                release_wait_flag(move flag)
+                match status {
+                    .Ready => (),
+                    .Timeout => {
+                        broadcast_unlink(rx, id)
+                        let r2 = rx.try_recv()
+                        return std.Result.map_err(move r2) { move err =>
+                            if err == BroadcastError.Empty { BroadcastError.Timeout } else { err }
+                        }
+                    },
+                    .Cancelled => {
+                        broadcast_unlink(rx, id)
+                        return .Err(.Cancelled)
+                    },
+                }
+                if rem_opt is .Some(r) {
+                    spent_ns = std.u64.saturating_add(spent_ns, r)
+                }
+            },
+        }
+    }
+}
+
+/// Creates a fresh subscriber attached to the same broadcast channel at the current ring tail.
+pub fn BroadcastRx.resubscribe<T: std.Clone + std.Portable + std.Storable>(rx: BroadcastRx<T>) -> BroadcastRx<T> {
+    let start_seq: u64 = rx.inner.with_mutex { mut st =>
+        st.rx_count += 1u64
+        st.tail
+    }
+    BroadcastRx<T> {
+        inner: rx.inner.share(),
+        next_seq: std.sync.Atomic.new(start_seq),
+    }
+}
+
+/// Closes this subscriber handle, decrementing the active subscriber count.
+pub fn BroadcastRx.close<T: std.Clone + std.Portable + std.Storable>(move rx: BroadcastRx<T>) {
+    let BroadcastRx { inner, next_seq } = move rx
+    let _ = std.sync.Atomic.into_inner(move next_seq)
+    inner.with_mutex { mut st =>
+        if st.rx_count > 0u64 {
+            st.rx_count -= 1u64
+        }
+    }
+    Shared.release_mutex_with(move inner) { move st =>
+        drop_broadcast_state(move st)
+    }
+}

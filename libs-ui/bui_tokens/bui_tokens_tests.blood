@@ -175,3 +175,71 @@ test "FrameClock emits zero wakeups at rest and respects reduced motion" {
     let half = FrameClock.progress(base, base + 80_000_000u64, DURATION_FINDER_MS, false)
     assert (half - 0.5).abs() < 0.01
 }
+
+test "SpringSpec duration-bounce presets, extra durations, and ease curves match formulas" {
+    assert DURATION_MICRO_MS == 110u64
+    assert DURATION_POPOVER_MS == 160u64
+    assert DURATION_DROPDOWN_MS == 200u64
+    assert DURATION_MODAL_MS == 280u64
+    assert DURATION_PAGE_MS == 400u64
+    assert STAGGER_STEP_MS == 45u64
+    assert (EXIT_SPEED_RATIO - 0.8).abs() < 0.0001
+
+    let two_pi = std.f32.TAU
+    let s0 = SpringSpec.from_duration_bounce(0.5, 0.0)
+    assert (s0.stiffness - (two_pi / 0.5) * (two_pi / 0.5)).abs() < 0.01
+    assert s0.mass == 1.0
+    assert (s0.damping_ratio - 1.0).abs() < 0.0001
+
+    let sb = SpringSpec.from_duration_bounce(0.5, 0.3)
+    assert (sb.damping_ratio - 0.7).abs() < 0.0001
+
+    let so = SpringSpec.from_duration_bounce(0.5, -0.5)
+    assert (so.damping_ratio - 2.0).abs() < 0.0001
+
+    // NaN and zero duration fail safe to finite positive spring parameters.
+    let snan = SpringSpec.from_duration_bounce(std.f32.NAN, std.f32.NAN)
+    assert snan.stiffness.is_finite() && snan.stiffness > 0.0
+    assert snan.damping_ratio == 1.0
+
+    let szero = SpringSpec.from_duration_bounce(0.0, 0.0)
+    assert szero.stiffness.is_finite() && szero.stiffness > 0.0
+
+    let sn = SpringSpec.snappy()
+    let sm = SpringSpec.smooth()
+    let bo = SpringSpec.bouncy()
+    let ge = SpringSpec.gentle()
+    assert sn.stiffness > sm.stiffness && sm.stiffness > ge.stiffness
+    assert bo.damping_ratio < 0.8
+
+    assert ease_out_strong(0.0) == 0.0 && ease_out_strong(1.0) == 1.0
+    assert ease_in_out_std(0.0) == 0.0 && ease_in_out_std(1.0) == 1.0
+    assert ease_out_strong(0.25) > 0.65
+    assert ease_in_out_std(0.5) > 0.75
+}
+
+test "SpringState.step and cubic_bezier_eval stay stable under stiff/degenerate/NaN inputs" {
+    // Very stiff spring (omega * 0.004 > 2) must remain finite and settle without Euler blowup.
+    let stiff = SpringSpec { stiffness: 500_000.0, damping_ratio: 1.0, mass: 1.0 }
+    let s = SpringState.at(0.0)
+    s.set_target(100.0, false)
+    for _ in 0..30 {
+        let _ = s.step(stiff, 0.016, false)
+        assert s.pos.is_finite() && s.vel.is_finite()
+    }
+    assert (s.pos - 100.0).abs() < 1.0
+
+    // Infinite/NaN spring parameters fail safe to finite settled values.
+    let bad = SpringSpec { stiffness: std.f32.INFINITY, damping_ratio: std.f32.NAN, mass: 0.0 }
+    assert bad.damping().is_finite()
+    let sb = SpringState { pos: std.f32.NAN, vel: std.f32.INFINITY, target: 42.0 }
+    let _ = sb.step(bad, 0.016, false)
+    assert sb.pos.is_finite() && sb.vel.is_finite()
+
+    // Steep cubic-bezier with zero-slope inflection converges accurately within 16 iterations,
+    // and NaN control points return finite values.
+    let steep = cubic_bezier_eval(1.0, 0.0, 0.0, 1.0, 0.5)
+    assert (steep - 0.5).abs() < 0.001
+    let bad_bz = cubic_bezier_eval(std.f32.NAN, std.f32.NAN, std.f32.INFINITY, 1.0, 0.5)
+    assert bad_bz.is_finite()
+}

@@ -1,0 +1,151 @@
+/// Pure Blood polynomial smooth-min gooey bridge geometry and capped magnetic pull (`caps: []`).
+namespace bmotion
+
+/// Maximum magnetic pull displacement in logical pixels.
+pub const GOOEY_MAX_PULL_PX: f64 = 4.0
+
+/// Input rectangles and interaction reach for `gooey_bridge`.
+pub struct GooeyBridgeInput {
+    pub ax: f64
+    pub ay: f64
+    pub aw: f64
+    pub ah: f64
+    pub bx: f64
+    pub by: f64
+    pub bw: f64
+    pub bh: f64
+    pub reach: f64
+}
+
+/// Bridge strength, neck geometry, midpoint, and magnetic pull returned by `gooey_bridge`.
+@derive(Copy)
+pub struct GooeyBridgeResult {
+    pub active: bool
+    pub strength_permille: u64
+    pub neck_half_w: f64
+    pub mid_x: f64
+    pub mid_y: f64
+    pub pull_x: f64
+    pub pull_y: f64
+}
+
+priv fn gooey_sqrt(x: f64) -> f64 {
+    if !f64_is_finite(x) || x <= 0.0 {
+        return 0.0
+    }
+    let y = x
+    let scale: f64 = 1.0
+    let iters: u64 = 0
+    while y >= 4.0 && iters < 512 {
+        y *= 0.25
+        scale *= 2.0
+        iters += 1
+    }
+    while y < 0.25 && iters < 1024 {
+        y *= 4.0
+        scale *= 0.5
+        iters += 1
+    }
+    let g = 0.5 * (y + 1.0)
+    for _ in 0..8 {
+        g = 0.5 * (g + y / g)
+    }
+    g * scale
+}
+
+priv fn gooey_inactive() -> GooeyBridgeResult {
+    GooeyBridgeResult {
+        active: false,
+        strength_permille: 0,
+        neck_half_w: 0.0,
+        mid_x: 0.0,
+        mid_y: 0.0,
+        pull_x: 0.0,
+        pull_y: 0.0,
+    }
+}
+
+/// Polynomial smooth-min gooey bridge geometry and magnetic pull between two UI rects.
+/// Returns `active = false` at or beyond `reach` (zero draw at rest).
+pub fn gooey_bridge(inp: GooeyBridgeInput) -> GooeyBridgeResult {
+    if !f64_is_finite(inp.ax) ||
+        !f64_is_finite(inp.ay) ||
+        !f64_is_finite(inp.aw) ||
+        !f64_is_finite(inp.ah) ||
+        !f64_is_finite(inp.bx) ||
+        !f64_is_finite(inp.by) ||
+        !f64_is_finite(inp.bw) ||
+        !f64_is_finite(inp.bh) ||
+        !f64_is_finite(inp.reach) ||
+        inp.reach <= 0.0 ||
+        inp.aw <= 0.0 ||
+        inp.ah <= 0.0 ||
+        inp.bw <= 0.0 ||
+        inp.bh <= 0.0 {
+        return gooey_inactive()
+    }
+
+    let dx = f64_max(0.0, f64_max(inp.ax - (inp.bx + inp.bw), inp.bx - (inp.ax + inp.aw)))
+    let dy = f64_max(0.0, f64_max(inp.ay - (inp.by + inp.bh), inp.by - (inp.ay + inp.ah)))
+    let d = if dx == 0.0 {
+        dy
+    } else if dy == 0.0 {
+        dx
+    } else {
+        gooey_sqrt(dx * dx + dy * dy)
+    }
+
+    let k = inp.reach
+    if d >= k {
+        return gooey_inactive()
+    }
+
+    let h = f64_max(k - d, 0.0)
+    let s = (h * h) / (4.0 * k)
+    let t = f64_clamp((4.0 * s) / k, 0.0, 1.0)
+    let strength = std.num.min((t * 1000.0 + 0.5).to_u64(), 1000)
+    if strength == 0 {
+        return gooey_inactive()
+    }
+
+    let acx = inp.ax + 0.5 * inp.aw
+    let acy = inp.ay + 0.5 * inp.ah
+    let bcx = inp.bx + 0.5 * inp.bw
+    let bcy = inp.by + 0.5 * inp.bh
+
+    let pax = f64_clamp(bcx, inp.ax, inp.ax + inp.aw)
+    let pay = f64_clamp(bcy, inp.ay, inp.ay + inp.ah)
+    let pbx = f64_clamp(acx, inp.bx, inp.bx + inp.bw)
+    let pby = f64_clamp(acy, inp.by, inp.by + inp.bh)
+    let mid_x = 0.5 * (pax + pbx)
+    let mid_y = 0.5 * (pay + pby)
+
+    let vx = bcx - acx
+    let vy = bcy - acy
+    let base_half = if f64_abs(vx) >= f64_abs(vy) {
+        0.5 * f64_min(inp.ah, inp.bh)
+    } else {
+        0.5 * f64_min(inp.aw, inp.bw)
+    }
+    let neck_half_w = base_half * (0.28 + 0.52 * t)
+
+    let dist_c = gooey_sqrt(vx * vx + vy * vy)
+    let pull_x: f64 = 0.0
+    let pull_y: f64 = 0.0
+    if dist_c > 0.000001 {
+        let mag = f64_min(GOOEY_MAX_PULL_PX * t, 0.5 * dist_c)
+        let clamped_mag = f64_min(mag, GOOEY_MAX_PULL_PX)
+        pull_x = (vx / dist_c) * clamped_mag
+        pull_y = (vy / dist_c) * clamped_mag
+    }
+
+    GooeyBridgeResult {
+        active: true,
+        strength_permille: strength,
+        neck_half_w,
+        mid_x,
+        mid_y,
+        pull_x,
+        pull_y,
+    }
+}

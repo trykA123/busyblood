@@ -1,0 +1,390 @@
+/// Shell unwrapping, pipeline-aware tokenization, and v2 high-ROI vs neutral classifier for `bjsonl_audit`.
+namespace bmcp
+
+/// Classification outcome for a single shell segment in transcript auditing.
+@derive(Eq, Show)
+pub enum AuditCmdClass {
+    Busyblood { name: str },
+    HighRoiFallback { name: str, est_bytes: u64 },
+    NeutralSearch { name: str },
+    Other,
+}
+
+/// One simple command segment split out of a shell command string.
+pub struct AuditSegment {
+    pub tokens: Vec<str>
+    pub piped_from_prev: bool
+}
+
+priv fn is_busyblood_bin(cmd: str) -> bool {
+    cmd == "blog" || cmd == "bmap" || cmd == "byq" || cmd == "bgit"
+        || cmd == "bpdf" || cmd == "bgguf" || cmd == "bxml" || cmd == "bparq"
+        || cmd == "bmermaid" || cmd == "bimg" || cmd == "bdiff" || cmd == "bsql"
+        || cmd == "bbin" || cmd == "benv" || cmd == "bdoc" || cmd == "barc"
+        || cmd == "busyblood" || cmd == "bjsonl" || cmd == "bpty" || cmd == "bdeps"
+        || cmd == "bwatch" || cmd == "bpoly" || cmd == "bmcp" || cmd == "bgrep"
+        || cmd == "bjq" || cmd == "btoml" || cmd == "bcsv" || cmd == "bawk2"
+        || cmd == "blood-loc" || cmd == "blood-sd" || cmd == "bfd" || cmd == "bdu"
+}
+
+priv fn audit_strip_quotes(tok: str) -> str {
+    let n = tok.len()
+    if n >= 2 {
+        let a = tok.byte(0)
+        let b = tok.byte(n - 1)
+        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
+            return tok[1..n - 1].clone()
+        }
+    }
+    tok.clone()
+}
+
+priv fn audit_basename(tok: str) -> str {
+    let clean = audit_strip_quotes(tok)
+    let last_slash: u64 = 0
+    let has_slash = false
+    for i in 0..clean.len() {
+        if clean.byte(i) == '/' {
+            last_slash = i + 1
+            has_slash = true
+        }
+    }
+    if has_slash && last_slash < clean.len() {
+        clean[last_slash..clean.len()].clone()
+    } else {
+        clean
+    }
+}
+
+priv fn audit_is_env_assign(tok: str) -> bool {
+    if tok.is_empty() { return false }
+    let f = tok.byte(0)
+    if !((f >= 'A' && f <= 'Z') || (f >= 'a' && f <= 'z') || f == '_') { return false }
+    for i in 1..tok.len() {
+        let b = tok.byte(i)
+        if b == '=' { return true }
+        if !blex.is_ident_b(b) { return false }
+    }
+    false
+}
+
+priv fn audit_is_data_target(tok: str) -> bool {
+    let clean = audit_strip_quotes(tok)
+    if clean.is_empty() || clean.starts_with("-") { return false }
+    let base = audit_basename(clean)
+    if base == ".env" || base.starts_with(".env.") { return true }
+    let lo = blex.ascii_lower(clean)
+    lo.ends_with(".log") || lo.ends_with(".jsonl") || lo.ends_with(".ndjson")
+        || lo.ends_with(".pdf") || lo.ends_with(".xml") || lo.ends_with(".yaml")
+        || lo.ends_with(".yml") || lo.ends_with(".env")
+}
+
+/// Returns `true` when any token references a structured/log/env data file.
+pub fn audit_tokens_have_data(toks: [str]) -> bool {
+    for t in toks {
+        if audit_is_data_target(t) { return true }
+    }
+    false
+}
+
+/// Unescapes AGY double-JSON-encoded `CommandLine` strings cleanly.
+pub fn audit_unwrap_agy_cmd(raw: str) -> str {
+    let n = raw.len()
+    if n < 2 || raw.byte(0) != '"' { return raw.clone() }
+    if raw.byte(n - 1) == '"' {
+        let cur = std.json.Cursor.new(raw)
+        let dec: Option<str> = try {
+            let s = cur.as_str()?
+            let end_cur = std.json.Cursor.new(raw)
+            end_cur.skip_value()?
+            if end_cur.offset() == n { .Some(s) } else { .None }
+        } catch { std.json.Bad { .. } => .None }
+        if dec is .Some(s) { return s }
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 1
+    while j < n {
+        let b = raw.byte(j)
+        if b == '"' { return raw.clone() }
+        if b == '\\' && j + 1 < n {
+            let nx = raw.byte(j + 1)
+            if nx == 'n' { out.push_byte('\n'); j += 2; continue }
+            if nx == 'r' { out.push_byte('\r'); j += 2; continue }
+            if nx == 't' { out.push_byte('\t'); j += 2; continue }
+            if nx == '"' { out.push_byte('"'); j += 2; continue }
+            if nx == '\\' { out.push_byte('\\'); j += 2; continue }
+            if nx == '/' { out.push_byte('/'); j += 2; continue }
+        }
+        out.push_byte(b)
+        j += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_sh_sep(b: u8) -> bool {
+    b == '|' || b == ';' || b == '\n' || b == '&'
+}
+
+/// Splits a shell command into pipeline/chain segments preserving pipe state.
+pub fn audit_split_segments(cmd: str) -> Vec<AuditSegment> {
+    let out: Vec<AuditSegment> = []
+    let n = cmd.len()
+    let i: u64 = 0
+    let next_piped = false
+    while i < n {
+        let toks: Vec<str> = []
+        let in_sq = false
+        let in_dq = false
+        let ended_pipe = false
+        while i < n {
+            let b = cmd.byte(i)
+            if !in_sq && !in_dq && is_sh_sep(b) {
+                if b == '|' {
+                    if i + 1 < n && cmd.byte(i + 1) == '|' { i += 2 } else { i += 1; ended_pipe = true }
+                } else if b == '&' {
+                    if i + 1 < n && cmd.byte(i + 1) == '&' { i += 2 } else { i += 1 }
+                } else {
+                    i += 1
+                }
+                break
+            }
+            if b == ' ' || b == '\t' || b == '\r' { i += 1; continue }
+            let start = i
+            while i < n {
+                let c = cmd.byte(i)
+                if in_sq {
+                    if c == '\'' { in_sq = false }
+                    i += 1
+                } else if in_dq {
+                    if c == '\\' && i + 1 < n { i += 2 } else {
+                        if c == '"' { in_dq = false }
+                        i += 1
+                    }
+                } else {
+                    if c == '\'' { in_sq = true; i += 1 }
+                    else if c == '"' { in_dq = true; i += 1 }
+                    else if c == '\\' && i + 1 < n { i += 2 }
+                    else if c == ' ' || c == '\t' || c == '\r' || is_sh_sep(c) { break }
+                    else { i += 1 }
+                }
+            }
+            if i > start { toks.push(cmd[start..i].clone()) }
+        }
+        if !toks.is_empty() {
+            out.push(AuditSegment { tokens: move toks, piped_from_prev: next_piped })
+        }
+        next_piped = ended_pipe
+    }
+    out
+}
+
+priv fn audit_skip_wrappers(toks: [str]) -> u64 {
+    let idx: u64 = 0
+    while idx < toks.len() {
+        let t = toks[idx]
+        if audit_is_env_assign(t) { idx += 1; continue }
+        let base = audit_basename(t)
+        if base == "command" || base == "env" || base == "time" || base == "exec" || base == "sudo" {
+            idx += 1
+            while idx < toks.len() && (toks[idx].starts_with("-") || audit_is_env_assign(toks[idx])) { idx += 1 }
+            continue
+        }
+        if base == "nice" || base == "ionice" {
+            idx += 1
+            while idx < toks.len() && toks[idx].starts_with("-") {
+                let f = toks[idx]; idx += 1
+                if (f == "-n" || f == "-c") && idx < toks.len() { idx += 1 }
+            }
+            continue
+        }
+        if base == "timeout" {
+            idx += 1
+            while idx < toks.len() && toks[idx].starts_with("-") { idx += 1 }
+            if idx < toks.len() { idx += 1 }
+            continue
+        }
+        if base == "bslot" {
+            idx += 1
+            while idx < toks.len() {
+                let f = toks[idx]; idx += 1
+                if f == "--" { break }
+            }
+            continue
+        }
+        return idx
+    }
+    idx
+}
+
+/// Extracts inner script when invoking `bash|sh|zsh -c/-lc <script>`.
+pub fn audit_extract_subshell(toks: [str]) -> Option<str> {
+    let idx = audit_skip_wrappers(toks)
+    if idx >= toks.len() { return .None }
+    let base = audit_basename(toks[idx])
+    if base != "bash" && base != "sh" && base != "zsh" { return .None }
+    let j = idx + 1
+    while j < toks.len() {
+        let f = toks[j]
+        if f == "-euo" { j += 2; continue }
+        if f == "-c" || f == "-lc" || f == "-ec" || (f.starts_with("-") && !f.starts_with("--") && f.contains("c")) {
+            if j + 1 < toks.len() { return .Some(audit_strip_quotes(toks[j + 1])) }
+            return .None
+        }
+        if f.starts_with("-") { j += 1; continue }
+        return .None
+    }
+    .None
+}
+
+priv fn audit_classify_git(toks: [str], start: u64) -> AuditCmdClass {
+    let j = start + 1
+    while j < toks.len() {
+        let f = toks[j]
+        if f == "-C" || f == "-c" || f == "--git-dir" || f == "--work-tree" || f == "--namespace" {
+            j += 2; continue
+        }
+        if f.starts_with("-") { j += 1; continue }
+        if f == "status" { return .HighRoiFallback { name: "git status", est_bytes: 512 } }
+        if f == "log" { return .HighRoiFallback { name: "git log", est_bytes: 1024 } }
+        if f == "diff" {
+            for k in (j + 1)..toks.len() {
+                let df = toks[k]
+                if df == "--name-only" || df == "--quiet" || df == "--exit-code" || df == "--cached" || df == "--staged" {
+                    return .Other
+                }
+            }
+            return .HighRoiFallback { name: "git diff", est_bytes: 2048 }
+        }
+        return .Other
+    }
+    .Other
+}
+
+/// Classifies a single shell command segment under v2 `bjsonl audit` rules.
+pub fn audit_classify_tokens(toks: [str], pipe_data: bool) -> AuditCmdClass {
+    let idx = audit_skip_wrappers(toks)
+    if idx >= toks.len() { return .Other }
+    let base = audit_basename(toks[idx])
+    if is_busyblood_bin(base) { return .Busyblood { name: base } }
+    if base == "git" { return audit_classify_git(toks, idx) }
+    if base == "cat" {
+        let has_op = false
+        let has_redir = false
+        for j in (idx + 1)..toks.len() {
+            let f = toks[j]
+            if f.starts_with("<<") { return .Other }
+            if f == ">" || f == ">>" || f.starts_with(">") { has_redir = true; continue }
+            if !f.starts_with("-") { has_op = true }
+        }
+        if has_redir && !has_op { return .Other }
+        return .HighRoiFallback { name: "cat", est_bytes: 2048 }
+    }
+    if base == "sqlite3" || base == "jq" || base == "yq" || base == "xq" {
+        return .HighRoiFallback { name: base, est_bytes: 1024 }
+    }
+    if base == "pdftotext" || base == "readelf" || base == "objdump" {
+        return .HighRoiFallback { name: base, est_bytes: 2048 }
+    }
+    if base == "magick" || base == "identify" || base == "compare" {
+        return .HighRoiFallback { name: base, est_bytes: 512 }
+    }
+    if base == "python3" || base == "python" {
+        for j in (idx + 1)..toks.len() {
+            if toks[j] == "-c" { return .HighRoiFallback { name: "python3 -c", est_bytes: 1024 } }
+        }
+        return .Other
+    }
+    if base == "rg" || base == "grep" || base == "egrep" || base == "fgrep" {
+        let norm = if base == "egrep" || base == "fgrep" { "grep" } else { base }
+        if pipe_data || audit_tokens_have_data(toks[(idx + 1)..toks.len()]) {
+            return .HighRoiFallback { name: norm, est_bytes: 1536 }
+        }
+        return .NeutralSearch { name: norm }
+    }
+    .Other
+}
+
+/// Measures tool-result stdout bytes, stripping AGY's header and adding `<truncated N bytes>` counts.
+priv fn measure_audit_output_bytes(content: str) -> u64 {
+    let body_start: u64 = 0
+    if content.starts_with("Created At: ") {
+        let marker = "\nCommand output:\n"
+        if (try content.find(marker)) is .Ok(pos) { body_start = pos + marker.len() }
+    }
+    let body_len = if content.len() > body_start { content.len() - body_start } else { 0 }
+    let extra: u64 = 0
+    let needle = "<truncated "
+    let pos = body_start
+    while pos < content.len() {
+        let found = content.find_from(needle, pos) catch { std.NotFound { .. } => break }
+        let k = found + needle.len()
+        let acc: u64 = 0
+        let digits: u64 = 0
+        while k < content.len() && is_digit_byte(content.byte(k)) {
+            if digits < 15 { acc = acc * 10 + (content.byte(k) - '0').to_u64() }
+            digits += 1
+            k += 1
+        }
+        if digits > 0 && k + 7 <= content.len() && content[k..k + 7] == " bytes>" {
+            extra += acc
+            pos = k + 7
+        } else {
+            pos = found + needle.len()
+        }
+    }
+    body_len + extra
+}
+
+priv struct AuditFileCand {
+    priv path: str
+    priv mtime_ns: i64
+}
+
+priv fn lstat_regular_mtime(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let lst = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if lst.kind == .File { .Some(lst.modified.ns) } else { .None }
+}
+
+priv fn is_real_dir_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    let lst = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    lst.kind == .Dir
+}
+
+/// Discovers AGY/nested/flat JSONL transcripts sorted newest-first, skipping symlinks at every level.
+priv fn discover_transcripts(dir_guard: RootGuard, dir_path: str, recent: u64) -> Vec<str> needs { std.sys.Fs } fails { ToolError } {
+    let (_, entries) = dir_guard.list_confined_dir(dir_path)?
+    let found: Vec<AuditFileCand> = []
+    for ent in entries {
+        if ent.kind == .Symlink { continue }
+        let child = std.path.join(dir_path, ent.name)
+        if ent.kind == .Dir {
+            if !is_real_dir_nofollow(child) { continue }
+            let sys_gen = std.path.join(child, ".system_generated")
+            let logs_dir = std.path.join(sys_gen, "logs")
+            if is_real_dir_nofollow(sys_gen) && is_real_dir_nofollow(logs_dir) {
+                let agy_p = std.path.join(logs_dir, "transcript.jsonl")
+                if lstat_regular_mtime(agy_p) is .Some(mt) {
+                    found.push(AuditFileCand { path: move agy_p, mtime_ns: mt })
+                    continue
+                }
+            }
+            let flat_p = std.path.join(child, "transcript.jsonl")
+            if lstat_regular_mtime(flat_p) is .Some(mt) {
+                found.push(AuditFileCand { path: move flat_p, mtime_ns: mt })
+            }
+        } else if ent.kind == .File && (ent.name.ends_with(".jsonl") || ent.name.ends_with(".ndjson")) {
+            if lstat_regular_mtime(child) is .Some(mt) {
+                found.push(AuditFileCand { path: move child, mtime_ns: mt })
+            }
+        }
+    }
+    found.sort_by { a, b =>
+        if a.mtime_ns > b.mtime_ns { .Less }
+        else if a.mtime_ns < b.mtime_ns { .Greater }
+        else { std.text.cmp(a.path, b.path) }
+    }
+    let lim = if recent > 0 && found.len() > recent { recent } else { found.len() }
+    let out: Vec<str> = Vec.with_capacity(lim)
+    for i in 0..lim { out.push(found[i].path.clone()) }
+    out
+}

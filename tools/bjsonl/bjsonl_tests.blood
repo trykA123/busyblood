@@ -167,3 +167,85 @@ test "CLI contract: empty file, slice --from/--lines/--grep, aliases, version, T
         assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_error"
     }
 }
+
+test "audit v2 parses AGY double-encoded and truncated tool_calls, correlates output bytes, and separates high-ROI vs neutral search" {
+    let agy = "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"\\\"git -C repo status && git log -n 5 && bgit snap --json\\\"\"}}]}\n"
+        .concat("{\"type\":\"GENERIC\",\"exit_code\":0,\"content\":\"Created At: 2026-01-01T00:00:00Z\\nCommand output:\\nhello world\\n<truncated 1200 bytes>\"}\n")
+        .concat("{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"\\\"rg SignalSource crates/ && grep -rn foo src/ && git diff --name-only && cat <<EOF > out.txt\"}}]}\n")
+        .concat("{\"type\":\"GENERIC\",\"exit_code\":0,\"content\":\"Created At: 2026-01-01T00:00:00Z\\nCommand output:\\nsrc/a.rs:1:foo\\n\"}\n")
+        .concat("{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\",\"arguments\":{\"commandLine\":\"tar -tzf a.tar.gz && tar -xzf b.tar.gz && unzip -l c.zip && rg ERROR app.log\"}}]}\n")
+        .concat("{\"type\":\"GENERIC\",\"exit_code\":0,\"content\":\"Created At: 2026-01-01T00:00:00Z\\nCommand output:\\nfile1\\nfile2\\n\"}\n")
+        .concat("{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"\\\"bash -c \\\\\\\"sqlite3 app.db '.tables' && jq . a.json && pdftotext doc.pdf -\\\\\\\"\\n<truncated 400 bytes>\"}}]}\n")
+        .concat("{\"type\":\"function_call\",\"name\":\"exec_command\",\"call_id\":\"c1\",\"arguments\":\"{\\\"cmd\\\":\\\"readelf -h app.bin && magick identify a.png\\\"}\"}\n")
+        .concat("{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"ELF header bytes here\"}\n")
+    let raw: [u8] = agy
+    let acc = AuditAcc.new(btest.test_sip_key())
+    acc.begin_file()
+    scan_slice_lines(raw, { ln, line =>
+        acc.feed_line(ln, line, false)?
+        true
+    })?
+    acc.end_file()
+    let rep = acc.finish(20)
+    assert rep.files_scanned == 1
+    assert rep.high_roi_busyblood == 1
+    // High-ROI fallbacks: git status, git log, tar (-t), unzip (-l), rg (.log),
+    // sqlite3, jq, pdftotext, readelf, magick = 10
+    assert rep.high_roi_fallbacks == 10
+    // Neutral searches: rg SignalSource crates/, grep -rn foo src/ = 2
+    assert rep.neutral_search_total == 2
+    assert rep.fallback_total == 12
+    // Correlated bytes: (12 + 1200) + 12 + 21 + unmatched (1024+1024+2048) = 5341
+    assert rep.est_fallback_stdout_bytes > 5_000
+    assert rep.est_fallback_tokens == (rep.est_fallback_stdout_bytes + 3) / 4
+
+    let j = format_audit_json(rep, bcore.OutputBudget.default())
+    assert j is .Ok(_)
+    if j is .Ok(txt) {
+        let cur = std.json.Cursor.new(txt)
+        assert cur.field("files_scanned")?.as_u64()? == 1
+        assert cur.field("high_roi_busyblood")?.as_u64()? == 1
+        assert cur.field("high_roi_fallbacks")?.as_u64()? == 10
+        assert cur.field("neutral_search_total")?.as_u64()? == 2
+        assert cur.field("est_fallback_stdout_bytes")?.as_u64()? > 5_000
+        assert cur.field("est_fallback_tokens")?.as_u64()? > 1_200
+    }
+}
+
+test "audit CLI supports multi-file positional args and --dir --recent aggregation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bjsonl-audit-dir-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let s1 = std.path.join(td.path(), "sess-a/.system_generated/logs")
+        let s2 = std.path.join(td.path(), "sess-b/.system_generated/logs")
+        std.sys.Fs.make_dir_all(s1)?
+        std.sys.Fs.make_dir_all(s2)?
+        let f1 = std.path.join(s1, "transcript.jsonl")
+        let f2 = std.path.join(s2, "transcript.jsonl")
+        std.sys.write_text(f1, "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"\\\"bgit snap --json\\\"\"}}]}\n")?
+        std.sys.write_text(f2, "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"\\\"git status && rg foo src/\\\"\"}}]}\n")?
+
+        // Multi-file positional audit
+        assert run_cli(["audit", f1, f2, "--json"]) == 0
+        let c1 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert c1.field("files_scanned")?.as_u64()? == 2
+        assert c1.field("high_roi_busyblood")?.as_u64()? == 1
+        assert c1.field("high_roi_fallbacks")?.as_u64()? == 1
+        assert c1.field("neutral_search_total")?.as_u64()? == 1
+        assert bcore.fmt_fixed2(c1.field("high_roi_adoption_pct")?.as_f64()?) == "50.00"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --dir --recent 1
+        assert run_cli(["audit", "--dir", td.path(), "--recent", "1", "--json"]) == 0
+        let c2 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert c2.field("files_scanned")?.as_u64()? == 1
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --dir --recent 25 (all 2)
+        assert run_cli(["audit", "--dir", td.path(), "--recent", "25", "--json"]) == 0
+        let c3 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert c3.field("files_scanned")?.as_u64()? == 2
+        assert c3.field("high_roi_busyblood")?.as_u64()? == 1
+        assert c3.field("high_roi_fallbacks")?.as_u64()? == 1
+    }
+}

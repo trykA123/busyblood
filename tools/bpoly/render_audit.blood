@@ -1,0 +1,295 @@
+/// JSON and human-readable text formatters for `bpoly parity` and `bpoly caps`.
+namespace bpoly
+
+/// Formats `ParityReport` as compact single-line JSON (`schema_version: "bpoly.parity.v1"`).
+pub fn format_parity_json(rep: ParityReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let w = bjson.PrettyJson.with_capacity(1024 + rep.packages.len() * 192, false)
+    w.begin_object()
+    w.key("schema_version", true); w.str_val("bpoly.parity.v1")
+    w.key("ok", false); w.bool_val(rep.ok)
+    w.key("src_root", false); w.str_val(rep.src_root)
+    w.key("target_root", false); w.str_val(rep.target_root)
+    w.key("expected_rev", false)
+    match rep.expected_rev {
+        .Some(er) => w.str_val(er),
+        .None => w.null_val(),
+    }
+    w.key("summary", false)
+    w.begin_object()
+    w.key("packages_total", true); w.u64_val(rep.packages.len())
+    w.key("identical", false); w.u64_val(rep.identical_count)
+    w.key("drifted", false); w.u64_val(rep.drifted_count)
+    w.key("unreadable", false); w.u64_val(rep.unreadable_count)
+    w.key("symlink_rejected", false); w.u64_val(rep.symlink_rejected_count)
+    w.key("missing_in_target", false); w.u64_val(rep.missing_in_target_count)
+    w.key("extra_in_target", false); w.u64_val(rep.extra_in_target_count)
+    w.key("files_hashed", false); w.u64_val(rep.files_hashed)
+    w.key("files_modified", false); w.u64_val(rep.files_modified)
+    w.key("files_missing_in_target", false); w.u64_val(rep.files_missing_in_target)
+    w.key("files_extra_in_target", false); w.u64_val(rep.files_extra_in_target)
+    w.key("files_unreadable", false); w.u64_val(rep.files_unreadable)
+    w.key("file_errors", false); w.u64_val(rep.file_errors.len())
+    w.key("git_pins_total", false); w.u64_val(rep.git_pins.len())
+    w.key("stale_pins", false); w.u64_val(rep.stale_pins)
+    w.end_object()
+
+    w.key("packages", false)
+    if rep.packages.is_empty() {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        for i in 0..rep.packages.len() {
+            let p = rep.packages[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("package", true); w.str_val(p.package_key)
+            w.key("status", false); w.str_val(p.status)
+            w.key("files_checked", false); w.u64_val(p.files_checked)
+            w.key("files_identical", false); w.u64_val(p.files_identical)
+            w.key("diffs", false)
+            if p.diffs.is_empty() {
+                w.empty_array()
+            } else {
+                w.begin_array()
+                for j in 0..p.diffs.len() {
+                    let d = p.diffs[j]
+                    w.sep(j == 0)
+                    w.begin_object()
+                    w.key("file", true); w.str_val(d.file)
+                    w.key("kind", false); w.str_val(d.kind)
+                    w.key("src_sha256", false); w.str_val(d.src_sha256)
+                    w.key("target_sha256", false); w.str_val(d.target_sha256)
+                    if !d.error.is_empty() {
+                        w.key("error", false); w.str_val(d.error)
+                    }
+                    w.end_object()
+                }
+                w.end_array()
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.key("file_errors", false)
+    if rep.file_errors.is_empty() {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        for i in 0..rep.file_errors.len() {
+            let fe = rep.file_errors[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("root", true); w.str_val(fe.root)
+            w.key("path", false); w.str_val(fe.path)
+            w.key("code", false); w.str_val(fe.code)
+            w.key("detail", false); w.str_val(fe.detail)
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.key("git_pins", false)
+    if rep.git_pins.is_empty() {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        for i in 0..rep.git_pins.len() {
+            let pin = rep.git_pins[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("manifest", true); w.str_val(pin.manifest)
+            w.key("dep", false); w.str_val(pin.dep_name)
+            w.key("url", false); w.str_val(pin.url)
+            w.key("path", false); w.str_val(pin.path)
+            w.key("rev", false); w.str_val(pin.rev)
+            w.key("tag", false); w.str_val(pin.tag)
+            w.key("branch", false); w.str_val(pin.branch)
+            w.key("status", false); w.str_val(pin.status)
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.end_object()
+    w.newline()
+    let rendered = w.into_str()
+    if budget.max_bytes > 0 && rendered.len() > budget.max_bytes {
+        return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)")
+    }
+    .Ok(move rendered)
+}
+
+/// Formats `ParityReport` as a concise human-readable summary.
+pub fn format_parity_text(rep: ParityReport) -> str {
+    let out = std.text.with_capacity(512 + rep.packages.len() * 96)
+    let status = if rep.ok { "OK" } else { "DRIFT" }
+    out.push("bpoly parity [${status}]: packages=${rep.packages.len()} identical=${rep.identical_count} drifted=${rep.drifted_count} unreadable=${rep.unreadable_count} symlink_rejected=${rep.symlink_rejected_count} missing=${rep.missing_in_target_count} extra=${rep.extra_in_target_count} hashed=${rep.files_hashed} file_errors=${rep.file_errors.len()} git_pins=${rep.git_pins.len()} stale_pins=${rep.stale_pins}\n")
+    for p in rep.packages {
+        out.push("  [${p.status}] ${p.package_key} (${p.files_identical}/${p.files_checked} files identical)\n")
+        for d in p.diffs {
+            if d.error.is_empty() {
+                out.push("    - ${d.kind}: ${d.file}\n")
+            } else {
+                out.push("    - ${d.kind}: ${d.file} (${d.error})\n")
+            }
+        }
+    }
+    for fe in rep.file_errors {
+        out.push("  [${fe.code}] ${fe.path}: ${fe.detail}\n")
+    }
+    for pin in rep.git_pins {
+        let ref_txt = if !pin.rev.is_empty() { pin.rev.clone() } else if !pin.tag.is_empty() { "tag:${pin.tag}" } else { "<none>" }
+        out.push("  [pin:${pin.status}] ${pin.manifest} -> ${pin.dep_name} (${ref_txt})\n")
+    }
+    out
+}
+
+priv fn push_dep_array(mut w: bjson.PrettyJson, deps: [DepSpec]) {
+    if deps.is_empty() {
+        w.empty_array()
+        return
+    }
+    w.begin_array()
+    for i in 0..deps.len() {
+        let d = deps[i]
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("name", true); w.str_val(d.name)
+        w.key("source", false); w.str_val(d.source_kind)
+        if !d.path.is_empty() {
+            w.key("path", false); w.str_val(d.path)
+        }
+        if !d.git_url.is_empty() {
+            w.key("url", false); w.str_val(d.git_url)
+        }
+        if !d.git_rev.is_empty() {
+            w.key("rev", false); w.str_val(d.git_rev)
+        }
+        if !d.git_tag.is_empty() {
+            w.key("tag", false); w.str_val(d.git_tag)
+        }
+        w.key("caps", false); push_str_vec(mut w, d.caps.view_of())
+        if d.allow_ffi {
+            w.key("allow_ffi", false); w.bool_val(true)
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Formats `CapsReport` as compact single-line JSON (`schema_version: "bpoly.caps.v1"`).
+pub fn format_caps_json(rep: CapsReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let w = bjson.PrettyJson.with_capacity(1024 + rep.packages.len() * 256, false)
+    w.begin_object()
+    w.key("schema_version", true); w.str_val("bpoly.caps.v1")
+    w.key("ok", false); w.bool_val(rep.ok)
+    w.key("workspace_root", false); w.str_val(rep.workspace_root)
+    w.key("max_caps", false)
+    match rep.max_caps {
+        .Some(mc) => push_str_vec(mut w, mc.view_of()),
+        .None => w.null_val(),
+    }
+    w.key("summary", false)
+    w.begin_object()
+    w.key("workspaces", true); w.u64_val(rep.workspaces.len())
+    w.key("packages", false); w.u64_val(rep.packages.len())
+    w.key("lib_packages", false); w.u64_val(rep.lib_packages_count)
+    w.key("lib_files_scanned", false); w.u64_val(rep.lib_files_scanned)
+    w.key("violations", false); w.u64_val(rep.violations.len())
+    w.end_object()
+
+    w.key("workspaces", false)
+    if rep.workspaces.is_empty() {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        for i in 0..rep.workspaces.len() {
+            let ws = rep.workspaces[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("path", true); w.str_val(ws.rel_path)
+            w.key("toolchain", false)
+            match ws.toolchain {
+                .Some(tc) => w.str_val(tc),
+                .None => w.null_val(),
+            }
+            w.key("members", false); push_str_vec(mut w, ws.members.view_of())
+            w.key("grants", false); push_str_vec(mut w, ws.grants.view_of())
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.key("packages", false)
+    if rep.packages.is_empty() {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        for i in 0..rep.packages.len() {
+            let p = rep.packages[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("path", true); w.str_val(p.rel_path)
+            w.key("name", false); w.str_val(p.name)
+            w.key("version", false); w.str_val(p.version)
+            w.key("toolchain", false)
+            match p.toolchain {
+                .Some(tc) => w.str_val(tc),
+                .None => w.null_val(),
+            }
+            w.key("is_lib", false); w.bool_val(p.is_lib)
+            w.key("caps", false); push_str_vec(mut w, p.caps.view_of())
+            w.key("test_caps", false); push_str_vec(mut w, p.test_caps.view_of())
+            w.key("ffi", false); w.bool_val(p.has_ffi)
+            w.key("ffi_nonempty", false); w.bool_val(p.ffi_nonempty)
+            w.key("deps", false); push_dep_array(mut w, p.deps.view_of())
+            w.key("test_deps", false); push_dep_array(mut w, p.test_deps.view_of())
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.key("violations", false)
+    if rep.violations.is_empty() {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        for i in 0..rep.violations.len() {
+            let v = rep.violations[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("code", true); w.str_val(v.code)
+            w.key("file", false); w.str_val(v.file)
+            w.key("line", false); w.u64_val(v.line)
+            w.key("package", false); w.str_val(v.package_name)
+            w.key("detail", false); w.str_val(v.detail)
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.end_object()
+    w.newline()
+    let rendered = w.into_str()
+    if budget.max_bytes > 0 && rendered.len() > budget.max_bytes {
+        return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)")
+    }
+    .Ok(move rendered)
+}
+
+/// Formats `CapsReport` as a concise human-readable summary.
+pub fn format_caps_text(rep: CapsReport) -> str {
+    let out = std.text.with_capacity(512 + rep.packages.len() * 80)
+    let status = if rep.ok { "OK" } else { "FAIL" }
+    out.push("bpoly caps [${status}]: workspaces=${rep.workspaces.len()} packages=${rep.packages.len()} libs=${rep.lib_packages_count} lib_files=${rep.lib_files_scanned} violations=${rep.violations.len()}\n")
+    for p in rep.packages {
+        let kind = if p.is_lib { "lib" } else { "pkg" }
+        let caps_txt = if p.caps.is_empty() { "[]" } else { "[.${std.text.join(p.caps, ", .")}]" }
+        out.push("  [${kind}] ${p.name} (${p.rel_path}) caps=${caps_txt}\n")
+    }
+    for v in rep.violations {
+        out.push("  [VIOLATION:${v.code}] ${v.file}:${v.line}: ${v.detail}\n")
+    }
+    out
+}

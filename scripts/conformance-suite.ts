@@ -1,4 +1,4 @@
-// Cross-CLI black-box conformance suite for all 22 busyblood binaries.
+// Cross-CLI black-box conformance suite for all 24 busyblood binaries.
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -186,7 +186,7 @@ writeFileSync(join(gitRepo, "sub", "code.rs"), "fn f() -> i32 { 2 }\n");
 writeFileSync(join(gitRepo, "extra.txt"), "one\ntwo\n");
 git(["add", "sub/code.rs", "extra.txt"]); git(["commit", "-q", "-m", "c2"]);
 
-// 1. Missing files (all 19 file/path-taking tools) + bgit -C fail-closed
+// 1. Missing files (all 20 file/path-taking tools) + bgit -C fail-closed
 const missing = join(tmp, "no_such_file_99182");
 const fileCalls: Array<[string, string[]]> = [
   ["barc", ["inspect", missing]], ["bbin", ["inspect", missing]], ["bdeps", ["summary", missing]],
@@ -194,8 +194,8 @@ const fileCalls: Array<[string, string[]]> = [
   ["bgguf", ["info", missing]], ["bgit", ["snap", missing]], ["bimg", ["info", missing]],
   ["bjsonl", ["schema", missing]], ["blog", ["triage", missing]], ["bmap", [missing]],
   ["bmermaid", ["check", missing]], ["bparq", ["info", missing]], ["bpdf", ["info", missing]],
-  ["bsql", ["info", missing]], ["bwatch", ["--timeout", "100", missing]], ["bxml", ["stats", missing]],
-  ["byq", ["check", missing]],
+  ["bpoly", ["scan", missing]], ["bsql", ["info", missing]], ["bwatch", ["--timeout", "100", missing]],
+  ["bxml", ["stats", missing]], ["byq", ["check", missing]],
 ];
 for (const [t, a] of fileCalls) {
   const r = run(t, [...a, "--json"]);
@@ -357,8 +357,8 @@ if (uid !== 0) {
 // 10. --version, -V, --version --json, --quiet (verified trigger + suppression), aliases, & QA tools
 const allTools = [
   "barc", "bbin", "bdeps", "bdiff", "bdoc", "benv", "bgguf", "bgit", "bimg",
-  "bjsonl", "blog", "bmap", "bmermaid", "bparq", "bpdf", "bpty", "bslot", "bsql",
-  "bwatch", "bxml", "byq", "busyblood",
+  "bjsonl", "blog", "bmap", "bmcp", "bmermaid", "bparq", "bpdf", "bpoly", "bpty",
+  "bslot", "bsql", "bwatch", "bxml", "byq", "busyblood",
 ];
 for (const t of allTools) {
   const rv = run(t, ["--version"]);

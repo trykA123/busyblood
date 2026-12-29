@@ -1,0 +1,676 @@
+/// Unit, integration, negative-control, and 1T-vs-MT determinism tests for `bpoly`.
+namespace bpoly
+
+priv fn write_file_all(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    std.sys.write_text(path, content)?
+}
+
+test "scan_blood_source handles canonical markers, untagged workarounds, and ignores string literals" {
+    let src = "namespace demo\n"
+        .concat("pub fn example() -> str {\n")
+        .concat("    let fake1 = \"// blood-polyfill(0.0.26): fake_in_str -> never\"\n")
+        .concat("    let fake2 = r\"// TODO(blood 0.0.26): fake_raw_todo\"\n")
+        .concat("    let fake3 = \"\"\"\n")
+        .concat("// workaround for blood 0.0.26 inside triple quote\n")
+        .concat("\"\"\"\n")
+        .concat("    // blood-polyfill(0.0.26): audited_sha256 -> retire when std.crypto audited\n")
+        .concat("    // blood-polyfill(0.0.25): old_shim -> retire now\n")
+        .concat("    // TODO(blood 0.0.26): remove once upstream supports this\n")
+        .concat("    // workaround for 0.0.26 missing slice method\n")
+        .concat("    // local polyfill for 0.0.26 parser\n")
+        .concat("    fake1.concat(fake2).concat(fake3)\n")
+        .concat("}\n")
+
+    let target = ScanTarget { root: "/repo", file: "demo/a.blood", active_toolchain: "0.0.26" }
+    let (markers, untagged) = scan_blood_source(target, src)
+    assert markers.len() == 2
+    assert markers[0].line == 8
+    assert markers[0].version == "0.0.26"
+    assert markers[0].status == "current"
+    assert markers[0].tag == "audited_sha256"
+    assert markers[0].retire_target == "retire when std.crypto audited"
+
+    assert markers[1].line == 9
+    assert markers[1].version == "0.0.25"
+    assert markers[1].status == "upgrade_due"
+    assert markers[1].tag == "old_shim"
+    assert markers[1].retire_target == "retire now"
+
+    assert untagged.len() == 3
+    assert untagged[0].line == 10
+    assert untagged[0].reason == "untagged_todo_blood"
+    assert untagged[1].line == 11
+    assert untagged[1].reason == "untagged_workaround"
+    assert untagged[2].line == 12
+    assert untagged[2].reason == "untagged_polyfill"
+}
+
+test "parse_polyfills_registry_entries extracts documented tags, locations, and skips template placeholders" {
+    let md = "# Registry\n"
+        .concat("```blood\n")
+        .concat("// blood-polyfill(0.0.26): <missing feature> -> retire when <upstream> lands\n")
+        .concat("```\n")
+        .concat("| `// blood-polyfill(0.0.26): alpha_tag` | `libs/a.blood` | gap |\n")
+        .concat("| `// blood-polyfill(0.0.26): beta tag with spaces` | `libs/b/{x,y}.blood` | gap |\n")
+        .concat("- update to `// blood-polyfill(<new_ver>): ...`\n")
+    let entries = parse_polyfills_registry_entries(md)
+    assert entries.len() == 2
+    assert entries[0].tag == "alpha_tag"
+    assert entries[0].locations.len() == 1 && entries[0].locations[0] == "libs/a.blood"
+    assert entries[1].tag == "beta tag with spaces"
+    assert entries[1].locations.len() == 2 && entries[1].locations[0] == "libs/b/x.blood" && entries[1].locations[1] == "libs/b/y.blood"
+}
+
+test "scan_ambient_os_probes ignores comments and strings but catches real probes" {
+    let src = "namespace mylib\n"
+        .concat("/// Callers pass `std.os.host_arch_raw()` from main.\n")
+        .concat("// Never call std.os.host_cpu() inside a library.\n")
+        .concat("pub fn doc_str() -> str { \"std.os.host_arch_raw() std.os.host_cpu()\" }\n")
+        .concat("pub fn bad_one() {\n")
+        .concat("    let _ = std.os.host_arch_raw()\n")
+        .concat("    let _ = std . os . host_cpu()\n")
+        .concat("}\n")
+    let hits = scan_ambient_os_probes(src)
+    assert hits.len() == 2
+    assert hits[0].0 == 6
+    assert hits[0].1 == "std.os.host_arch_raw"
+    assert hits[1].0 == 7
+    assert hits[1].1 == "std.os.host_cpu"
+}
+
+test "bpoly scan end-to-end: clean, upgrade_due, untagged, and registry drift" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("bpoly-scan-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        write_file_all(
+            std.path.join(root, "workspace.blood"),
+            "Workspace {\n    toolchain: \"0.0.26\"\n    members: [\"libs/*\"]\n    grants: []\n}\n",
+        )?
+        write_file_all(
+            std.path.join(root, "libs/POLYFILLS.md"),
+            "| `// blood-polyfill(0.0.26): shim_one` | `libs/a/lib.blood` | gap |\n| `// blood-polyfill(0.0.26): retired_tag` | `old.blood` | old |\n",
+        )?
+        write_file_all(
+            std.path.join(root, "libs/a/package.blood"),
+            "Package {\n    name: \"a\"\n    src: \".\"\n    caps: []\n}\n",
+        )?
+        write_file_all(
+            std.path.join(root, "libs/a/lib.blood"),
+            "namespace a\n// blood-polyfill(0.0.26): shim_one -> retire in 0.0.27\npub fn f() -> u64 { 1 }\n",
+        )?
+
+        // Clean run: orphaned_registry does NOT fail --strict, current == 1, ok == true
+        let rc_ok = run_cli(["scan", root.clone(), "--strict", "--json"])
+        assert rc_ok == 0u8
+        let cur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert cur.field("schema_version")?.as_str()? == "bpoly.scan.v1"
+        assert cur.field("ok")?.as_bool()? == true
+        assert cur.field("summary")?.field("current")?.as_u64()? == 1
+        assert cur.field("summary")?.field("upgrade_due")?.as_u64()? == 0
+        assert cur.field("summary")?.field("untagged")?.as_u64()? == 0
+        assert cur.field("summary")?.field("unregistered_tags")?.as_u64()? == 0
+        assert cur.field("summary")?.field("orphaned_registry_tags")?.as_u64()? == 1
+        assert cur.field("orphaned_registry")?.index(0)?.as_str()? == "retired_tag"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Toolchain bump triggers upgrade_due and fails --strict
+        let rc_up = run_cli(["scan", root.clone(), "--toolchain", "0.0.27", "--strict", "--json"])
+        assert rc_up == 1u8
+        let cur2 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert cur2.field("ok")?.as_bool()? == false
+        assert cur2.field("summary")?.field("upgrade_due")?.as_u64()? == 1
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Add an unregistered marker and an untagged workaround -> fails --strict
+        write_file_all(
+            std.path.join(root, "libs/a/extra.blood"),
+            "namespace a\n// blood-polyfill(0.0.26): undocumented_tag -> someday\n// TODO(blood 0.0.26): untagged fix\npub fn g() -> u64 { 2 }\n",
+        )?
+        let rc_drift = run_cli(["scan", root.clone(), "--strict", "--json"])
+        assert rc_drift == 1u8
+        let cur3 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert cur3.field("ok")?.as_bool()? == false
+        assert cur3.field("summary")?.field("untagged")?.as_u64()? == 1
+        assert cur3.field("summary")?.field("unregistered_tags")?.as_u64()? == 1
+        assert cur3.field("unregistered")?.index(0)?.as_str()? == "undocumented_tag"
+        std.sys.Stdio.Capture.clear_stdout()
+    }
+}
+
+test "bpoly parity verifies identical, drifted, missing, extra packages and git pin drift" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("bpoly-parity-")?
+        defer { let _ = try tmp.close() }
+        let src = std.path.join(tmp.path(), "src_repo")
+        let tgt = std.path.join(tmp.path(), "tgt_repo")
+
+        // Identical package: libs/same
+        write_file_all(std.path.join(src, "libs/same/package.blood"), "Package { name: \"same\" src: \".\" caps: [] }\n")?
+        write_file_all(std.path.join(src, "libs/same/lib.blood"), "namespace same\npub fn x() -> u64 { 42 }\n")?
+        write_file_all(std.path.join(tgt, "libs/same/package.blood"), "Package { name: \"same\" src: \".\" caps: [] }\n")?
+        write_file_all(std.path.join(tgt, "libs/same/lib.blood"), "namespace same\npub fn x() -> u64 { 42 }\n")?
+
+        // Clean parity check passes --strict
+        let rc_clean = run_cli(["parity", src.clone(), tgt.clone(), "--strict", "--json"])
+        assert rc_clean == 0u8
+        let c0 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert c0.field("schema_version")?.as_str()? == "bpoly.parity.v1"
+        assert c0.field("ok")?.as_bool()? == true
+        assert c0.field("summary")?.field("identical")?.as_u64()? == 1
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Introduce drifted package, missing package, extra package, and stale .Git pin
+        write_file_all(std.path.join(src, "libs/drift/package.blood"), "Package { name: \"drift\" src: \".\" caps: [] }\n")?
+        write_file_all(std.path.join(src, "libs/drift/a.blood"), "namespace drift\npub fn a() -> u64 { 1 }\n")?
+        write_file_all(std.path.join(src, "libs/drift/only_src.blood"), "namespace drift\npub fn b() -> u64 { 2 }\n")?
+        write_file_all(std.path.join(tgt, "libs/drift/package.blood"), "Package { name: \"drift\" src: \".\" caps: [] }\n")?
+        write_file_all(std.path.join(tgt, "libs/drift/a.blood"), "namespace drift\npub fn a() -> u64 { 999 }\n")?
+        write_file_all(std.path.join(tgt, "libs/drift/only_tgt.blood"), "namespace drift\npub fn c() -> u64 { 3 }\n")?
+
+        write_file_all(std.path.join(src, "libs/missing_pkg/package.blood"), "Package { name: \"missing_pkg\" src: \".\" caps: [] }\n")?
+        write_file_all(std.path.join(tgt, "libs-ui/extra_pkg/package.blood"), "Package { name: \"extra_pkg\" src: \".\" caps: [] }\n")?
+
+        write_file_all(
+            std.path.join(tgt, "app/package.blood"),
+            "Package {\n    name: \"app\"\n    src: \".\"\n    caps: []\n    deps: [\n        Dep { name: \"same\", source: .Git { url: \"https://github.com/example/bloodykit.git\", rev: \"1111111111111111111111111111111111111111\", path: \"libs/same\" }, caps: [] }\n    ]\n}\n",
+        )?
+
+        let rc_bad = run_cli(["parity", src.clone(), tgt.clone(), "--expected-rev", "2222222222222222222222222222222222222222", "--strict", "--json"])
+        assert rc_bad == 1u8
+        let c1 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert c1.field("ok")?.as_bool()? == false
+        assert c1.field("summary")?.field("identical")?.as_u64()? == 1
+        assert c1.field("summary")?.field("drifted")?.as_u64()? == 1
+        assert c1.field("summary")?.field("missing_in_target")?.as_u64()? == 1
+        assert c1.field("summary")?.field("extra_in_target")?.as_u64()? == 1
+        assert c1.field("summary")?.field("files_modified")?.as_u64()? == 1
+        assert c1.field("summary")?.field("files_missing_in_target")?.as_u64()? == 1
+        assert c1.field("summary")?.field("files_extra_in_target")?.as_u64()? == 1
+        assert c1.field("summary")?.field("git_pins_total")?.as_u64()? == 1
+        assert c1.field("summary")?.field("stale_pins")?.as_u64()? == 1
+        assert c1.field("git_pins")?.index(0)?.field("status")?.as_str()? == "stale"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Verify matching --expected-rev marks pin current
+        let rc_obs = run_cli(["parity", src.clone(), tgt.clone(), "--expected-rev", "1111111111111111111111111111111111111111", "--json"])
+        assert rc_obs == 0u8
+        let c2 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert c2.field("summary")?.field("stale_pins")?.as_u64()? == 0
+        assert c2.field("git_pins")?.index(0)?.field("status")?.as_str()? == "current"
+        std.sys.Stdio.Capture.clear_stdout()
+    }
+}
+
+test "bpoly caps enforces library zero-FFI, zero relative Path, zero ambient probes, and ceiling rules" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("bpoly-caps-")?
+        defer { let _ = try tmp.close() }
+        let ws = tmp.path()
+
+        write_file_all(
+            std.path.join(ws, "workspace.blood"),
+            "Workspace {\n    toolchain: \"0.0.26\"\n    members: [\"libs/*\", \"tools/*\"]\n    grants: []\n}\n",
+        )?
+        write_file_all(
+            std.path.join(ws, "libs/corelib/package.blood"),
+            "Package {\n    name: \"corelib\"\n    src: \".\"\n    caps: []\n    test_caps: []\n}\n",
+        )?
+        write_file_all(
+            std.path.join(ws, "libs/corelib/lib.blood"),
+            "namespace corelib\n/// Callers pass std.os.host_arch_raw() externally.\npub fn label() -> str { \"std.os.host_cpu\" }\n",
+        )?
+        write_file_all(
+            std.path.join(ws, "tools/cli/package.blood"),
+            "Package {\n    name: \"cli\"\n    src: \".\"\n    entry: \"cli.main\"\n    caps: [.Env, .Stdio]\n    deps: [\n        Dep { name: \"corelib\", source: .Path { path: \"../../libs/corelib\" }, caps: [] }\n    ]\n}\n",
+        )?
+
+        // Clean workspace passes --strict
+        let rc_ok = run_cli(["caps", ws.clone(), "--strict", "--json"])
+        assert rc_ok == 0u8
+        let c0 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert c0.field("schema_version")?.as_str()? == "bpoly.caps.v1"
+        assert c0.field("ok")?.as_bool()? == true
+        assert c0.field("summary")?.field("violations")?.as_u64()? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --max-caps ceiling check flags .Stdio on tools/cli
+        let rc_ceil = run_cli(["caps", ws.clone(), "--max-caps", "Env", "--strict", "--json"])
+        assert rc_ceil == 1u8
+        let cc = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert cc.field("violations")?.index(0)?.field("code")?.as_str()? == "cap_exceeds_max_caps"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Negative controls: library with ffi, relative .Path dep, .Process cap, and ambient OS probe
+        write_file_all(
+            std.path.join(ws, "libs/badlib/package.blood"),
+            "Package {\n    name: \"badlib\"\n    src: \".\"\n    caps: [.Process]\n    ffi: Ffi {}\n    deps: [\n        Dep { name: \"corelib\", source: .Path { path: \"../corelib\" }, caps: [] }\n    ]\n    test_deps: [\n        Dep { name: \"corelib\", source: .Path { path: \"../corelib\" }, caps: [] }\n    ]\n}\n",
+        )?
+        write_file_all(
+            std.path.join(ws, "libs/badlib/probe.blood"),
+            "namespace badlib\npub fn arch() {\n    let _ = std.os.host_arch_raw()\n}\n",
+        )?
+
+        let rc_neg = run_cli(["caps", ws.clone(), "--strict", "--json"])
+        assert rc_neg == 1u8
+        let raw_neg = std.sys.Stdio.Capture.stdout_text()?
+        assert raw_neg.contains("\"code\":\"lib_ffi_block\"")
+        assert raw_neg.contains("\"code\":\"lib_banned_cap\"")
+        assert raw_neg.contains("\"code\":\"lib_relative_path_dep\"")
+        assert raw_neg.contains("\"code\":\"lib_ambient_os_probe\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Negative controls: non-empty workspace grants + dep exceeding target ceiling
+        write_file_all(
+            std.path.join(ws, "workspace.blood"),
+            "Workspace {\n    toolchain: \"0.0.26\"\n    members: [\"libs/*\", \"tools/*\"]\n    grants: [.Fs]\n}\n",
+        )?
+        write_file_all(
+            std.path.join(ws, "tools/cli/package.blood"),
+            "Package {\n    name: \"cli\"\n    src: \".\"\n    entry: \"cli.main\"\n    caps: [.Env, .Stdio]\n    deps: [\n        Dep { name: \"corelib\", source: .Path { path: \"../../libs/corelib\" }, caps: [.Fs] }\n    ]\n}\n",
+        )?
+        let rc_ws = run_cli(["caps", ws.clone(), "--strict", "--json"])
+        assert rc_ws == 1u8
+        let raw_ws = std.sys.Stdio.Capture.stdout_text()?
+        assert raw_ws.contains("\"code\":\"workspace_nonzero_grants\"")
+        assert raw_ws.contains("\"code\":\"dep_caps_exceed_ceiling\"")
+        std.sys.Stdio.Capture.clear_stdout()
+    }
+}
+
+test "bpoly CLI contracts: version, subcommand help, missing paths, and error JSON" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        // --version --json
+        assert run_cli(["--version", "--json"]) == 0u8
+        let vcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vcur.field("name")?.as_str()? == "bpoly"
+        assert vcur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+        assert vcur.field("blood")?.as_str()? == bcore.BLOOD_TOOLCHAIN_VERSION
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --help and per-subcommand --help
+        assert run_cli(["--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("SUBCOMMANDS:")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["scan", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("bpoly scan")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["parity", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--expected-rev")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["caps", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--max-caps")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Unknown flag -> exit 2 + CliErrorJson
+        assert run_cli(["scan", ".", "--bogus-flag", "--json"]) == 2u8
+        let ucur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !ucur.field("ok")?.as_bool()?
+        assert ucur.field("code")?.as_str()? == "usage_error"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Missing path -> exit 1 + CliErrorJson
+        assert run_cli(["caps", "/nonexistent-bpoly-dir-xyz-99999", "--json"]) == 1u8
+        let mcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !mcur.field("ok")?.as_bool()?
+        assert mcur.field("code")?.as_str()? == "io_not_found"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Cross-subcommand invalid flag -> exit 2 + CliErrorJson
+        assert run_cli(["scan", ".", "--expected-rev", "abc", "--json"]) == 2u8
+        let xcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !xcur.field("ok")?.as_bool()?
+        assert xcur.field("code")?.as_str()? == "usage_error"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Missing registry file -> exit 1 + CliErrorJson
+        assert run_cli(["scan", ".", "--registry", "/nonexistent-bpoly-reg-99999.md", "--json"]) == 1u8
+        let rcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !rcur.field("ok")?.as_bool()?
+        assert rcur.field("code")?.as_str()? == "io_not_found"
+        std.sys.Stdio.Capture.clear_stdout()
+    }
+}
+
+test "bpoly produces byte-for-byte identical JSON under 1T Deterministic vs MT PoolTasks" {
+    let tmp_root: str = ""
+    let src_root: str = ""
+    let tgt_root: str = ""
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bpoly-det-")?
+        defer { let _ = try tmp.close() }
+        tmp_root = tmp.path()
+        src_root = std.path.join(tmp_root, "src")
+        tgt_root = std.path.join(tmp_root, "tgt")
+
+        write_file_all(
+            std.path.join(src_root, "workspace.blood"),
+            "Workspace {\n    toolchain: \"0.0.26\"\n    members: [\"libs/*\"]\n    grants: []\n}\n",
+        )?
+        write_file_all(
+            std.path.join(src_root, "libs/POLYFILLS.md"),
+            "| `// blood-polyfill(0.0.26): det_tag` | `libs/` | gap |\n",
+        )?
+        // Create 20 library packages so parallel chunking runs across 4 worker chunks
+        for idx in 0..20u64 {
+            let pkg = "pkg_${idx}"
+            let mf = "Package { name: \"${pkg}\" src: \".\" caps: [] }\n"
+            let code = "namespace ${pkg}\n// blood-polyfill(0.0.26): det_tag -> retire later\npub fn v() -> u64 { ${idx} }\n"
+            write_file_all(std.path.join(src_root, "libs/${pkg}/package.blood"), mf)?
+            write_file_all(std.path.join(src_root, "libs/${pkg}/mod.blood"), code)?
+            write_file_all(std.path.join(tgt_root, "libs/${pkg}/package.blood"), mf)?
+            write_file_all(std.path.join(tgt_root, "libs/${pkg}/mod.blood"), code)?
+        }
+
+        let scan_1t: str = ""
+        let scan_mt: str = ""
+        let parity_1t: str = ""
+        let parity_mt: str = ""
+        let caps_1t: str = ""
+        let caps_mt: str = ""
+
+        provide { std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+            assert run_cli(["scan", src_root.clone(), "--json"]) == 0u8
+            scan_1t = std.sys.Stdio.Capture.stdout_text()?
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli(["parity", src_root.clone(), tgt_root.clone(), "--json"]) == 0u8
+            parity_1t = std.sys.Stdio.Capture.stdout_text()?
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli(["caps", src_root.clone(), "--strict", "--json"]) == 0u8
+            caps_1t = std.sys.Stdio.Capture.stdout_text()?
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+
+        provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+            assert run_cli(["scan", src_root.clone(), "--json"]) == 0u8
+            scan_mt = std.sys.Stdio.Capture.stdout_text()?
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli(["parity", src_root.clone(), tgt_root.clone(), "--json"]) == 0u8
+            parity_mt = std.sys.Stdio.Capture.stdout_text()?
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli(["caps", src_root.clone(), "--strict", "--json"]) == 0u8
+            caps_mt = std.sys.Stdio.Capture.stdout_text()?
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+
+        assert scan_1t == scan_mt
+        assert parity_1t == parity_mt
+        assert caps_1t == caps_mt
+        assert scan_1t.contains("\"tagged_total\":20")
+        assert parity_1t.contains("\"identical\":20")
+        assert caps_1t.contains("\"lib_packages\":20")
+    }
+}
+
+test "P1 regression: parity never compares unreadable or oversized files equal and rejects symlinks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("bpoly-p1-parity-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let src = std.path.join(root, "src")
+        let tgt = std.path.join(root, "tgt")
+        let outside = std.path.join(root, "outside")
+
+        let s_mod = std.path.join(src, "libs/p/mod.blood")
+        let t_mod = std.path.join(tgt, "libs/p/mod.blood")
+        write_file_all(std.path.join(src, "libs/p/package.blood"), "Package { name: \"p\" src: \".\" caps: [] }\n")?
+        write_file_all(s_mod, "namespace p\npub fn value() -> u64 { 1234567890 }\n")?
+        write_file_all(std.path.join(tgt, "libs/p/package.blood"), "Package { name: \"p\" src: \".\" caps: [] }\n")?
+        write_file_all(t_mod, "namespace p\npub fn value() -> u64 { 1234567890 }\n")?
+
+        // 1. Oversized matching files on both sides must NEVER compare identical
+        let ov_rep = run_parity_with_limit(src, tgt, .None, 16u64)?
+        assert !ov_rep.ok
+        assert ov_rep.identical_count == 0
+        assert ov_rep.unreadable_count == 1
+        assert ov_rep.files_unreadable >= 1
+
+        // 2. Unreadable matching files (chmod 000 on BOTH sides) must NEVER compare identical and must fail --strict
+        let s_fd = std.sys.Fs.open(s_mod, .Read)?
+        defer {
+            let _ = try std.sys.set_file_mode(s_fd, 384u32)
+            std.sys.Fs.close_quiet(move s_fd)
+        }
+        let t_fd = std.sys.Fs.open(t_mod, .Read)?
+        defer {
+            let _ = try std.sys.set_file_mode(t_fd, 384u32)
+            std.sys.Fs.close_quiet(move t_fd)
+        }
+        let locked_ok = try {
+            std.sys.set_file_mode(s_fd, 0u32)?
+            std.sys.set_file_mode(t_fd, 0u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if locked_ok {
+            let can_read = read_text_checked(s_mod, MAX_BLOOD_FILE_BYTES) is .Ok { .. }
+            if !can_read {
+                let rc_un = run_cli(["parity", src.clone(), tgt.clone(), "--strict", "--json"])
+                assert rc_un == 1u8
+                let raw_un = std.sys.Stdio.Capture.stdout_text()?
+                let cu = std.json.Cursor.new(raw_un)
+                assert !cu.field("ok")?.as_bool()?
+                assert cu.field("summary")?.field("identical")?.as_u64()? == 0
+                assert cu.field("summary")?.field("unreadable")?.as_u64()? == 1
+                assert cu.field("summary")?.field("files_unreadable")?.as_u64()? == 1
+                std.sys.Stdio.Capture.clear_stdout()
+            }
+            let _ = try std.sys.set_file_mode(s_fd, 384u32)
+            let _ = try std.sys.set_file_mode(t_fd, 384u32)
+        }
+
+        // 3. Symlinked file inside a real package dir is rejected and fails --strict
+        write_file_all(std.path.join(outside, "secret.blood"), "namespace s\n")?
+        std.sys.Fs.symlink(std.path.join(outside, "secret.blood"), std.path.join(tgt, "libs/p/leak.blood"))?
+        let rc_sym_file = run_cli(["parity", src.clone(), tgt.clone(), "--strict", "--json"])
+        assert rc_sym_file == 1u8
+        let csf = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !csf.field("ok")?.as_bool()?
+        assert csf.field("summary")?.field("symlink_rejected")?.as_u64()? == 1
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 4. Symlinked package directory under libs/ is rejected and fails --strict
+        write_file_all(std.path.join(outside, "extpkg/package.blood"), "Package { name: \"extpkg\" src: \".\" caps: [] }\n")?
+        std.sys.Fs.symlink(std.path.join(outside, "extpkg"), std.path.join(tgt, "libs/extpkg"))?
+        let rc_sym_pkg = run_cli(["parity", src.clone(), tgt.clone(), "--strict", "--json"])
+        assert rc_sym_pkg == 1u8
+        let csp = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !csp.field("ok")?.as_bool()?
+        assert csp.field("summary")?.field("symlink_rejected")?.as_u64()? >= 2
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 5. Symlinked libs root directory is refused without following outside root
+        let tgt_sym = std.path.join(root, "tgt_sym_root")
+        std.sys.Fs.make_dir_all(tgt_sym)?
+        std.sys.Fs.symlink(std.path.join(src, "libs"), std.path.join(tgt_sym, "libs"))?
+        let rc_sym_root = run_cli(["parity", src.clone(), tgt_sym.clone(), "--strict", "--json"])
+        assert rc_sym_root == 1u8
+        let raw_sr = std.sys.Stdio.Capture.stdout_text()?
+        assert raw_sr.contains("\"code\":\"symlink_rejected\"")
+        let csr = std.json.Cursor.new(raw_sr)
+        assert !csr.field("ok")?.as_bool()?
+        assert csr.field("summary")?.field("identical")?.as_u64()? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+    }
+}
+
+test "P1 regression: scan and caps fail closed on oversized or unreadable files and match registry locations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("bpoly-p1-failclosed-")?
+        defer { let _ = try tmp.close() }
+        let ws = tmp.path()
+
+        write_file_all(
+            std.path.join(ws, "workspace.blood"),
+            "Workspace {\n    toolchain: \"0.0.26\"\n    members: [\"libs/*\"]\n    grants: []\n}\n",
+        )?
+        write_file_all(
+            std.path.join(ws, "libs/POLYFILLS.md"),
+            "| `// blood-polyfill(0.0.26): grouped_tag` | `libs/a/{one,two}.blood` | gap |\n",
+        )?
+        let mf = std.path.join(ws, "libs/a/package.blood")
+        let src_one = std.path.join(ws, "libs/a/one.blood")
+        write_file_all(mf, "Package {\n    name: \"a\"\n    src: \".\"\n    caps: []\n}\n")?
+        write_file_all(
+            src_one,
+            "namespace a\n// blood-polyfill(0.0.26): descriptive alias -> retire later\npub fn x() -> u64 { 1 }\n",
+        )?
+
+        // 1. Exact tag matching ONLY: unregistered tag in an already-listed file MUST fail --strict
+        let rc_unreg = run_cli(["scan", ws.clone(), "--strict", "--json"])
+        assert rc_unreg == 1u8
+        let cu = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert cu.field("ok")?.as_bool()? == false
+        assert cu.field("summary")?.field("unregistered_tags")?.as_u64()? == 1
+        assert cu.field("unregistered")?.index(0)?.as_str()? == "descriptive alias"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Using the exact registered tag passes --strict
+        write_file_all(
+            src_one,
+            "namespace a\n// blood-polyfill(0.0.26): grouped_tag -> retire later\npub fn x() -> u64 { 1 }\n",
+        )?
+        let rc_exact = run_cli(["scan", ws.clone(), "--strict", "--json"])
+        assert rc_exact == 0u8
+        let cl = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert cl.field("ok")?.as_bool()? == true
+        assert cl.field("summary")?.field("unregistered_tags")?.as_u64()? == 0
+        assert cl.field("summary")?.field("orphaned_registry_tags")?.as_u64()? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. Oversized registry fails closed with io_limit; oversized .blood / manifest fail closed in scan and caps
+        let reg_ov = try run_scan_with_limit([ws.clone()], .None, .None, 16u64)
+        assert reg_ov.is_err()
+
+        let big_src = "namespace a\n// blood-polyfill(0.0.26): descriptive alias -> retire later\n"
+            .concat("pub fn x() -> u64 { 1234567890 }\n")
+            .concat("pub fn pad() -> str { \"01234567890123456789012345678901234567890123456789\" }\n")
+        write_file_all(src_one, big_src)?
+        let scan_ov = run_scan_with_limit([ws.clone()], .None, .None, 100u64)?
+        assert !scan_ov.ok
+        assert !scan_ov.file_errors.is_empty()
+        assert scan_ov.file_errors[0].code == "oversized_file"
+
+        let caps_ov = run_caps_with_limit(ws, .None, 16u64)?
+        assert !caps_ov.ok
+        let saw_ov = false
+        for v in caps_ov.violations {
+            if v.code == "oversized_file" { saw_ov = true }
+        }
+        assert saw_ov
+
+        // 3. Unreadable (chmod 000) .blood file fails closed in both scan --strict and caps --strict
+        let f_fd = std.sys.Fs.open(src_one, .Read)?
+        defer {
+            let _ = try std.sys.set_file_mode(f_fd, 384u32)
+            std.sys.Fs.close_quiet(move f_fd)
+        }
+        let locked = try { std.sys.set_file_mode(f_fd, 0u32)?; true } catch { std.sys.IoError { .. } => false }
+        if locked {
+            let can_read = read_text_checked(src_one, MAX_BLOOD_FILE_BYTES) is .Ok { .. }
+            if !can_read {
+                let rc_s = run_cli(["scan", ws.clone(), "--strict", "--json"])
+                assert rc_s == 1u8
+                let raw_s = std.sys.Stdio.Capture.stdout_text()?
+                assert raw_s.contains("\"code\":\"unreadable_file\"")
+                std.sys.Stdio.Capture.clear_stdout()
+
+                let rc_c = run_cli(["caps", ws.clone(), "--strict", "--json"])
+                assert rc_c == 1u8
+                let raw_c = std.sys.Stdio.Capture.stdout_text()?
+                assert raw_c.contains("\"code\":\"unreadable_file\"")
+                std.sys.Stdio.Capture.clear_stdout()
+            }
+            let _ = try std.sys.set_file_mode(f_fd, 384u32)
+        }
+    }
+}
+
+test "P1 regression: workspace self-scan with libs/POLYFILLS.md exits 0 under --strict" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        assert bwalk.path_exists_safe("libs/POLYFILLS.md")
+        assert bwalk.path_exists_safe("workspace.blood")
+        let rc = run_cli(["scan", ".", "--registry", "libs/POLYFILLS.md", "--strict", "--json"])
+        assert rc == 0u8
+        let cur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert cur.field("ok")?.as_bool()? == true
+        assert cur.field("summary")?.field("unregistered_tags")?.as_u64()? == 0
+        assert cur.field("summary")?.field("untagged")?.as_u64()? == 0
+        assert cur.field("summary")?.field("file_errors")?.as_u64()? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+    }
+}
+
+test "R2 regression: unreadable subdirectory (chmod 000) fails scan, caps, and parity under --strict" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("bpoly-r2-dir-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let src = std.path.join(root, "src")
+        let tgt = std.path.join(root, "tgt")
+        let locked_dir = std.path.join(tgt, "libs/locked_pkg")
+
+        write_file_all(std.path.join(src, "workspace.blood"), "Workspace { toolchain: \"0.0.26\" members: [\"libs/*\"] grants: [] }\n")?
+        write_file_all(std.path.join(src, "libs/p/package.blood"), "Package { name: \"p\" src: \".\" caps: [] }\n")?
+        write_file_all(std.path.join(src, "libs/p/lib.blood"), "namespace p\npub fn a() -> u64 { 1 }\n")?
+
+        write_file_all(std.path.join(tgt, "workspace.blood"), "Workspace { toolchain: \"0.0.26\" members: [\"libs/*\"] grants: [] }\n")?
+        write_file_all(std.path.join(tgt, "libs/p/package.blood"), "Package { name: \"p\" src: \".\" caps: [] }\n")?
+        write_file_all(std.path.join(tgt, "libs/p/lib.blood"), "namespace p\npub fn a() -> u64 { 1 }\n")?
+        write_file_all(std.path.join(locked_dir, "package.blood"), "Package { name: \"locked_pkg\" src: \".\" caps: [] }\n")?
+
+        let dir_fd = std.sys.Fs.open(locked_dir, .Read)?
+        defer {
+            let _ = try std.sys.set_file_mode(dir_fd, 448u32)
+            std.sys.Fs.close_quiet(move dir_fd)
+        }
+        std.sys.set_file_mode(dir_fd, 0u32)?
+
+        // Confirm non-root user cannot list chmod 000 dir
+        let can_list = try { let _ = std.sys.Fs.list(locked_dir)?; true } catch { std.sys.IoError { .. } => false }
+        assert !can_list
+
+        let rc_s = run_cli(["scan", tgt.clone(), "--strict", "--json"])
+        assert rc_s == 1u8
+        let raw_s = std.sys.Stdio.Capture.stdout_text()?
+        assert raw_s.contains("\"code\":\"unreadable_dir\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let rc_c = run_cli(["caps", tgt.clone(), "--strict", "--json"])
+        assert rc_c == 1u8
+        let raw_c = std.sys.Stdio.Capture.stdout_text()?
+        assert raw_c.contains("\"code\":\"unreadable_dir\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let rc_p = run_cli(["parity", src.clone(), tgt.clone(), "--strict", "--json"])
+        assert rc_p == 1u8
+        let raw_p = std.sys.Stdio.Capture.stdout_text()?
+        assert raw_p.contains("\"code\":\"unreadable_file\"") || raw_p.contains("\"code\":\"unreadable_dir\"")
+        let cp = std.json.Cursor.new(raw_p)
+        assert !cp.field("ok")?.as_bool()?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let _ = try std.sys.set_file_mode(dir_fd, 448u32)
+    }
+}

@@ -1,0 +1,241 @@
+/// Shell unwrapping/tokenizing, output-byte measurement, and transcript discovery for `bjsonl audit`.
+namespace bjsonl
+
+/// Unescapes AGY's double-JSON-encoded `CommandLine` strings (both complete `"..."` and
+/// truncated `"...\n<truncated N bytes>` forms). Leaves normal shell commands untouched.
+pub fn unwrap_agy_command(raw: str) -> str {
+    let n = raw.len()
+    if n < 2 || raw.byte(0) != '"' {
+        return raw.clone()
+    }
+    if raw.byte(n - 1) == '"' {
+        let cur = std.json.Cursor.new(raw)
+        let decoded: Option<str> = try {
+            let s = cur.as_str()?
+            let end_cur = std.json.Cursor.new(raw)
+            end_cur.skip_value()?
+            if end_cur.offset() == n { .Some(s) } else { .None }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if decoded is .Some(s) {
+            return s
+        }
+    }
+    let i: u64 = 1
+    let saw_unescaped_quote = false
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == '"' {
+            saw_unescaped_quote = true
+            break
+        }
+        i += 1
+    }
+    if saw_unescaped_quote {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 1
+    while j < n {
+        let b = raw.byte(j)
+        if b == '\\' && j + 1 < n {
+            let nx = raw.byte(j + 1)
+            if nx == 'n' { out.push_byte('\n'); j += 2; continue }
+            if nx == 'r' { out.push_byte('\r'); j += 2; continue }
+            if nx == 't' { out.push_byte('\t'); j += 2; continue }
+            if nx == '"' { out.push_byte('"'); j += 2; continue }
+            if nx == '\\' { out.push_byte('\\'); j += 2; continue }
+            if nx == '/' { out.push_byte('/'); j += 2; continue }
+        }
+        out.push_byte(b)
+        j += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_shell_sep(b: u8) -> bool {
+    b == '|' || b == ';' || b == '\n' || b == '&'
+}
+
+/// One simple command segment split out of a shell string, plus whether it is piped from the prior segment.
+pub struct SimpleSegment {
+    pub tokens: Vec<str>,
+    pub piped_from_prev: bool,
+}
+
+/// Splits a shell command string into simple command segments, preserving pipe vs chain boundaries.
+pub fn split_shell_segments(cmd: str) -> Vec<SimpleSegment> {
+    let out: Vec<SimpleSegment> = []
+    let n = cmd.len()
+    let i: u64 = 0
+    let next_piped = false
+    while i < n {
+        let toks: Vec<str> = []
+        let in_sq = false
+        let in_dq = false
+        let ended_with_pipe = false
+        while i < n {
+            let b = cmd.byte(i)
+            if !in_sq && !in_dq && is_shell_sep(b) {
+                if b == '|' {
+                    if i + 1 < n && cmd.byte(i + 1) == '|' {
+                        i += 2
+                    } else {
+                        i += 1
+                        ended_with_pipe = true
+                    }
+                } else if b == '&' {
+                    if i + 1 < n && cmd.byte(i + 1) == '&' {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                } else {
+                    i += 1
+                }
+                break
+            }
+            if b == ' ' || b == '\t' || b == '\r' {
+                i += 1
+                continue
+            }
+            let start = i
+            while i < n {
+                let c = cmd.byte(i)
+                if in_sq {
+                    if c == '\'' { in_sq = false }
+                    i += 1
+                } else if in_dq {
+                    if c == '\\' && i + 1 < n {
+                        i += 2
+                    } else {
+                        if c == '"' { in_dq = false }
+                        i += 1
+                    }
+                } else {
+                    if c == '\'' { in_sq = true; i += 1 }
+                    else if c == '"' { in_dq = true; i += 1 }
+                    else if c == '\\' && i + 1 < n { i += 2 }
+                    else if c == ' ' || c == '\t' || c == '\r' || is_shell_sep(c) { break }
+                    else { i += 1 }
+                }
+            }
+            if i > start {
+                toks.push(cmd[start..i].clone())
+            }
+        }
+        if !toks.is_empty() {
+            out.push(SimpleSegment { tokens: move toks, piped_from_prev: next_piped })
+        }
+        next_piped = ended_with_pipe
+    }
+    out
+}
+
+/// Measures tool-result stdout bytes, stripping AGY's metadata header and adding any
+/// `<truncated N bytes>` counts embedded in `content`.
+pub fn measure_result_output_bytes(content: str) -> u64 {
+    let body_start: u64 = 0
+    if content.starts_with("Created At: ") {
+        let marker = "\nCommand output:\n"
+        let found = try content.find(marker)
+        if found is .Ok(pos) {
+            body_start = pos + marker.len()
+        }
+    }
+    let body_len = if content.len() > body_start { content.len() - body_start } else { 0 }
+    let extra: u64 = 0
+    let needle = "<truncated "
+    let pos = body_start
+    while pos < content.len() {
+        let found = content.find_from(needle, pos) catch { std.NotFound { .. } => break }
+        let num_start = found + needle.len()
+        let k = num_start
+        let acc: u64 = 0
+        let digits: u64 = 0
+        while k < content.len() {
+            let b = content.byte(k)
+            if b >= '0' && b <= '9' {
+                if digits < 15 {
+                    acc = acc * 10 + (b - '0').to_u64()
+                }
+                digits += 1
+                k += 1
+            } else {
+                break
+            }
+        }
+        if digits > 0 && k + 7 <= content.len() && content[k..k + 7] == " bytes>" {
+            extra += acc
+            pos = k + 7
+        } else {
+            pos = num_start
+        }
+    }
+    body_len + extra
+}
+
+priv struct DatedTranscript {
+    path: str,
+    mtime_ns: i64,
+}
+
+priv fn stat_regular_mtime(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if st_opt is .Some(st) && st.kind == .File {
+        .Some(st.modified.ns)
+    } else {
+        .None
+    }
+}
+
+/// Discovers AGY (`<dir>/*/.system_generated/logs/transcript.jsonl`), nested
+/// (`<dir>/*/transcript.jsonl`), or flat (`<dir>/*.jsonl|*.ndjson`) transcripts,
+/// sorted newest-first by `mtime`, capped to `recent` (`0` = unlimited).
+pub fn discover_audit_files(dir_path: str, recent: u64) -> Vec<str> needs { std.sys.Fs } fails { ScanError } {
+    let entries = std.sys.Fs.list(dir_path) catch {
+        e => fail ScanError.Io { err: bcore.with_fallback_path(e, dir_path) },
+    }
+    let found: Vec<DatedTranscript> = []
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        let child = std.path.join(dir_path, ent.name)
+        if ent.kind == .Dir {
+            let agy_p = std.path.join(child, ".system_generated/logs/transcript.jsonl")
+            if stat_regular_mtime(agy_p) is .Some(mt) {
+                found.push(DatedTranscript { path: agy_p, mtime_ns: mt })
+                continue
+            }
+            let flat_p = std.path.join(child, "transcript.jsonl")
+            if stat_regular_mtime(flat_p) is .Some(mt) {
+                found.push(DatedTranscript { path: flat_p, mtime_ns: mt })
+            }
+        } else if ent.kind == .File && (ent.name.ends_with(".jsonl") || ent.name.ends_with(".ndjson")) {
+            if stat_regular_mtime(child) is .Some(mt) {
+                found.push(DatedTranscript { path: child, mtime_ns: mt })
+            }
+        }
+    }
+    found.sort_by({ a, b =>
+        if a.mtime_ns > b.mtime_ns { .Less }
+        else if a.mtime_ns < b.mtime_ns { .Greater }
+        else if a.path < b.path { .Less }
+        else if a.path > b.path { .Greater }
+        else { .Equal }
+    })
+    let limit = if recent > 0 && found.len() > recent { recent } else { found.len() }
+    let out: Vec<str> = Vec.with_capacity(limit)
+    for i in 0..limit {
+        out.push(found[i].path.clone())
+    }
+    out
+}

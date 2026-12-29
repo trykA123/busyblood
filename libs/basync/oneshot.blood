@@ -1,0 +1,299 @@
+/// Single-value linear reply channel (`OneshotTx<T>` / `OneshotRx<T>`) (`caps: [.Fs, .Scheduler]` package ceiling).
+// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+namespace basync
+
+/// Error returned when receiving from an `OneshotRx<T>`.
+@derive(Eq, Show, Copy)
+pub enum OneshotError {
+    /// Sender closed without sending a value, or the single value was already received.
+    Closed,
+    /// Non-blocking `try_recv` found no value yet while sender is still alive.
+    Empty,
+    /// Wait deadline expired before the sender delivered or closed.
+    Timeout,
+    /// Supplied cancellation token or enclosing task scope was cancelled.
+    Cancelled,
+}
+
+/// Internal mutex-guarded coordination metadata for a oneshot channel (value moves via a 1-slot Channel).
+priv linear struct OneshotMeta {
+    sent: bool,
+    tx_closed: bool,
+    rx_closed: bool,
+    next_id: u64,
+    waiters: Vec<WaiterEntry>,
+}
+
+/// Sending half of a single-value reply channel (linear-enforced by inner handles, `Portable + Shareable`).
+pub struct OneshotTx<T: std.Portable> {
+    priv sink: std.sync.Sink<T>,
+    priv meta: Shared<Mutex<OneshotMeta>>,
+}
+
+/// Receiving half of a single-value reply channel (linear-enforced by inner handles, `Portable + Shareable`).
+pub struct OneshotRx<T: std.Portable> {
+    priv ch: std.sync.Channel<T>,
+    priv meta: Shared<Mutex<OneshotMeta>>,
+}
+
+/// Releases all pending waiter handles inside `OneshotMeta` when dropped.
+priv fn drop_oneshot_meta(move st: OneshotMeta) {
+    let OneshotMeta { sent: _, tx_closed: _, rx_closed: _, next_id: _, waiters } = move st
+    drop_waiters(move waiters)
+}
+
+/// Creates a paired single-value linear reply channel `(OneshotTx<T>, OneshotRx<T>)`.
+pub fn oneshot<T: std.Portable>() -> (OneshotTx<T>, OneshotRx<T>) {
+    let ch = std.sync.Channel.new<T>(1u64)
+    let sink = ch.sink()
+    let meta_st = OneshotMeta {
+        sent: false,
+        tx_closed: false,
+        rx_closed: false,
+        next_id: 1u64,
+        waiters: Vec.new_linear(),
+    }
+    let meta = Shared.new_mutex(move meta_st)
+    let rx_meta = meta.share()
+    (
+        OneshotTx<T> { sink: move sink, meta: move meta },
+        OneshotRx<T> { ch: move ch, meta: move rx_meta },
+    )
+}
+
+/// Returns `true` if the receiving half has already closed.
+pub fn OneshotTx.is_closed<T: std.Portable>(tx: OneshotTx<T>) -> bool {
+    tx.meta.with_mutex { mut st => st.rx_closed }
+}
+
+/// Sends `value`, consuming `tx` and waking all waiting receivers.
+/// Returns `.Err(value)` if the receiver has already closed.
+pub fn OneshotTx.send<T: std.Portable>(move tx: OneshotTx<T>, move value: T) -> Result<(), T> {
+    let OneshotTx { sink, meta } = move tx
+    let (closed_early, early_batch): (bool, Vec<WaiterEntry>) = meta.with_mutex { mut st =>
+        if st.rx_closed {
+            st.tx_closed = true
+            (true, take_all_waiters(mut st.waiters))
+        } else {
+            (false, Vec.new_linear())
+        }
+    }
+    if closed_early {
+        wake_and_release_waiters(move early_batch)
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        Shared.release_mutex_with(move meta) { move st => drop_oneshot_meta(move st) }
+        return .Err(move value)
+    }
+    drop_waiters(move early_batch)
+    // Enqueue value BEFORE publishing tx_closed under meta so any receiver observing tx_closed
+    // is guaranteed to see the queued value on its retry read.
+    let send_res = sink.try_send(move value)
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+    let batch: Vec<WaiterEntry> = meta.with_mutex { mut st =>
+        st.tx_closed = true
+        if send_res is .Ok(_) {
+            st.sent = true
+        }
+        take_all_waiters(mut st.waiters)
+    }
+    wake_and_release_waiters(move batch)
+    Shared.release_mutex_with(move meta) { move st => drop_oneshot_meta(move st) }
+    match move send_res {
+        .Ok(_) => .Ok(()),
+        .Err(.Closed { item }) => .Err(move item),
+        .Err(.Full { item }) => .Err(move item),
+    }
+}
+
+/// Closes `tx` without sending a value, immediately waking all waiting receivers with `OneshotError.Closed`.
+pub fn OneshotTx.close<T: std.Portable>(move tx: OneshotTx<T>) {
+    let OneshotTx { sink, meta } = move tx
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+    let batch: Vec<WaiterEntry> = meta.with_mutex { mut st =>
+        st.tx_closed = true
+        take_all_waiters(mut st.waiters)
+    }
+    wake_and_release_waiters(move batch)
+    Shared.release_mutex_with(move meta) { move st => drop_oneshot_meta(move st) }
+}
+
+/// Returns `true` if the sender has closed (either after sending or without sending).
+pub fn OneshotRx.is_closed<T: std.Portable>(rx: OneshotRx<T>) -> bool {
+    rx.meta.with_mutex { mut st => st.tx_closed }
+}
+
+/// Returns `true` if at least one receiver is currently parked waiting for a reply.
+pub fn OneshotRx.has_waiter<T: std.Portable>(rx: OneshotRx<T>) -> bool {
+    rx.meta.with_mutex { mut st => !Vec.is_empty_linear(st.waiters) }
+}
+
+/// Returns the number of tasks currently parked waiting on this receiver.
+pub fn OneshotRx.waiter_count<T: std.Portable>(rx: OneshotRx<T>) -> u64 {
+    rx.meta.with_mutex { mut st => Vec.len_linear(st.waiters) }
+}
+
+/// Attempts to receive the reply without blocking.
+///
+/// If the initial channel read observes `Empty` and metadata then shows `tx_closed`, retries the
+/// channel read before returning `Closed` so a concurrently published reply is never misreported.
+pub fn OneshotRx.try_recv<T: std.Portable>(rx: OneshotRx<T>) -> Result<T, OneshotError> {
+    let raw = rx.ch.try_recv()
+    if raw.is_ok() {
+        return std.Result.map_err(move raw) { move _ => OneshotError.Closed }
+    }
+    let closed_now = match move raw {
+        .Ok(_) => false,
+        .Err(.Closed) => true,
+        .Err(.Empty) => false,
+    }
+    if closed_now {
+        return .Err(.Closed)
+    }
+    let tx_closed = rx.meta.with_mutex { mut st => st.tx_closed }
+    if !tx_closed {
+        return .Err(.Empty)
+    }
+    // Sender set tx_closed AFTER try_send; retry channel read to capture any concurrently queued reply.
+    let retry_raw = rx.ch.try_recv()
+    std.Result.map_err(move retry_raw) { move _ => OneshotError.Closed }
+}
+
+/// Enqueues a waiter with a unique ID under `meta` if the sender has neither sent nor closed yet.
+priv fn oneshot_arm_waiter<T: std.Portable>(rx: OneshotRx<T>) -> PollOrArm<()> {
+    rx.meta.with_mutex { mut st =>
+        if st.sent || st.tx_closed || st.rx_closed {
+            PollOrArm.Done { res: () }
+        } else {
+            let id = st.next_id
+            st.next_id = id + 1u64
+            let wf = new_wait_flag()
+            let queued = wf.share()
+            Vec.push_linear(mut st.waiters, WaiterEntry { id: id, flag: move queued })
+            PollOrArm.Wait { id: id, flag: move wf }
+        }
+    }
+}
+
+/// Unlinks only waiter `id` on timeout or cancellation without disturbing sibling waiters.
+priv fn oneshot_unlink_waiter<T: std.Portable>(rx: OneshotRx<T>, id: u64) {
+    let removed: Option<WaiterEntry> = rx.meta.with_mutex { mut st =>
+        remove_waiter_by_id(mut st.waiters, id)
+    }
+    release_waiter_opt(move removed)
+}
+
+/// Blocks until the reply arrives or the sender closes without sending.
+pub fn OneshotRx.recv<T: std.Portable>(rx: OneshotRx<T>) -> Result<T, OneshotError> {
+    loop {
+        let r = rx.try_recv()
+        if !(r is .Err(.Empty)) {
+            return move r
+        }
+        match move oneshot_arm_waiter(rx) {
+            .Done { res: _ } => (),
+            .Wait { id: _, flag } => {
+                wait_flag_forever(flag)
+                release_wait_flag(move flag)
+            },
+        }
+    }
+}
+
+/// Waits up to `timeout_ns` nanoseconds for the reply or sender close.
+pub fn OneshotRx.recv_timeout<T: std.Portable>(rx: OneshotRx<T>, timeout_ns: u64) -> Result<T, OneshotError> {
+    let start_ns = std.sync.wait_clock_ns()
+    let spent_ns: u64 = 0u64
+    loop {
+        let r = rx.try_recv()
+        if !(r is .Err(.Empty)) {
+            return move r
+        }
+        match move oneshot_arm_waiter(rx) {
+            .Done { res: _ } => (),
+            .Wait { id, flag } => {
+                let rem = if timeout_ns == 0u64 { 0u64 } else { remaining_timeout_ns(start_ns, timeout_ns, spent_ns) }
+                if rem == 0u64 {
+                    oneshot_unlink_waiter(rx, id)
+                    release_wait_flag(move flag)
+                    let r2 = rx.try_recv()
+                    return std.Result.map_err(move r2) { move err =>
+                        if err == OneshotError.Empty { OneshotError.Timeout } else { err }
+                    }
+                }
+                let woke = wait_flag_timeout(flag, rem)
+                release_wait_flag(move flag)
+                if !woke {
+                    spent_ns = std.u64.saturating_add(spent_ns, rem)
+                    oneshot_unlink_waiter(rx, id)
+                    let r2 = rx.try_recv()
+                    return std.Result.map_err(move r2) { move err =>
+                        if err == OneshotError.Empty { OneshotError.Timeout } else { err }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Waits for the reply with a cancellation token and optional timeout.
+pub fn OneshotRx.recv_cancel<T: std.Portable>(
+    rx: OneshotRx<T>,
+    tok: std.tasks.CancelToken,
+    timeout_ns: Option<u64>,
+) -> Result<T, OneshotError> needs { std.tasks.Tasks } {
+    if tok.is_cancelled() || std.tasks.scope_cancelled() {
+        return .Err(.Cancelled)
+    }
+    let start_ns = std.sync.wait_clock_ns()
+    let spent_ns: u64 = 0u64
+    loop {
+        let r = rx.try_recv()
+        if !(r is .Err(.Empty)) {
+            return move r
+        }
+        match move oneshot_arm_waiter(rx) {
+            .Done { res: _ } => (),
+            .Wait { id, flag } => {
+                let rem_opt: Option<u64> = match timeout_ns {
+                    .Some(total) => .Some(remaining_timeout_ns(start_ns, total, spent_ns)),
+                    .None => .None,
+                }
+                let status = wait_flag_cancel(flag, tok, rem_opt)
+                release_wait_flag(move flag)
+                match status {
+                    .Ready => (),
+                    .Timeout => {
+                        oneshot_unlink_waiter(rx, id)
+                        let r2 = rx.try_recv()
+                        return std.Result.map_err(move r2) { move err =>
+                            if err == OneshotError.Empty { OneshotError.Timeout } else { err }
+                        }
+                    },
+                    .Cancelled => {
+                        oneshot_unlink_waiter(rx, id)
+                        return .Err(.Cancelled)
+                    },
+                }
+                if rem_opt is .Some(r_ns) {
+                    spent_ns = std.u64.saturating_add(spent_ns, r_ns)
+                }
+            },
+        }
+    }
+}
+
+/// Closes `rx`, discarding any unread reply, waking any remaining waiters, and signalling closure to the sender.
+pub fn OneshotRx.close<T: std.Portable>(move rx: OneshotRx<T>) {
+    let OneshotRx { ch, meta } = move rx
+    let batch: Vec<WaiterEntry> = meta.with_mutex { mut st =>
+        st.rx_closed = true
+        take_all_waiters(mut st.waiters)
+    }
+    wake_and_release_waiters(move batch)
+    std.sync.Channel.close(ch)
+    std.sync.Channel.release(move ch)
+    Shared.release_mutex_with(move meta) { move st => drop_oneshot_meta(move st) }
+}

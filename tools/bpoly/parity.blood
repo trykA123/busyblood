@@ -1,0 +1,386 @@
+/// Parallel offline library SHA-256 hash-parity and `.Git` pin drift verifier (`bpoly parity`).
+namespace bpoly
+
+/// Per-file SHA-256 difference or read/symlink error inside a shared library package.
+@derive(Eq, Show)
+pub struct FileHashDiff {
+    pub file: str
+    pub kind: str
+    pub src_sha256: str
+    pub target_sha256: str
+    pub error: str
+}
+
+/// Parity status of one shared library package across source and target roots.
+@derive(Eq, Show)
+pub struct PackageParity {
+    pub package_key: str
+    pub status: str
+    pub files_checked: u64
+    pub files_identical: u64
+    pub diffs: Vec<FileHashDiff>
+}
+
+/// `.Git` dependency pin referencing `bloodykit` or `busyblood` discovered under target root.
+@derive(Eq, Show)
+pub struct GitPinInfo {
+    pub manifest: str
+    pub dep_name: str
+    pub url: str
+    pub path: str
+    pub rev: str
+    pub tag: str
+    pub branch: str
+    pub status: str
+}
+
+/// Complete sorted report emitted by `bpoly parity`.
+@derive(Eq, Show)
+pub struct ParityReport {
+    pub ok: bool
+    pub src_root: str
+    pub target_root: str
+    pub expected_rev: Option<str>
+    pub packages: Vec<PackageParity>
+    pub git_pins: Vec<GitPinInfo>
+    pub file_errors: Vec<ParityFileError>
+    pub identical_count: u64
+    pub drifted_count: u64
+    pub unreadable_count: u64
+    pub symlink_rejected_count: u64
+    pub missing_in_target_count: u64
+    pub extra_in_target_count: u64
+    pub files_hashed: u64
+    pub files_modified: u64
+    pub files_missing_in_target: u64
+    pub files_extra_in_target: u64
+    pub files_unreadable: u64
+    pub stale_pins: u64
+}
+
+priv struct PackageDiffSummary {
+    priv checked: u64
+    priv identical: u64
+    priv modified: u64
+    priv missing: u64
+    priv extra: u64
+    priv unreadable: u64
+    priv symlink_hits: u64
+    priv diffs: Vec<FileHashDiff>
+}
+
+priv fn diff_package_hashes(
+    sidx: [(str, u64)],
+    tidx: [(str, u64)],
+    sym_rels: [str],
+    hashes: [FileHashOutcome],
+) -> PackageDiffSummary {
+    let smap: Map<str, u64> = Map.new()
+    let tmap: Map<str, u64> = Map.new()
+    let rel_union: Vec<str> = []
+    for p in sidx {
+        smap.insert(p.0.clone(), p.1)
+        rel_union.push(p.0.clone())
+    }
+    for p in tidx {
+        tmap.insert(p.0.clone(), p.1)
+        rel_union.push(p.0.clone())
+    }
+    sort_unique_strs(mut rel_union)
+
+    let diffs: Vec<FileHashDiff> = []
+    let f_ident: u64 = 0
+    let f_mod: u64 = 0
+    let f_miss: u64 = 0
+    let f_extra: u64 = 0
+    let f_unread: u64 = 0
+    let f_sym: u64 = 0
+
+    for sr in sym_rels {
+        f_sym += 1
+        diffs.push(FileHashDiff {
+            file: sr.clone(),
+            kind: "symlink_rejected",
+            src_sha256: "",
+            target_sha256: "",
+            error: "refused symlink entry inside package directory",
+        })
+    }
+
+    for rel in rel_union {
+        match (smap.lookup(rel), tmap.lookup(rel)) {
+            (.Some(si), .Some(ti)) => {
+                let so = hashes[si]
+                let to = hashes[ti]
+                if !so.readable || !to.readable {
+                    f_unread += 1
+                    let kind = if !so.readable { so.error_code.clone() } else { to.error_code.clone() }
+                    let err_msg = if !so.readable && !to.readable {
+                        "src: ${so.error_detail}; target: ${to.error_detail}"
+                    } else if !so.readable {
+                        "src: ${so.error_detail}"
+                    } else {
+                        "target: ${to.error_detail}"
+                    }
+                    diffs.push(FileHashDiff {
+                        file: rel.clone(),
+                        kind: move kind,
+                        src_sha256: if so.readable { so.sha256.clone() } else { "" },
+                        target_sha256: if to.readable { to.sha256.clone() } else { "" },
+                        error: move err_msg,
+                    })
+                } else if so.sha256 == to.sha256 {
+                    f_ident += 1
+                } else {
+                    f_mod += 1
+                    diffs.push(FileHashDiff {
+                        file: rel.clone(),
+                        kind: "modified",
+                        src_sha256: so.sha256.clone(),
+                        target_sha256: to.sha256.clone(),
+                        error: "",
+                    })
+                }
+            },
+            (.Some(si), .None) => {
+                let so = hashes[si]
+                if !so.readable {
+                    f_unread += 1
+                    diffs.push(FileHashDiff {
+                        file: rel.clone(),
+                        kind: so.error_code.clone(),
+                        src_sha256: "",
+                        target_sha256: "",
+                        error: "src: ${so.error_detail}",
+                    })
+                } else {
+                    f_miss += 1
+                    diffs.push(FileHashDiff {
+                        file: rel.clone(),
+                        kind: "missing_in_target",
+                        src_sha256: so.sha256.clone(),
+                        target_sha256: "",
+                        error: "",
+                    })
+                }
+            },
+            (.None, .Some(ti)) => {
+                let to = hashes[ti]
+                if !to.readable {
+                    f_unread += 1
+                    diffs.push(FileHashDiff {
+                        file: rel.clone(),
+                        kind: to.error_code.clone(),
+                        src_sha256: "",
+                        target_sha256: "",
+                        error: "target: ${to.error_detail}",
+                    })
+                } else {
+                    f_extra += 1
+                    diffs.push(FileHashDiff {
+                        file: rel.clone(),
+                        kind: "extra_in_target",
+                        src_sha256: "",
+                        target_sha256: to.sha256.clone(),
+                        error: "",
+                    })
+                }
+            },
+            (.None, .None) => (),
+        }
+    }
+    PackageDiffSummary {
+        checked: rel_union.len() + f_sym,
+        identical: f_ident,
+        modified: f_mod,
+        missing: f_miss,
+        extra: f_extra,
+        unreadable: f_unread,
+        symlink_hits: f_sym,
+        diffs: move diffs,
+    }
+}
+
+/// Runs parallel SHA-256 hash-parity comparison with an explicit per-file byte limit.
+pub fn run_parity_with_limit(
+    src_root: str,
+    target_root: str,
+    expected_rev: Option<str>,
+    max_file_bytes: u64,
+) -> ParityReport needs { std.sys.Fs, std.tasks.Tasks } fails { BpolyError } {
+    let src_res = ensure_dir_resolved(src_root)?
+    let tgt_res = ensure_dir_resolved(target_root)?
+
+    let sym_pkgs: Set<str> = Set.new()
+    let file_errors: Vec<ParityFileError> = []
+    let (src_pkgs, src_flat) = discover_lib_packages_checked(src_res, mut sym_pkgs, mut file_errors)
+    let tgt_pkgs: Map<str, str> = Map.new()
+    if src_flat {
+        list_lib_packages_checked(tgt_res, "", mut tgt_pkgs, mut sym_pkgs, mut file_errors)
+        if tgt_pkgs.is_empty() {
+            list_lib_packages_checked(tgt_res, "libs", mut tgt_pkgs, mut sym_pkgs, mut file_errors)
+            let remapped: Map<str, str> = Map.new()
+            for k in tgt_pkgs.keys_view() {
+                if k.starts_with("libs/") {
+                    if tgt_pkgs.lookup(k) is .Some(v) {
+                        remapped.insert(k[5..k.len()].clone(), move v)
+                    }
+                }
+            }
+            tgt_pkgs = move remapped
+        }
+    } else {
+        let (tp, _) = discover_lib_packages_checked(tgt_res, mut sym_pkgs, mut file_errors)
+        tgt_pkgs = move tp
+    }
+
+    let all_keys: Vec<str> = []
+    for k in src_pkgs.keys_view() { all_keys.push(k.clone()) }
+    for k in tgt_pkgs.keys_view() { all_keys.push(k.clone()) }
+    for k in sym_pkgs.items_view() { all_keys.push(k.clone()) }
+    sort_unique_strs(mut all_keys)
+
+    let hash_paths: Vec<str> = []
+    let src_file_idx: Map<str, Vec<(str, u64)>> = Map.new()
+    let tgt_file_idx: Map<str, Vec<(str, u64)>> = Map.new()
+    let pkg_sym_rels: Map<str, Vec<str>> = Map.new()
+
+    for key in all_keys {
+        if sym_pkgs.contains(key) {
+            continue
+        }
+        if src_pkgs.lookup(key) is .Some(sdir) && tgt_pkgs.lookup(key) is .Some(tdir) {
+            let (sfiles, ssyms) = walk_pkg_dir_checked(sdir, src_res, key, mut file_errors)
+            let sidx: Vec<(str, u64)> = Vec.with_capacity(sfiles.len())
+            for pair in sfiles {
+                let id = hash_paths.len()
+                hash_paths.push(pair.1.clone())
+                sidx.push((pair.0.clone(), id))
+            }
+            src_file_idx.insert(key.clone(), move sidx)
+
+            let (tfiles, tsyms) = walk_pkg_dir_checked(tdir, tgt_res, key, mut file_errors)
+            let tidx: Vec<(str, u64)> = Vec.with_capacity(tfiles.len())
+            for pair in tfiles {
+                let id = hash_paths.len()
+                hash_paths.push(pair.1.clone())
+                tidx.push((pair.0.clone(), id))
+            }
+            tgt_file_idx.insert(key.clone(), move tidx)
+
+            let merged_syms: Vec<str> = []
+            for s in ssyms { merged_syms.push(s.clone()) }
+            for s in tsyms { merged_syms.push(s.clone()) }
+            sort_unique_strs(mut merged_syms)
+            if !merged_syms.is_empty() {
+                pkg_sym_rels.insert(key.clone(), move merged_syms)
+            }
+        }
+    }
+
+    let hashes = hash_files_parallel(hash_paths, max_file_bytes)
+    let packages: Vec<PackageParity> = Vec.with_capacity(all_keys.len())
+    let identical_count: u64 = 0
+    let drifted_count: u64 = 0
+    let unreadable_count: u64 = 0
+    let symlink_rejected_count: u64 = 0
+    let missing_in_target_count: u64 = 0
+    let extra_in_target_count: u64 = 0
+    let files_modified: u64 = 0
+    let files_missing_in_target: u64 = 0
+    let files_extra_in_target: u64 = 0
+    let files_unreadable: u64 = 0
+
+    for key in all_keys {
+        if sym_pkgs.contains(key) {
+            symlink_rejected_count += 1
+            packages.push(PackageParity { package_key: key.clone(), status: "symlink_rejected", files_checked: 0, files_identical: 0, diffs: [] })
+            continue
+        }
+        let in_src = src_pkgs.contains(key)
+        let in_tgt = tgt_pkgs.contains(key)
+        if in_src && !in_tgt {
+            missing_in_target_count += 1
+            packages.push(PackageParity { package_key: key.clone(), status: "missing_in_target", files_checked: 0, files_identical: 0, diffs: [] })
+            continue
+        }
+        if !in_src && in_tgt {
+            extra_in_target_count += 1
+            packages.push(PackageParity { package_key: key.clone(), status: "extra_in_target", files_checked: 0, files_identical: 0, diffs: [] })
+            continue
+        }
+        let sidx = src_file_idx.lookup(key) ?? []
+        let tidx = tgt_file_idx.lookup(key) ?? []
+        let syms = pkg_sym_rels.lookup(key) ?? []
+        let ds = diff_package_hashes(sidx.view_of(), tidx.view_of(), syms.view_of(), hashes.view_of())
+        files_modified += ds.modified
+        files_missing_in_target += ds.missing
+        files_extra_in_target += ds.extra
+        files_unreadable += ds.unreadable
+        let status = if ds.symlink_hits > 0 {
+            symlink_rejected_count += 1
+            "symlink_rejected"
+        } else if ds.unreadable > 0 {
+            unreadable_count += 1
+            "unreadable"
+        } else if ds.diffs.is_empty() {
+            identical_count += 1
+            "identical"
+        } else {
+            drifted_count += 1
+            "drifted"
+        }
+        packages.push(PackageParity {
+            package_key: key.clone(),
+            status,
+            files_checked: ds.checked,
+            files_identical: ds.identical,
+            diffs: move ds.diffs,
+        })
+    }
+
+    let git_pins = scan_target_git_pins(tgt_res, expected_rev, max_file_bytes, mut file_errors)
+    file_errors.sort_by { a, b => cmp_parity_errors(a, b) }
+
+    let stale_pins: u64 = 0
+    for pin in git_pins {
+        if pin.status == "stale" { stale_pins += 1 }
+    }
+    let ok = drifted_count == 0
+        && unreadable_count == 0
+        && symlink_rejected_count == 0
+        && missing_in_target_count == 0
+        && stale_pins == 0
+        && file_errors.is_empty()
+    ParityReport {
+        ok,
+        src_root: src_res,
+        target_root: tgt_res,
+        expected_rev: expected_rev.clone(),
+        packages: move packages,
+        git_pins: move git_pins,
+        file_errors: move file_errors,
+        identical_count,
+        drifted_count,
+        unreadable_count,
+        symlink_rejected_count,
+        missing_in_target_count,
+        extra_in_target_count,
+        files_hashed: hashes.len(),
+        files_modified,
+        files_missing_in_target,
+        files_extra_in_target,
+        files_unreadable,
+        stale_pins,
+    }
+}
+
+/// Runs parallel SHA-256 hash-parity comparison between `src_root` and `target_root`,
+/// plus `.Git` pin drift scanning across `target_root`.
+pub fn run_parity(
+    src_root: str,
+    target_root: str,
+    expected_rev: Option<str>,
+) -> ParityReport needs { std.sys.Fs, std.tasks.Tasks } fails { BpolyError } {
+    run_parity_with_limit(src_root, target_root, expected_rev, MAX_BLOOD_FILE_BYTES)?
+}

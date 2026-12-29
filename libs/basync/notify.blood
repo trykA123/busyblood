@@ -1,0 +1,171 @@
+/// Tokio-style multi-fire wakeup primitive with stored-permit semantics (`caps: []`).
+// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+namespace basync
+
+/// Internal mutex-guarded state for `Notify`.
+priv linear struct NotifyState {
+    stored_permit: bool,
+    next_id: u64,
+    waiters: Vec<WaiterEntry>,
+}
+
+/// Multi-fire task wakeup primitive with Tokio-style stored-permit semantics.
+///
+/// - `notify_one` wakes the oldest parked waiter, or stores 1 permit if none are parked so the
+///   next waiter wakes immediately with zero lost wakeups.
+/// - `notify_waiters` wakes all currently parked waiters without storing a permit.
+pub struct Notify {
+    priv inner: Shared<Mutex<NotifyState>>,
+}
+
+/// Drops linear `NotifyState` waiter handles when the last `Notify` reference closes.
+priv fn drop_notify_state(move st: NotifyState) {
+    let NotifyState { stored_permit: _, next_id: _, waiters } = move st
+    drop_waiters(move waiters)
+}
+
+/// Creates a new `Notify` with no stored permit and no waiters.
+pub fn Notify.new() -> Notify {
+    let st = NotifyState {
+        stored_permit: false,
+        next_id: 1u64,
+        waiters: Vec.new_linear(),
+    }
+    Notify { inner: Shared.new_mutex(move st) }
+}
+
+/// Clones a shared handle to the same underlying `Notify` state.
+pub fn Notify.share(n: Notify) -> Notify {
+    Notify { inner: n.inner.share() }
+}
+
+/// Releases this `Notify` handle, freeing shared state once the last handle closes.
+pub fn Notify.close(move n: Notify) {
+    let Notify { inner } = move n
+    Shared.release_mutex_with(move inner) { move st =>
+        drop_notify_state(move st)
+    }
+}
+
+/// Wakes one parked waiter (FIFO), or stores a single permit if no waiter is currently parked.
+pub fn Notify.notify_one(n: Notify) {
+    let popped: Option<WaiterEntry> = n.inner.with_mutex { mut st =>
+        match pop_front_waiter(mut st.waiters) {
+            .Some(entry) => .Some(move entry),
+            .None => {
+                st.stored_permit = true
+                .None
+            },
+        }
+    }
+    wake_waiter_opt(move popped)
+}
+
+/// Wakes all currently parked waiters without storing a permit for future waiters.
+pub fn Notify.notify_waiters(n: Notify) {
+    let batch: Vec<WaiterEntry> = n.inner.with_mutex { mut st =>
+        take_all_waiters(mut st.waiters)
+    }
+    wake_and_release_waiters(move batch)
+}
+
+/// Consumes a stored permit immediately without blocking, returning `true` if one was available.
+pub fn Notify.try_consume(n: Notify) -> bool {
+    n.inner.with_mutex { mut st =>
+        if st.stored_permit {
+            st.stored_permit = false
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Returns `true` if a stored permit is currently buffered.
+pub fn Notify.has_permit(n: Notify) -> bool {
+    n.inner.with_mutex { mut st => st.stored_permit }
+}
+
+/// Returns the number of currently parked waiters.
+pub fn Notify.waiter_count(n: Notify) -> u64 {
+    n.inner.with_mutex { mut st => Vec.len_linear(st.waiters) }
+}
+
+/// Registers a waiter if no stored permit is available.
+priv fn notify_try_arm(n: Notify) -> PollOrArm<()> {
+    n.inner.with_mutex { mut st =>
+        if st.stored_permit {
+            st.stored_permit = false
+            PollOrArm.Done { res: () }
+        } else {
+            let id = st.next_id
+            st.next_id = id + 1u64
+            let wf = new_wait_flag()
+            let queued = wf.share()
+            Vec.push_linear(mut st.waiters, WaiterEntry { id: id, flag: move queued })
+            PollOrArm.Wait { id: id, flag: move wf }
+        }
+    }
+}
+
+/// Unlinks a timed-out or cancelled waiter; returns `true` if it had already been notified.
+priv fn notify_unlink_or_was_notified(n: Notify, id: u64) -> bool {
+    let removed: Option<WaiterEntry> = n.inner.with_mutex { mut st =>
+        remove_waiter_by_id(mut st.waiters, id)
+    }
+    match move removed {
+        .Some(entry) => {
+            release_waiter(move entry)
+            false
+        },
+        .None => true,
+    }
+}
+
+/// Waits until notified by `notify_one` (or a stored permit) or `notify_waiters`.
+pub fn Notify.wait(n: Notify) {
+    match move notify_try_arm(n) {
+        .Done { res: _ } => (),
+        .Wait { id: _, flag } => {
+            wait_flag_forever(flag)
+            release_wait_flag(move flag)
+        },
+    }
+}
+
+/// Waits up to `timeout_ns` nanoseconds for a notification, returning `true` if notified.
+pub fn Notify.wait_timeout(n: Notify, timeout_ns: u64) -> bool {
+    match move notify_try_arm(n) {
+        .Done { res: _ } => true,
+        .Wait { id, flag } => {
+            let woke = if timeout_ns == 0u64 { false } else { wait_flag_timeout(flag, timeout_ns) }
+            let result = if woke { true } else { notify_unlink_or_was_notified(n, id) }
+            release_wait_flag(move flag)
+            result
+        },
+    }
+}
+
+/// Waits for a notification with cancellation token and optional timeout.
+pub fn Notify.wait_cancel(
+    n: Notify,
+    tok: std.tasks.CancelToken,
+    timeout_ns: Option<u64>,
+) -> WaitStatus needs { std.tasks.Tasks } {
+    if tok.is_cancelled() || std.tasks.scope_cancelled() {
+        return .Cancelled
+    }
+    match move notify_try_arm(n) {
+        .Done { res: _ } => .Ready,
+        .Wait { id, flag } => {
+            let status = wait_flag_cancel(flag, tok, timeout_ns)
+            let final_status = match status {
+                .Ready => WaitStatus.Ready,
+                .Timeout => if notify_unlink_or_was_notified(n, id) { WaitStatus.Ready } else { WaitStatus.Timeout },
+                .Cancelled => if notify_unlink_or_was_notified(n, id) { WaitStatus.Ready } else { WaitStatus.Cancelled },
+            }
+            release_wait_flag(move flag)
+            final_status
+        },
+    }
+}

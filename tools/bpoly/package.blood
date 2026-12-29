@@ -1,0 +1,19 @@
+/// bpoly: parallel pure-Blood polyfill graduation auditor, offline library hash-parity verifier, and workspace capability auditor.
+Package {
+    name: "bpoly"
+    src: "."
+    entry: "bpoly.main"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    test_caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Path { path: "../../libs/bjson" }, caps: [] }
+        Dep { name: "bio", source: .Path { path: "../../libs/bio" }, caps: [.Fs, .Stdio] }
+        Dep { name: "bwalk", source: .Path { path: "../../libs/bwalk" }, caps: [.Fs] }
+        Dep { name: "blex", source: .Path { path: "../../libs/blex" }, caps: [] }
+        Dep { name: "bcrypto", source: .Path { path: "../../libs/bcrypto" }, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../../libs/btest" }, caps: [] }
+    ]
+}

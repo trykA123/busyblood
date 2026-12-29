@@ -1,0 +1,401 @@
+/// Strict RFC 8259 JSON DOM types, resource limits, errors, and string/number lexers.
+namespace bjson
+
+/// Default maximum nesting depth matching Rust `rsi-core::MAX_JSON_DEPTH`.
+pub const STRICT_DEFAULT_MAX_DEPTH: u64 = 64u64
+
+/// Default maximum input byte length (8 MiB).
+pub const STRICT_DEFAULT_MAX_BYTES: u64 = 8_388_608u64
+
+/// Default maximum total container count (objects + arrays).
+pub const STRICT_DEFAULT_MAX_CONTAINERS: u64 = 65_536u64
+
+/// Default maximum keys permitted in a single JSON object.
+pub const STRICT_DEFAULT_MAX_KEYS: u64 = 65_536u64
+
+/// Hard resource caps enforced by strict RFC 8259 parsing.
+@derive(Copy, Eq, Show)
+pub struct ParseLimits {
+    pub max_bytes: u64,
+    pub max_depth: u64,
+    pub max_containers: u64,
+    pub max_keys_per_object: u64,
+}
+
+/// Returns conservative default RFC 8259 parse limits (`8 MiB`, depth `64`, `65536` containers/keys).
+pub fn ParseLimits.default() -> ParseLimits {
+    ParseLimits {
+        max_bytes: STRICT_DEFAULT_MAX_BYTES,
+        max_depth: STRICT_DEFAULT_MAX_DEPTH,
+        max_containers: STRICT_DEFAULT_MAX_CONTAINERS,
+        max_keys_per_object: STRICT_DEFAULT_MAX_KEYS,
+    }
+}
+
+/// Returns default parse limits with a custom `max_bytes` cap.
+pub fn ParseLimits.with_max_bytes(max_bytes: u64) -> ParseLimits {
+    ParseLimits {
+        max_bytes,
+        max_depth: STRICT_DEFAULT_MAX_DEPTH,
+        max_containers: STRICT_DEFAULT_MAX_CONTAINERS,
+        max_keys_per_object: STRICT_DEFAULT_MAX_KEYS,
+    }
+}
+
+/// Errors produced by strict RFC 8259 parsing or canonical JSON emission.
+@derive(Eq, Show)
+pub enum StrictJsonError {
+    SizeLimitExceeded { actual: u64, max: u64 },
+    DepthLimitExceeded { max: u64 },
+    ContainerLimitExceeded { max: u64 },
+    KeyLimitExceeded { max: u64 },
+    DuplicateKey { key: str },
+    NonFiniteNumber { token: str },
+    InvalidSyntax { msg: str, offset: u64 },
+    InvalidEscape { msg: str, offset: u64 },
+    InvalidNumber { lexeme: str, offset: u64 },
+    InvalidUtf8 { offset: u64 },
+    UnexpectedEof,
+    TrailingContent { offset: u64 },
+}
+
+/// One key-value entry in a strictly parsed JSON object, preserving original key order.
+@derive(Eq)
+pub struct JField {
+    pub key: str,
+    pub value: JValue,
+}
+
+/// Strict RFC 8259 JSON DOM value.
+///
+/// `parse_strict` produces `Int(i64)` and `Float(f64)`; `parse_strict_raw` produces
+/// `RawNum { raw, is_float }` preserving exact validated numeric lexemes verbatim.
+@derive(Eq)
+pub enum JValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    RawNum { raw: str, is_float: bool },
+    Str(str),
+    Arr(Vec<JValue>),
+    Obj(Vec<JField>),
+}
+
+/// Lexicographic UTF-8 byte / Unicode scalar comparison matching Rust `String::cmp` and Python `str`.
+pub fn cmp_json_key(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        if ab[i] < bb[i] {
+            return .Less
+        }
+        if ab[i] > bb[i] {
+            return .Greater
+        }
+    }
+    if ab.len() < bb.len() {
+        .Less
+    } else if ab.len() > bb.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Returns the index of `key` in an object `JValue`, or `.None` if not an object or absent.
+pub fn JValue.field_index(v: JValue, key: str) -> Option<u64> {
+    match v {
+        .Obj(fields) => {
+            for i in 0..fields.len() {
+                if fields[i].key == key {
+                    return .Some(i)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv struct ParserState {
+    pos: u64,
+    depth: u64,
+    containers: u64,
+    limits: ParseLimits,
+    raw_nums: bool,
+    sip_key: Option<std.crypto.SipKey>,
+}
+
+priv fn skip_ws(bytes: [u8], mut st: ParserState) {
+    let n = bytes.len()
+    while st.pos < n {
+        let b = bytes[st.pos]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            st.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn matches_lit(bytes: [u8], at: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if at + lb.len() > bytes.len() {
+        return false
+    }
+    for i in 0..lb.len() {
+        if bytes[at + i] != lb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_preview(bytes: [u8], at: u64, max_len: u64) -> str {
+    let end = if at + max_len > bytes.len() { bytes.len() } else { at + max_len }
+    let out = std.bytes.Bytes.with_capacity(end - at)
+    out.push_bytes(bytes[at..end])
+    out.into_str_lossy()
+}
+
+priv fn parse_hex4(bytes: [u8], mut st: ParserState) -> u32 fails { StrictJsonError } {
+    if st.pos + 4u64 > bytes.len() {
+        fail StrictJsonError.UnexpectedEof
+    }
+    let val: u32 = 0u32
+    for i in 0..4u64 {
+        let b = bytes[st.pos + i]
+        let nib: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u32()
+        } else {
+            fail StrictJsonError.InvalidEscape { msg: "invalid hex digit in \\uXXXX", offset: st.pos + i }
+        }
+        val = (val << 4u32) | nib
+    }
+    st.pos += 4u64
+    val
+}
+
+priv fn parse_escape_into(
+    bytes: [u8],
+    mut st: ParserState,
+    mut out: std.bytes.Bytes,
+) fails { StrictJsonError } {
+    if st.pos >= bytes.len() {
+        fail StrictJsonError.UnexpectedEof
+    }
+    let esc_at = st.pos
+    let esc = bytes[st.pos]
+    st.pos += 1u64
+    if esc == '"' {
+        out.push_byte('"')
+    } else if esc == '\\' {
+        out.push_byte('\\')
+    } else if esc == '/' {
+        out.push_byte('/')
+    } else if esc == 'b' {
+        out.push_byte(0x08u8)
+    } else if esc == 'f' {
+        out.push_byte(0x0cu8)
+    } else if esc == 'n' {
+        out.push_byte('\n')
+    } else if esc == 'r' {
+        out.push_byte('\r')
+    } else if esc == 't' {
+        out.push_byte('\t')
+    } else if esc == 'u' {
+        let first = parse_hex4(bytes, mut st)?
+        if first >= 0xd800u32 && first <= 0xdbffu32 {
+            if st.pos + 2u64 > bytes.len() || bytes[st.pos] != '\\' || bytes[st.pos + 1u64] != 'u' {
+                fail StrictJsonError.InvalidEscape { msg: "unpaired high surrogate", offset: esc_at }
+            }
+            st.pos += 2u64
+            let second = parse_hex4(bytes, mut st)?
+            if second < 0xdc00u32 || second > 0xdfffu32 {
+                fail StrictJsonError.InvalidEscape { msg: "invalid low surrogate", offset: esc_at }
+            }
+            let cp = 0x10000u32 + ((first - 0xd800u32) << 10u32) + (second - 0xdc00u32)
+            let _ = out.push_scalar(cp)
+        } else if first >= 0xdc00u32 && first <= 0xdfffu32 {
+            fail StrictJsonError.InvalidEscape { msg: "unpaired low surrogate", offset: esc_at }
+        } else {
+            let _ = out.push_scalar(first)
+        }
+    } else {
+        fail StrictJsonError.InvalidEscape { msg: "unknown escape sequence", offset: esc_at }
+    }
+}
+
+priv fn parse_string(bytes: [u8], mut st: ParserState) -> str fails { StrictJsonError } {
+    st.pos += 1u64
+    let out = std.bytes.Bytes.new()
+    let n = bytes.len()
+    while st.pos < n {
+        let b = bytes[st.pos]
+        if b == '"' {
+            st.pos += 1u64
+            return out.into_str() catch {
+                std.Malformed { at } => fail StrictJsonError.InvalidUtf8 { offset: at },
+            }
+        } else if b == '\\' {
+            st.pos += 1u64
+            parse_escape_into(bytes, mut st, mut out)?
+        } else if b < 0x20u8 {
+            fail StrictJsonError.InvalidSyntax { msg: "unescaped control character", offset: st.pos }
+        } else {
+            out.push_byte(b)
+            st.pos += 1u64
+        }
+    }
+    fail StrictJsonError.UnexpectedEof
+}
+
+priv fn eat_digits(bytes: [u8], mut st: ParserState) -> bool {
+    let start = st.pos
+    let n = bytes.len()
+    while st.pos < n && bytes[st.pos] >= '0' && bytes[st.pos] <= '9' {
+        st.pos += 1u64
+    }
+    st.pos > start
+}
+
+priv fn parse_number(bytes: [u8], mut st: ParserState) -> JValue fails { StrictJsonError } {
+    let start = st.pos
+    if bytes[st.pos] == '-' {
+        st.pos += 1u64
+        if matches_lit(bytes, st.pos, "Infinity") {
+            fail StrictJsonError.NonFiniteNumber { token: "-Infinity" }
+        }
+    }
+    if st.pos >= bytes.len() {
+        fail StrictJsonError.InvalidNumber { lexeme: slice_preview(bytes, start, 16u64), offset: start }
+    }
+    let first = bytes[st.pos]
+    if first == '0' {
+        st.pos += 1u64
+        if st.pos < bytes.len() && bytes[st.pos] >= '0' && bytes[st.pos] <= '9' {
+            fail StrictJsonError.InvalidNumber { lexeme: slice_preview(bytes, start, 16u64), offset: start }
+        }
+    } else if first >= '1' && first <= '9' {
+        let _ = eat_digits(bytes, mut st)
+    } else {
+        fail StrictJsonError.InvalidNumber { lexeme: slice_preview(bytes, start, 16u64), offset: start }
+    }
+
+    let is_float = false
+    if st.pos < bytes.len() && bytes[st.pos] == '.' {
+        is_float = true
+        st.pos += 1u64
+        if !eat_digits(bytes, mut st) {
+            fail StrictJsonError.InvalidNumber { lexeme: slice_preview(bytes, start, 16u64), offset: start }
+        }
+    }
+    if st.pos < bytes.len() && (bytes[st.pos] == 'e' || bytes[st.pos] == 'E') {
+        is_float = true
+        st.pos += 1u64
+        if st.pos < bytes.len() && (bytes[st.pos] == '+' || bytes[st.pos] == '-') {
+            st.pos += 1u64
+        }
+        if !eat_digits(bytes, mut st) {
+            fail StrictJsonError.InvalidNumber { lexeme: slice_preview(bytes, start, 16u64), offset: start }
+        }
+    }
+
+    let lex_buf = std.bytes.Bytes.with_capacity(st.pos - start)
+    lex_buf.push_bytes(bytes[start..st.pos])
+    let lexeme = lex_buf.into_str() catch {
+        std.Malformed { at } => fail StrictJsonError.InvalidUtf8 { offset: start + at },
+    }
+    if st.raw_nums {
+        return JValue.RawNum { raw: move lexeme, is_float }
+    }
+    if is_float {
+        let v = std.num.parse_f64(lexeme) catch {
+            std.Malformed { .. } => fail StrictJsonError.InvalidNumber { lexeme: lexeme.clone(), offset: start },
+        }
+        if !v.is_finite() {
+            fail StrictJsonError.NonFiniteNumber { token: lexeme }
+        }
+        JValue.Float(v)
+    } else {
+        let n = std.num.parse_i64(lexeme) catch {
+            std.Malformed { .. } => fail StrictJsonError.InvalidNumber { lexeme: lexeme.clone(), offset: start },
+            std.Overflow { .. } => fail StrictJsonError.InvalidNumber { lexeme: lexeme.clone(), offset: start },
+        }
+        JValue.Int(n)
+    }
+}
+
+/// Validates that `raw` is strictly a single finite RFC 8259 JSON number lexeme
+/// with zero leading or trailing bytes.
+priv fn validate_rfc8259_number_lexeme(raw: str) fails { StrictJsonError } {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    if n == 0u64 {
+        fail StrictJsonError.InvalidNumber { lexeme: raw.clone(), offset: 0u64 }
+    }
+    let pos: u64 = 0u64
+    if bytes[pos] == '-' {
+        pos += 1u64
+        if matches_lit(bytes, pos, "Infinity") {
+            fail StrictJsonError.NonFiniteNumber { token: raw.clone() }
+        }
+    }
+    if pos >= n {
+        fail StrictJsonError.InvalidNumber { lexeme: raw.clone(), offset: pos }
+    }
+    let first = bytes[pos]
+    if first == '0' {
+        pos += 1u64
+        if pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            fail StrictJsonError.InvalidNumber { lexeme: raw.clone(), offset: pos }
+        }
+    } else if first >= '1' && first <= '9' {
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1u64
+        }
+    } else {
+        if matches_lit(bytes, 0u64, "NaN") || matches_lit(bytes, 0u64, "Infinity") {
+            fail StrictJsonError.NonFiniteNumber { token: raw.clone() }
+        }
+        fail StrictJsonError.InvalidNumber { lexeme: raw.clone(), offset: pos }
+    }
+    if pos < n && bytes[pos] == '.' {
+        pos += 1u64
+        let frac_start = pos
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1u64
+        }
+        if pos == frac_start {
+            fail StrictJsonError.InvalidNumber { lexeme: raw.clone(), offset: pos }
+        }
+    }
+    if pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        pos += 1u64
+        if pos < n && (bytes[pos] == '+' || bytes[pos] == '-') {
+            pos += 1u64
+        }
+        let exp_start = pos
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1u64
+        }
+        if pos == exp_start {
+            fail StrictJsonError.InvalidNumber { lexeme: raw.clone(), offset: pos }
+        }
+    }
+    if pos != n {
+        fail StrictJsonError.InvalidNumber { lexeme: raw.clone(), offset: pos }
+    }
+    let v = std.num.parse_f64(raw) catch {
+        std.Malformed { .. } => fail StrictJsonError.InvalidNumber { lexeme: raw.clone(), offset: 0u64 },
+    }
+    if !v.is_finite() {
+        fail StrictJsonError.NonFiniteNumber { token: raw.clone() }
+    }
+}

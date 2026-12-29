@@ -1,0 +1,155 @@
+/// MCP JSON-RPC 2.0 request dispatcher and stdio event loop for `bmcp`.
+namespace bmcp
+
+/// Immutable runtime configuration for the `bmcp` stdio server.
+pub struct ServerConfig {
+    pub guard: RootGuard
+    pub max_bytes: u64
+    pub sip_key: std.crypto.SipKey
+}
+
+priv fn dispatch_tool(
+    name: str,
+    arguments: bjson.JValue,
+    cfg: ServerConfig,
+) -> Result<str, ToolError> needs { std.sys.Fs, std.tasks.Tasks } {
+    if name == "bgit_snap" {
+        return try run_bgit_snap(arguments, cfg.guard)
+    }
+    if name == "bmap_outline" {
+        return try run_bmap_outline(arguments, cfg.guard)
+    }
+    if name == "bdoc_slice" {
+        return try run_bdoc_slice(arguments, cfg.guard)
+    }
+    if name == "blog_triage" {
+        return try run_blog_triage(arguments, cfg.guard, cfg.sip_key)
+    }
+    if name == "bsql_snap" {
+        return try run_bsql_snap(arguments, cfg.guard, cfg.sip_key)
+    }
+    if name == "bjsonl_audit" {
+        return try run_bjsonl_audit(arguments, cfg.guard, cfg.sip_key)
+    }
+    if name == "bpoly_caps" {
+        return try run_bpoly_caps(arguments, cfg.guard)
+    }
+    .Err(tool_err("unknown_tool", "unknown tool: '${name}'"))
+}
+
+priv fn handle_tools_call(
+    id: RpcId,
+    params_opt: Option<bjson.JValue>,
+    cfg: ServerConfig,
+) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(params) = params_opt else {
+        return encode_rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: expected object with 'name'")
+    }
+    if !(params is .Obj(_)) {
+        return encode_rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: expected JSON object")
+    }
+    let tool_name = match jobj_get(params, "name") {
+        .Some(.Str(n)) if !n.is_empty() => n,
+        _ => return encode_rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: 'name' must be a non-empty string"),
+    }
+    let args_val = match jobj_get(params, "arguments") {
+        .None | .Some(.Null) => bjson.JValue.Obj([]),
+        .Some(.Obj(fs)) => bjson.JValue.Obj(move fs),
+        .Some(_) => return encode_rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: 'arguments' must be an object"),
+    }
+    match dispatch_tool(tool_name, args_val, cfg) {
+        .Ok(payload) => encode_rpc_result(id, encode_tool_result(payload, false, cfg.max_bytes)),
+        .Err(err) => encode_rpc_result(id, encode_tool_result(format_tool_error_json(err), true, cfg.max_bytes)),
+    }
+}
+
+/// Processes a single JSON-RPC 2.0 line and returns `.Some(response_line)` or `.None` for notifications/blank lines.
+pub fn handle_rpc_line(
+    line: str,
+    cfg: ServerConfig,
+) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let req = match parse_rpc_line(trimmed, cfg.sip_key) {
+        .Ok(r) => r,
+        .Err(e) => return .Some(encode_rpc_error(e.id, e.code, e.message)),
+    }
+    // Notifications (no id, or MCP notifications/* namespace) never emit responses.
+    if req.id is .None || req.method.starts_with("notifications/") {
+        return .None
+    }
+    let id = req.id ?? RpcId.Null
+    if req.method == "initialize" {
+        let client_proto: Option<str> = match req.params {
+            .Some(p) => match jobj_get(p, "protocolVersion") {
+                .Some(.Str(v)) => .Some(v),
+                _ => .None,
+            },
+            .None => .None,
+        }
+        return .Some(encode_rpc_result(id, encode_initialize_result(client_proto, cfg.guard.root)))
+    }
+    if req.method == "ping" {
+        return .Some(encode_rpc_result(id, "{}"))
+    }
+    if req.method == "tools/list" {
+        return .Some(encode_rpc_result(id, encode_tools_list_result()))
+    }
+    if req.method == "tools/call" {
+        return .Some(handle_tools_call(id, req.params, cfg))
+    }
+    .Some(encode_rpc_error(id, RPC_METHOD_NOT_FOUND, "Method not found: '${req.method}'"))
+}
+
+priv fn write_rpc_line(resp: str) -> Result<bool, std.sys.IoError> needs { std.sys.Stdio } {
+    let bytes: [u8] = resp
+    try std.sys.Stdio.write_out_or_broken_pipe(bytes)
+}
+
+/// Runs the bounded JSON-RPC 2.0 stdio server loop until stdin EOF or broken stdout pipe.
+pub fn run_stdio_server(
+    cfg: ServerConfig,
+    max_msg_bytes: u64,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let reader = LineReader.new(max_msg_bytes)
+    loop {
+        let next = reader.next_line() catch {
+            e => {
+                std.sys.Stdio.eprintln("bmcp: stdin error: ${bcore.format_io_error(e)}")
+                return 1u8
+            },
+        }
+        match next {
+            .Eof => return 0u8,
+            .Oversized(actual) => {
+                let err_line = encode_rpc_error(
+                    .Null,
+                    RPC_PARSE_ERROR,
+                    "Parse error: message size ${actual} exceeds ${max_msg_bytes} byte limit",
+                )
+                match write_rpc_line(err_line) {
+                    .Ok(true) => (),
+                    .Ok(false) => return 0u8,
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("bmcp: stdout error: ${bcore.format_io_error(e)}")
+                        return 1u8
+                    },
+                }
+            },
+            .Line(line) => {
+                if handle_rpc_line(line, cfg) is .Some(resp) {
+                    match write_rpc_line(resp) {
+                        .Ok(true) => (),
+                        .Ok(false) => return 0u8,
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("bmcp: stdout error: ${bcore.format_io_error(e)}")
+                            return 1u8
+                        },
+                    }
+                }
+            },
+        }
+    }
+}

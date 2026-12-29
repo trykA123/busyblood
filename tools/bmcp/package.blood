@@ -1,0 +1,23 @@
+/// bmcp: single-binary, read-only, capability-confined pure-Blood MCP JSON-RPC 2.0 stdio server for busyblood.
+Package {
+    name: "bmcp"
+    src: "."
+    entry: "bmcp.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Env, .Fs, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Path { path: "../../libs/bjson" }, caps: [] }
+        Dep { name: "bio", source: .Path { path: "../../libs/bio" }, caps: [.Fs, .Stdio] }
+        Dep { name: "bseed", source: .Path { path: "../../libs/bseed" }, caps: [.Random] }
+        Dep { name: "bwalk", source: .Path { path: "../../libs/bwalk" }, caps: [.Fs] }
+        Dep { name: "blex", source: .Path { path: "../../libs/blex" }, caps: [] }
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "md", source: .Blood, caps: [] }
+        Dep { name: "ansi", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../../libs/btest" }, caps: [] }
+    ]
+}

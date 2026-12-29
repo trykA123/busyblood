@@ -1,0 +1,10 @@
+/// bstats: pure Blood Lanczos ln_gamma, Lentz regularized incomplete beta, Clopper-Pearson upper bound, paired task-cluster bootstrap, Gray-code sign-flip test, and Holm-Bonferroni step-down.
+Package {
+    name: "bstats"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bcrypto", caps: [] }
+    ]
+}

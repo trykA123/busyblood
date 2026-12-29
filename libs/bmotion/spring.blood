@@ -1,0 +1,319 @@
+/// Pure Blood fixed-substep spring integrators, Lucire liquid spring, presets, and reduced-motion snap (`caps: []`).
+namespace bmotion
+
+/// Fixed semi-implicit Euler substep duration in seconds (4 ms).
+pub const SPRING_STEP_SECS: f64 = 0.004
+
+/// Maximum accepted frame delta in seconds (50 ms) to guard against frame hitches.
+pub const SPRING_MAX_FRAME_SECS: f64 = 0.050
+
+/// Position settle threshold for exact rest snap (zero frames at rest).
+pub const SPRING_POS_EPSILON: f64 = 0.08
+
+/// Velocity settle threshold for exact rest snap (zero frames at rest).
+pub const SPRING_VEL_EPSILON: f64 = 1.2
+
+/// Default finite arrival gleam duration in seconds (800 ms).
+pub const SPRING_GLEAM_DURATION_SECS: f64 = 0.800
+
+/// Default directional overshoot cap in permille for Lucire liquid springs (30 = 3%).
+pub const LIQUID_DEFAULT_OVERSHOOT_PERMILLE: u64 = 30
+
+/// Stiffness and damping pair defining a spring preset.
+@derive(Copy)
+pub struct SpringPreset {
+    pub k: f64
+    pub c: f64
+}
+
+/// Leading edge spring preset (k=620, c=40): snappy leading edge in Lucire stretched pills.
+pub const PRESET_LEADING: SpringPreset = SpringPreset { k: 620.0, c: 40.0 }
+
+/// Trailing edge spring preset (k=300, c=29): follow-through trailing edge in Lucire stretched pills.
+pub const PRESET_TRAILING: SpringPreset = SpringPreset { k: 300.0, c: 29.0 }
+
+/// Poured surface spring preset (k=320, c=26): primary liquid settle with capped micro-overshoot.
+pub const PRESET_POURED: SpringPreset = SpringPreset { k: 320.0, c: 26.0 }
+
+/// Fold spring preset (k=300, c=32): crisp collapsible disclosure and accordion motion.
+pub const PRESET_FOLD: SpringPreset = SpringPreset { k: 300.0, c: 32.0 }
+
+/// Row spring preset (k=260, c=28): calm list item and tab reordering motion.
+pub const PRESET_ROW: SpringPreset = SpringPreset { k: 260.0, c: 28.0 }
+
+/// Sheet spring preset (k=240, c=26): grounded drawer, sheet, and overlay arrival.
+pub const PRESET_SHEET: SpringPreset = SpringPreset { k: 240.0, c: 26.0 }
+
+/// Stateful scalar spring with fixed-substep carry accumulator.
+@derive(Copy)
+pub struct SpringState {
+    pub x: f64
+    pub v: f64
+    pub to: f64
+    pub k: f64
+    pub c: f64
+    pub carry: f64
+}
+
+/// Ordered span bounds returned by `stretch_bounds`.
+@derive(Copy)
+pub struct BoundsResult {
+    pub a: f64
+    pub b: f64
+}
+
+/// Stateless input parameters for one step of the Lucire liquid spring integrator.
+@derive(Copy)
+pub struct LiquidSpringInput {
+    pub pos: f64
+    pub vel: f64
+    pub target: f64
+    pub start: f64
+    pub k: f64
+    pub c: f64
+    pub dt: f64
+    pub max_overshoot_permille: u64
+}
+
+/// Output of one step of the Lucire liquid spring integrator.
+@derive(Copy)
+pub struct LiquidSpringResult {
+    pub pos: f64
+    pub vel: f64
+    pub settled: bool
+}
+
+priv fn f64_is_finite(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn f64_abs(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn f64_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn f64_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn liq_settled(pos: f64, vel: f64, target: f64) -> bool {
+    f64_abs(target - pos) < SPRING_POS_EPSILON && f64_abs(vel) < SPRING_VEL_EPSILON
+}
+
+/// Constructs a `SpringState` starting at `x` targeting `to` with the given `SpringPreset`.
+pub fn spring_state_with_preset(x: f64, to: f64, preset: SpringPreset) -> SpringState {
+    SpringState {
+        x,
+        v: 0.0,
+        to,
+        k: preset.k,
+        c: preset.c,
+        carry: 0.0,
+    }
+}
+
+/// Returns true when `state` is within position and velocity rest thresholds.
+pub fn spring_is_settled(state: SpringState) -> bool {
+    f64_is_finite(state.x) &&
+        f64_is_finite(state.v) &&
+        f64_is_finite(state.to) &&
+        f64_abs(state.to - state.x) < SPRING_POS_EPSILON &&
+        f64_abs(state.v) < SPRING_VEL_EPSILON
+}
+
+/// Immediately snaps a `SpringState` to its target with zero velocity and carry for reduced motion.
+/// Always returns `false` (settled, zero frames at rest).
+pub fn reduced_motion_snap(mut state: SpringState) -> bool {
+    state.x = if f64_is_finite(state.to) { state.to } else { 0.0 }
+    state.v = 0.0
+    state.carry = 0.0
+    false
+}
+
+/// Immediately snaps a `LiquidSpringInput` to its target with zero velocity for reduced motion.
+pub fn reduced_motion_liquid_snap(inp: LiquidSpringInput) -> LiquidSpringResult {
+    let pos = if f64_is_finite(inp.target) { inp.target } else { 0.0 }
+    LiquidSpringResult { pos, vel: 0.0, settled: true }
+}
+
+/// Semi-implicit Euler fixed-4ms-substep spring integrator.
+/// Returns `true` while still moving, `false` once snapped cleanly to rest.
+pub fn spring_step(mut state: SpringState, elapsed: f64) -> bool {
+    if !f64_is_finite(elapsed) ||
+        !f64_is_finite(state.x) ||
+        !f64_is_finite(state.v) ||
+        !f64_is_finite(state.to) ||
+        !f64_is_finite(state.k) ||
+        !f64_is_finite(state.c) ||
+        !f64_is_finite(state.carry) ||
+        state.k <= 0.0 ||
+        state.c < 0.0 {
+        return reduced_motion_snap(mut state)
+    }
+    if spring_is_settled(state) {
+        return reduced_motion_snap(mut state)
+    }
+
+    if state.carry < 0.0 {
+        state.carry = 0.0
+    } else if state.carry > SPRING_MAX_FRAME_SECS {
+        state.carry = SPRING_MAX_FRAME_SECS
+    }
+
+    state.carry += f64_clamp(elapsed, 0.0, SPRING_MAX_FRAME_SECS)
+    while state.carry >= SPRING_STEP_SECS {
+        let a = (state.to - state.x) * state.k - state.v * state.c
+        state.v += a * SPRING_STEP_SECS
+        state.x += state.v * SPRING_STEP_SECS
+        state.carry -= SPRING_STEP_SECS
+
+        if !f64_is_finite(state.x) || !f64_is_finite(state.v) || spring_is_settled(state) {
+            return reduced_motion_snap(mut state)
+        }
+    }
+
+    if spring_is_settled(state) {
+        reduced_motion_snap(mut state)
+    } else {
+        true
+    }
+}
+
+/// Directional stretch-clamped bounds for horizontal or vertical pills.
+pub fn stretch_bounds(
+    start_x: f64,
+    end_x: f64,
+    start_to: f64,
+    end_to: f64,
+    min_span: f64,
+    max_span: f64,
+) -> BoundsResult {
+    if !f64_is_finite(start_x) ||
+        !f64_is_finite(end_x) ||
+        !f64_is_finite(start_to) ||
+        !f64_is_finite(end_to) ||
+        !f64_is_finite(min_span) ||
+        !f64_is_finite(max_span) {
+        return BoundsResult { a: 0.0, b: 0.0 }
+    }
+    let lo_span = f64_max(0.0, min_span)
+    let hi_span = f64_max(lo_span, max_span)
+    let a = f64_min(start_x, end_x)
+    let b = f64_max(start_x, end_x)
+    if b - a < lo_span {
+        let mid = 0.5 * (a + b)
+        a = mid - 0.5 * lo_span
+        b = mid + 0.5 * lo_span
+    } else if b - a > hi_span {
+        let target_mid = 0.5 * (start_to + end_to)
+        let current_mid = 0.5 * (a + b)
+        if target_mid >= current_mid {
+            a = b - hi_span
+        } else {
+            b = a + hi_span
+        }
+    }
+    BoundsResult { a, b }
+}
+
+/// Finite 800ms arrival gleam integrator. Returns `true` while active and resets at rest.
+pub fn gleam_step(mut elapsed: f64, active: bool, dt: f64) -> bool {
+    if !active {
+        return false
+    }
+    if !f64_is_finite(dt) || !f64_is_finite(elapsed) || elapsed < 0.0 {
+        elapsed = 0.0
+        return false
+    }
+    elapsed += f64_clamp(dt, 0.0, SPRING_MAX_FRAME_SECS)
+    if elapsed >= SPRING_GLEAM_DURATION_SECS {
+        elapsed = 0.0
+        false
+    } else {
+        true
+    }
+}
+
+/// Cubic Hermite smoothstep `p^2 * (3 - 2p)` clamped to `[0, 1]`.
+pub fn smoothstep(p: f64) -> f64 {
+    if !f64_is_finite(p) {
+        return 0.0
+    }
+    let c = f64_clamp(p, 0.0, 1.0)
+    c * c * (3.0 - 2.0 * c)
+}
+
+/// Lucire liquid spring integrator with 4ms semi-implicit Euler substeps,
+/// directional overshoot clamping (`max_overshoot_permille`, 30 = 3%), and
+/// exact zero-frame rest settling.
+pub fn liquid_spring_step(inp: LiquidSpringInput) -> LiquidSpringResult {
+    if !f64_is_finite(inp.target) {
+        return LiquidSpringResult { pos: 0.0, vel: 0.0, settled: true }
+    }
+    if !f64_is_finite(inp.pos) ||
+        !f64_is_finite(inp.vel) ||
+        !f64_is_finite(inp.start) ||
+        !f64_is_finite(inp.k) ||
+        !f64_is_finite(inp.c) ||
+        !f64_is_finite(inp.dt) ||
+        inp.k <= 0.0 ||
+        inp.c < 0.0 {
+        return LiquidSpringResult { pos: inp.target, vel: 0.0, settled: true }
+    }
+    let pos = inp.pos
+    let vel = inp.vel
+    let target = inp.target
+    if liq_settled(pos, vel, target) {
+        return LiquidSpringResult { pos: target, vel: 0.0, settled: true }
+    }
+
+    let span = target - inp.start
+    let permille = std.num.min(inp.max_overshoot_permille, 1000)
+    let max_over = f64_abs(span) * (permille.to_f64() / 1000.0)
+
+    let rem = f64_clamp(inp.dt, 0.0, SPRING_MAX_FRAME_SECS)
+    let steps: u64 = 0
+    while rem > 0.000000001 && steps < 16 {
+        let h = f64_min(rem, SPRING_STEP_SECS)
+        let acc = (target - pos) * inp.k - vel * inp.c
+        vel += acc * h
+        pos += vel * h
+        rem -= h
+        steps += 1
+
+        if span > 0.0 {
+            let hi = target + max_over
+            if pos > hi {
+                pos = hi
+                if vel > 0.0 {
+                    vel = 0.0
+                }
+            }
+        } else if span < 0.0 {
+            let lo = target - max_over
+            if pos < lo {
+                pos = lo
+                if vel < 0.0 {
+                    vel = 0.0
+                }
+            }
+        }
+
+        if !f64_is_finite(pos) || !f64_is_finite(vel) || liq_settled(pos, vel, target) {
+            return LiquidSpringResult { pos: target, vel: 0.0, settled: true }
+        }
+    }
+
+    if liq_settled(pos, vel, target) {
+        LiquidSpringResult { pos: target, vel: 0.0, settled: true }
+    } else {
+        LiquidSpringResult { pos, vel, settled: false }
+    }
+}

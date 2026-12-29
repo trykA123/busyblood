@@ -1,0 +1,7 @@
+/// basync: pure Blood coordination primitives (Notify, Oneshot, Watch, Broadcast, RwLock, Gate, OnceCell) and non-blocking Poll Reactor.
+Package {
+    name: "basync"
+    src: "."
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Fs, .Scheduler]
+}

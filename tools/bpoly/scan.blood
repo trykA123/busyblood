@@ -1,0 +1,445 @@
+/// Parallel lexer-aware Blood polyfill graduation auditor (`bpoly scan`).
+namespace bpoly
+
+/// Context identifying one scanned Blood source file and its active toolchain.
+@derive(Eq, Show)
+pub struct ScanTarget {
+    pub root: str
+    pub file: str
+    pub active_toolchain: str
+}
+
+/// Per-root metadata recorded in `ScanReport`.
+@derive(Eq, Show)
+pub struct RootScanInfo {
+    pub path: str
+    pub toolchain: str
+    pub files_scanned: u64
+}
+
+/// Structured canonical polyfill marker discovered in a `.blood` comment.
+@derive(Eq, Show)
+pub struct PolyMarker {
+    pub root: str
+    pub file: str
+    pub line: u64
+    pub version: str
+    pub active_toolchain: str
+    pub status: str
+    pub tag: str
+    pub retire_target: str
+    pub registered: bool
+}
+
+/// Untagged Blood version workaround comment discovered in a `.blood` comment.
+@derive(Eq, Show)
+pub struct UntaggedHit {
+    pub root: str
+    pub file: str
+    pub line: u64
+    pub reason: str
+    pub comment: str
+}
+
+/// Fail-closed file read or size error recorded during `bpoly scan`.
+@derive(Eq, Show)
+pub struct ScanFileError {
+    pub root: str
+    pub file: str
+    pub code: str
+    pub detail: str
+}
+
+/// Complete sorted report emitted by `bpoly scan`.
+@derive(Eq, Show)
+pub struct ScanReport {
+    pub ok: bool
+    pub roots: Vec<RootScanInfo>
+    pub registry_path: Option<str>
+    pub files_scanned: u64
+    pub current_count: u64
+    pub upgrade_due_count: u64
+    pub registered_tags_count: u64
+    pub markers: Vec<PolyMarker>
+    pub untagged: Vec<UntaggedHit>
+    pub unregistered: Vec<str>
+    pub orphaned_registry: Vec<str>
+    pub file_errors: Vec<ScanFileError>
+}
+
+priv struct ScanFileJob {
+    priv target: ScanTarget
+    priv abs_path: str
+}
+
+priv struct ScanFileResult {
+    priv markers: Vec<PolyMarker>
+    priv untagged: Vec<UntaggedHit>
+    priv file_errors: Vec<ScanFileError>
+}
+
+priv fn trim_comment_prefix(comment: str) -> str {
+    let b: [u8] = comment
+    let i: u64 = 0
+    while i < b.len() && b[i] == '/' {
+        i += 1
+    }
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') {
+        i += 1
+    }
+    comment[i..comment.len()].trim()
+}
+
+priv fn parse_canonical_marker(body: str) -> Option<(str, str, str)> {
+    let prefix = "blood-polyfill("
+    if !body.starts_with(prefix) {
+        return .None
+    }
+    let rest = body[prefix.len()..body.len()].clone()
+    let close_idx = rest.find(")") catch { std.NotFound { .. } => return .None }
+    let ver = rest[0..close_idx].trim()
+    if ver.is_empty() || ver.contains("<") || ver.contains(">") || ver.contains(" ") {
+        return .None
+    }
+    let after_close = rest[(close_idx + 1)..rest.len()].trim()
+    if !after_close.starts_with(":") {
+        return .None
+    }
+    let payload = after_close[1..after_close.len()].trim()
+    if payload.is_empty() {
+        return .None
+    }
+    let arrow = payload.find("->") catch { std.NotFound { .. } => payload.len() }
+    let tag = if arrow < payload.len() { payload[0..arrow].trim() } else { payload.clone() }
+    let target = if arrow < payload.len() { payload[(arrow + 2)..payload.len()].trim() } else { "" }
+    if tag.is_empty() || tag.contains("<") || tag.contains(">") {
+        return .None
+    }
+    .Some((move ver, move tag, move target))
+}
+
+priv fn contains_blood_ver_token(lower: str, active_tc: str) -> bool {
+    if !active_tc.is_empty() && lower.contains(active_tc) {
+        return true
+    }
+    let b: [u8] = lower
+    let i: u64 = 0
+    while i + 4 < b.len() {
+        if b[i] == '0' && b[i + 1] == '.' && b[i + 2] == '0' && b[i + 3] == '.' {
+            let d = b[i + 4]
+            if d >= '0' && d <= '9' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn classify_untagged_comment(body: str, active_tc: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(body)
+    if lower.contains("blood-polyfill(<") || !contains_blood_ver_token(lower, active_tc) {
+        return .None
+    }
+    if lower.contains("todo") && (lower.contains("blood") || lower.contains("todo(0.0.") || lower.contains("todo: 0.0.")) {
+        return .Some("untagged_todo_blood")
+    }
+    if lower.contains("workaround") {
+        return .Some("untagged_workaround")
+    }
+    if lower.contains("polyfill") {
+        return .Some("untagged_polyfill")
+    }
+    .None
+}
+
+/// Lexer-aware scan of one Blood source text using `blex.strip_comments_bytes`.
+/// String literals (normal, raw, triple-quoted) are ignored and never false-positive.
+pub fn scan_blood_source(target: ScanTarget, source: str) -> (Vec<PolyMarker>, Vec<UntaggedHit>) {
+    let stripped_buf = blex.strip_comments_bytes(source, "blood")
+    let sb: [u8] = source
+    let tb: [u8] = stripped_buf.view_of()
+    let n = sb.len()
+    let markers: Vec<PolyMarker> = []
+    let untagged: Vec<UntaggedHit> = []
+    if tb.len() != n {
+        return (move markers, move untagged)
+    }
+
+    let line_no: u64 = 1
+    let pos: u64 = 0
+    while pos < n {
+        let line_end = pos
+        while line_end < n && sb[line_end] != '\n' {
+            line_end += 1
+        }
+        let eff_end = if line_end > pos && sb[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+        let cstart: u64 = eff_end
+        let k = pos
+        while k + 1 < eff_end {
+            if sb[k] == '/' && sb[k + 1] == '/' && tb[k] == ' ' && tb[k + 1] == ' ' {
+                cstart = k
+                break
+            }
+            k += 1
+        }
+        if cstart < eff_end {
+            let comment_raw = source[cstart..eff_end].clone()
+            let body = trim_comment_prefix(comment_raw)
+            match parse_canonical_marker(body) {
+                .Some((ver, tag, retire_target)) => {
+                    let status = if ver == target.active_toolchain { "current" } else { "upgrade_due" }
+                    markers.push(PolyMarker {
+                        root: target.root.clone(),
+                        file: target.file.clone(),
+                        line: line_no,
+                        version: move ver,
+                        active_toolchain: target.active_toolchain.clone(),
+                        status,
+                        tag: move tag,
+                        retire_target: move retire_target,
+                        registered: true,
+                    })
+                },
+                .None => {
+                    if classify_untagged_comment(body, target.active_toolchain) is .Some(reason) {
+                        untagged.push(UntaggedHit {
+                            root: target.root.clone(),
+                            file: target.file.clone(),
+                            line: line_no,
+                            reason: move reason,
+                            comment: bcore.cap_utf8(comment_raw, 200u64),
+                        })
+                    }
+                },
+            }
+        }
+        pos = if line_end < n { line_end + 1 } else { n }
+        line_no += 1
+    }
+    (move markers, move untagged)
+}
+
+priv fn cmp_markers(a: PolyMarker, b: PolyMarker) -> Ordering {
+    let c1 = std.text.cmp(a.root, b.root)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = std.text.cmp(a.file, b.file)
+    if !(c2 is .Equal) { return c2 }
+    if a.line < b.line { return .Less }
+    if a.line > b.line { return .Greater }
+    std.text.cmp(a.tag, b.tag)
+}
+
+priv fn cmp_untagged(a: UntaggedHit, b: UntaggedHit) -> Ordering {
+    let c1 = std.text.cmp(a.root, b.root)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = std.text.cmp(a.file, b.file)
+    if !(c2 is .Equal) { return c2 }
+    if a.line < b.line { return .Less }
+    if a.line > b.line { return .Greater }
+    std.text.cmp(a.reason, b.reason)
+}
+
+priv fn cmp_scan_errors(a: ScanFileError, b: ScanFileError) -> Ordering {
+    let c1 = std.text.cmp(a.root, b.root)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = std.text.cmp(a.file, b.file)
+    if !(c2 is .Equal) { return c2 }
+    std.text.cmp(a.code, b.code)
+}
+
+priv fn load_registry_entries(
+    reg_path_opt: Option<str>,
+    max_bytes: u64,
+) -> (Vec<RegistryEntry>, bool) needs { std.sys.Fs } fails { BpolyError } {
+    let .Some(rp) = reg_path_opt else {
+        return ([], false)
+    }
+    let rm = bio.open_ro_map_bounded(rp, max_bytes) catch {
+        bcore.StreamLimitError { max_bytes: cap } => fail BpolyError {
+            code: "io_limit",
+            msg: "registry exceeds maximum size (${cap} bytes)",
+            path: .Some(rp.clone()),
+        },
+        ioe => fail BpolyError {
+            code: bcore.io_error_code(ioe.kind),
+            msg: bcore.format_io_error_with_path(ioe, rp),
+            path: .Some(rp.clone()),
+        },
+    }
+    defer bcore.close_read_map_quiet(move rm)
+    if rm.view_of().len() > max_bytes {
+        fail BpolyError {
+            code: "io_limit",
+            msg: "registry exceeds maximum size (${max_bytes} bytes)",
+            path: .Some(rp.clone()),
+        }
+    }
+    let md = std.text.from_utf8_lossy(rm.view_of())
+    (parse_polyfills_registry_entries(md), true)
+}
+
+/// Executes a parallel polyfill graduation scan with an explicit per-file byte limit.
+pub fn run_scan_with_limit(
+    roots: Vec<str>,
+    toolchain_override: Option<str>,
+    registry_override: Option<str>,
+    max_file_bytes: u64,
+) -> ScanReport needs { std.sys.Fs, std.tasks.Tasks } fails { BpolyError } {
+    let root_infos: Vec<RootScanInfo> = []
+    let jobs: Vec<ScanFileJob> = []
+    let walk_errors: Vec<ScanFileError> = []
+    let auto_reg: Option<str> = .None
+
+    for raw_root in roots {
+        let root_res = ensure_dir_resolved(raw_root)?
+        let walked = walk_tree_checked(root_res)
+        for we in walked.errors {
+            walk_errors.push(ScanFileError {
+                root: root_res.clone(),
+                file: we.path.clone(),
+                code: we.code.clone(),
+                detail: we.detail.clone(),
+            })
+        }
+        let tc = match toolchain_override {
+            .Some(v) => v.clone(),
+            .None => detect_root_toolchain(root_res),
+        }
+        if auto_reg.is_none() {
+            let cand = std.path.join(root_res, "libs/POLYFILLS.md")
+            if bwalk.path_exists_safe(cand) {
+                auto_reg = .Some(move cand)
+            }
+        }
+        let blood_count: u64 = 0
+        for abs_p in walked.files {
+            if !abs_p.ends_with(".blood") {
+                continue
+            }
+            let rel_p = bwalk.rel_display(abs_p, root_res)
+            blood_count += 1
+            jobs.push(ScanFileJob {
+                target: ScanTarget {
+                    root: root_res.clone(),
+                    file: move rel_p,
+                    active_toolchain: tc.clone(),
+                },
+                abs_path: abs_p.clone(),
+            })
+        }
+        root_infos.push(RootScanInfo { path: root_res, toolchain: tc, files_scanned: blood_count })
+    }
+
+    let reg_path_opt: Option<str> = match registry_override {
+        .Some(rp) => .Some(rp.clone()),
+        .None => auto_reg,
+    }
+    let (reg_entries, has_registry) = load_registry_entries(reg_path_opt, max_file_bytes)?
+
+    let ranges = make_chunks(jobs.len(), 4u64)
+    let chunk_outs: Vec<ScanFileResult> = std.tasks.par_map(ranges.view_of(), { r =>
+        let lm: Vec<PolyMarker> = []
+        let lu: Vec<UntaggedHit> = []
+        let le: Vec<ScanFileError> = []
+        for i in r.lo..r.hi {
+            let jb = jobs[i]
+            match read_text_checked(jb.abs_path, max_file_bytes) {
+                .Ok { text } => {
+                    let (fm, fu) = scan_blood_source(jb.target, text)
+                    for m in fm { lm.push(m.clone()) }
+                    for u in fu { lu.push(u.clone()) }
+                },
+                .Oversized { size, limit } => {
+                    le.push(ScanFileError {
+                        root: jb.target.root.clone(),
+                        file: jb.target.file.clone(),
+                        code: "oversized_file",
+                        detail: "file size ${size} exceeds ${limit} byte limit",
+                    })
+                },
+                .Unreadable { detail } => {
+                    le.push(ScanFileError {
+                        root: jb.target.root.clone(),
+                        file: jb.target.file.clone(),
+                        code: "unreadable_file",
+                        detail: move detail,
+                    })
+                },
+            }
+        }
+        ScanFileResult { markers: move lm, untagged: move lu, file_errors: move le }
+    })
+
+    let markers: Vec<PolyMarker> = []
+    let untagged: Vec<UntaggedHit> = []
+    let file_errors: Vec<ScanFileError> = move walk_errors
+    for chunk in chunk_outs {
+        for m in chunk.markers { markers.push(m.clone()) }
+        for u in chunk.untagged { untagged.push(u.clone()) }
+        for fe in chunk.file_errors { file_errors.push(fe.clone()) }
+    }
+    markers.sort_by { a, b => cmp_markers(a, b) }
+    untagged.sort_by { a, b => cmp_untagged(a, b) }
+    file_errors.sort_by { a, b => cmp_scan_errors(a, b) }
+
+    let matched_reg_tags: Set<str> = Set.new()
+    let current_count: u64 = 0
+    let upgrade_due_count: u64 = 0
+    let unreg_list: Vec<str> = []
+
+    for i in 0..markers.len() {
+        if markers[i].status == "current" { current_count += 1 } else { upgrade_due_count += 1 }
+        if has_registry {
+            match find_matching_registry_tag(markers[i], reg_entries.view_of()) {
+                .Some(reg_tag) => {
+                    markers[i].registered = true
+                    let _ = matched_reg_tags.insert(move reg_tag)
+                },
+                .None => {
+                    markers[i].registered = false
+                    unreg_list.push(markers[i].tag.clone())
+                },
+            }
+        }
+    }
+    sort_unique_strs(mut unreg_list)
+
+    let orphaned: Vec<str> = []
+    if has_registry {
+        for re in reg_entries {
+            if !matched_reg_tags.contains(re.tag) {
+                orphaned.push(re.tag.clone())
+            }
+        }
+        sort_unique_strs(mut orphaned)
+    }
+
+    let ok = upgrade_due_count == 0
+        && untagged.is_empty()
+        && unreg_list.is_empty()
+        && file_errors.is_empty()
+    ScanReport {
+        ok,
+        roots: move root_infos,
+        registry_path: reg_path_opt,
+        files_scanned: jobs.len(),
+        current_count,
+        upgrade_due_count,
+        registered_tags_count: reg_entries.len(),
+        markers: move markers,
+        untagged: move untagged,
+        unregistered: move unreg_list,
+        orphaned_registry: move orphaned,
+        file_errors: move file_errors,
+    }
+}
+
+/// Executes a parallel polyfill graduation scan across one or more repository roots.
+pub fn run_scan(
+    roots: Vec<str>,
+    toolchain_override: Option<str>,
+    registry_override: Option<str>,
+) -> ScanReport needs { std.sys.Fs, std.tasks.Tasks } fails { BpolyError } {
+    run_scan_with_limit(roots, toolchain_override, registry_override, MAX_BLOOD_FILE_BYTES)?
+}

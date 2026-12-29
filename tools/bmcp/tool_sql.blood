@@ -1,0 +1,472 @@
+/// `bsql_snap` MCP tool handler: strictly read-only, zero-sidecar SQLite 3 snapshot via descriptor-bound reads + in-memory `bsqlite`.
+namespace bmcp
+
+priv const MAX_SQL_DB_BYTES: u64 = 134_217_728u64
+priv const MAX_SQL_WAL_BYTES: u64 = 134_217_728u64
+priv const MAX_SQL_JOURNAL_BYTES: u64 = 134_217_728u64
+priv const SQL_WAL_HDR_LEN: u64 = 32u64
+priv const SQL_WAL_FRAME_HDR_LEN: u64 = 24u64
+priv const SQL_WAL_MAGIC_LE: u32 = 0x377f_0682u32
+priv const SQL_WAL_MAGIC_BE: u32 = 0x377f_0683u32
+priv const SQL_WAL_VERSION: u32 = 3_007_000u32
+priv const SQL_SEQLOCK_ATTEMPTS: u64 = 3u64
+
+/// Point-in-time file identity, length, and leading header bytes for seqlock snapshot validation.
+@derive(Eq)
+pub struct SqlFileStamp {
+    pub len: u64
+    pub file_id: Option<std.sys.FileId>
+    pub header: Vec<u8>
+}
+
+/// Combined DB and optional WAL fence sampled before and after a full snapshot read.
+@derive(Eq)
+pub struct SqlSnapFence {
+    pub db: SqlFileStamp
+    pub wal: Option<SqlFileStamp>
+}
+
+priv struct SqlColumnSummary {
+    priv name: str
+    priv col_type: str
+    priv not_null: bool
+    priv pk: i64
+}
+
+priv struct SqlTableSummary {
+    priv name: str
+    priv rows: u64
+    priv sql: str
+    priv columns: Vec<SqlColumnSummary>
+}
+
+priv struct SqlIndexSummary {
+    priv name: str
+    priv table: str
+    priv sql: str
+}
+
+priv fn sql_quote_ident(name: str) -> str {
+    let esc = name.replace("\"", "\"\"")
+    "\"${esc}\""
+}
+
+priv fn sql_val_to_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "",
+        .Int(n) => std.text.show(n),
+        .Real(f) => std.text.show(f),
+        .Text(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+        .Blob(bytes) => {
+            let out = std.bytes.Bytes.with_capacity(bytes.len() * 2 + 3)
+            out.push_str("X'")
+            bcore.push_hex(mut out, bytes.view_of())
+            out.push_byte('\'')
+            out.into_str_lossy()
+        },
+    }
+}
+
+priv fn sql_pragma_i64(mut db: bsqlite.Database, q: str, fb: i64) -> i64 needs { std.sys.Fs } fails { ToolError } {
+    let rs = db.query(q) catch { e => fail tool_err("sqlite_error", bsqlite.error_text(e)) }
+    if rs.rows.is_empty() || rs.rows[0].vals.is_empty() { return fb }
+    match rs.rows[0].vals[0] { .Int(n) => n, _ => fb }
+}
+
+priv fn sql_count_rows(mut db: bsqlite.Database, tbl: str) -> u64 needs { std.sys.Fs } fails { ToolError } {
+    let q = "SELECT COUNT(*) FROM ${sql_quote_ident(tbl)}"
+    let rs = db.query(q) catch { e => fail tool_err("sqlite_error", bsqlite.error_text(e)) }
+    if rs.rows.is_empty() || rs.rows[0].vals.is_empty() { return 0 }
+    match rs.rows[0].vals[0] {
+        .Int(n) => if n < 0 { 0 } else { n.to_u64() },
+        _ => 0,
+    }
+}
+
+priv fn sql_table_columns(mut db: bsqlite.Database, tbl: str) -> Vec<SqlColumnSummary> needs { std.sys.Fs } fails { ToolError } {
+    let q = "PRAGMA table_info(${sql_quote_ident(tbl)})"
+    let rs = db.query(q) catch { e => fail tool_err("sqlite_error", bsqlite.error_text(e)) }
+    let cols: Vec<SqlColumnSummary> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        if row.vals.len() < 6 { continue }
+        cols.push(SqlColumnSummary {
+            name: sql_val_to_str(row.vals[1]),
+            col_type: sql_val_to_str(row.vals[2]),
+            not_null: match row.vals[3] { .Int(n) => n != 0, _ => false },
+            pk: match row.vals[5] { .Int(n) => n, _ => 0 },
+        })
+    }
+    cols
+}
+
+/// Validates SQLite 3 magic header and returns the decoded power-of-two page size.
+priv fn validate_sqlite_header(raw: [u8], raw_label: str) -> u64 fails { ToolError } {
+    if raw.len() < 100u64 {
+        fail tool_err("not_sqlite", "${raw_label}: file too small to be a SQLite 3 database")
+    }
+    let magic: [u8] = b"SQLite format 3\x00"
+    if !std.bytes.eq(raw[0..16], magic) {
+        fail tool_err("not_sqlite", "${raw_label}: missing SQLite format 3 magic header")
+    }
+    let raw_ps = std.bytes.load_u16_be(raw, 16u64).to_u64()
+    let ps = if raw_ps == 1u64 { 65_536u64 } else { raw_ps }
+    if ps < 512u64 || ps > 65_536u64 || (ps & (ps - 1u64)) != 0u64 {
+        fail tool_err("not_sqlite", "${raw_label}: invalid SQLite page size ${ps}")
+    }
+    ps
+}
+
+@overflow(wrap)
+priv fn sql_wal_cksum(data: [u8], s1_in: u32, s2_in: u32, big_endian: bool) -> (u32, u32) {
+    let s1 = s1_in
+    let s2 = s2_in
+    let i: u64 = 0u64
+    while i + 8u64 <= data.len() {
+        let x0 = if big_endian { std.bytes.load_u32_be(data, i) } else { std.bytes.load_u32_le(data, i) }
+        let x1 = if big_endian { std.bytes.load_u32_be(data, i + 4u64) } else { std.bytes.load_u32_le(data, i + 4u64) }
+        s1 = s1 + x0 + s2
+        s2 = s2 + x1 + s1
+        i += 8u64
+    }
+    (s1, s2)
+}
+
+/// Overlays committed SQLite 3 WAL frames from `wal` onto an in-memory database image `db_bytes`
+/// without touching the filesystem or creating/mutating any `-shm` sidecar.
+priv fn apply_wal_overlay(
+    mut db_bytes: std.bytes.Bytes,
+    wal: [u8],
+    page_size: u64,
+) fails { ToolError } {
+    if wal.len() < SQL_WAL_HDR_LEN { return () }
+    let magic = std.bytes.load_u32_be(wal, 0u64)
+    if magic != SQL_WAL_MAGIC_LE && magic != SQL_WAL_MAGIC_BE {
+        // Zeroed or torn WAL header is treated as an empty log (matches SQLite walIndexRecover).
+        return ()
+    }
+    let big_endian = magic == SQL_WAL_MAGIC_BE
+    let (hc1, hc2) = sql_wal_cksum(wal[0..24], 0u32, 0u32, big_endian)
+    if hc1 != std.bytes.load_u32_be(wal, 24u64) || hc2 != std.bytes.load_u32_be(wal, 28u64) {
+        return ()
+    }
+    let version = std.bytes.load_u32_be(wal, 4u64)
+    if version != SQL_WAL_VERSION {
+        fail tool_err("sqlite_error", "unsupported WAL format version ${version}")
+    }
+    let wal_ps = std.bytes.load_u32_be(wal, 8u64).to_u64()
+    if wal_ps != page_size {
+        fail tool_err("sqlite_error", "WAL page size ${wal_ps} does not match database page size ${page_size}")
+    }
+    let salt1 = std.bytes.load_u32_be(wal, 16u64)
+    let salt2 = std.bytes.load_u32_be(wal, 20u64)
+    let stride = SQL_WAL_FRAME_HDR_LEN + page_size
+
+    let s1 = hc1
+    let s2 = hc2
+    let checked: u64 = 0u64
+    let committed_frames: u64 = 0u64
+    let committed_pages: u64 = 0u64
+    let at: u64 = SQL_WAL_HDR_LEN
+    while stride <= wal.len() - at {
+        let frame = wal[at..(at + stride)]
+        let pgno = std.bytes.load_u32_be(frame, 0u64)
+        let db_pages = std.bytes.load_u32_be(frame, 4u64)
+        let fs1 = std.bytes.load_u32_be(frame, 8u64)
+        let fs2 = std.bytes.load_u32_be(frame, 12u64)
+        if pgno == 0u32 || fs1 != salt1 || fs2 != salt2 { break }
+        let (a, b) = sql_wal_cksum(frame[0..8], s1, s2, big_endian)
+        let (c, d) = sql_wal_cksum(frame[SQL_WAL_FRAME_HDR_LEN..stride], a, b, big_endian)
+        if c != std.bytes.load_u32_be(frame, 16u64) || d != std.bytes.load_u32_be(frame, 20u64) { break }
+        s1 = c
+        s2 = d
+        checked += 1u64
+        if db_pages > 0u32 {
+            committed_frames = checked
+            committed_pages = db_pages.to_u64()
+        }
+        at += stride
+    }
+    if committed_frames == 0u64 || committed_pages == 0u64 { return () }
+    if committed_pages > MAX_SQL_DB_BYTES / page_size {
+        fail tool_err("io_limit", "WAL committed database extent exceeds ${MAX_SQL_DB_BYTES} byte limit")
+    }
+    let target_bytes = committed_pages * page_size
+    db_bytes.resize(target_bytes, 0u8)
+    for k in 0u64..committed_frames {
+        let f_off = SQL_WAL_HDR_LEN + k * stride
+        let pgno = std.bytes.load_u32_be(wal, f_off).to_u64()
+        if pgno >= 1u64 && pgno <= committed_pages {
+            let dst_off = (pgno - 1u64) * page_size
+            let page_src = wal[(f_off + SQL_WAL_FRAME_HDR_LEN)..(f_off + stride)]
+            db_bytes.copy_from_slice(dst_off, page_src, 0u64, page_size)
+        }
+    }
+    // Sync header page_count + version-valid-for in memory so bsqlite sees the WAL extent.
+    if db_bytes.len() >= 100u64 {
+        let cc = std.bytes.load_u32_be(db_bytes.view_of(), 24u64)
+        db_bytes.put_u32_be(28u64, committed_pages.to_u32())
+        db_bytes.put_u32_be(92u64, cc)
+    }
+}
+
+/// Rejects an armed rollback hot journal so read-only snapshots never read torn pre-recovery pages.
+priv fn check_no_hot_journal(journal_opt: Option<(str, std.bytes.Bytes)>) fails { ToolError } {
+    let .Some((jpath, jbytes)) = journal_opt else { return () }
+    let v = jbytes.view_of()
+    let magic: [u8] = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+    if v.len() >= 8u64 && std.bytes.eq(v[0..8], magic) {
+        fail tool_err(
+            "sqlite_hot_journal",
+            "refused database with armed hot rollback journal (strict read-only mode): ${jpath}",
+        )
+    }
+}
+
+/// Probes a confined regular file's length, `FileId`, and first `hdr_len` bytes via one open fd.
+priv fn probe_sql_stamp(
+    guard: RootGuard,
+    raw_path: str,
+    hdr_len: u64,
+    required: bool,
+) -> Option<(str, SqlFileStamp)> needs { std.sys.Fs } fails { ToolError } {
+    let (resolved, fd) = guard.open_confined_regular(raw_path) catch {
+        e => {
+            if !required && e.code == "io_not_found" { return .None }
+            fail e
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, raw_path)),
+    }
+    let want = if st.len < hdr_len { st.len } else { hdr_len }
+    let hdr = std.bytes.Bytes.with_capacity(want)
+    if want > 0u64 {
+        let got = std.sys.Fs.read_at(fd, 0u64, want, mut hdr) catch {
+            e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, raw_path)),
+        }
+        if got < want {
+            fail tool_err("io_busy", "short header read during concurrent database update")
+        }
+    }
+    .Some((resolved, SqlFileStamp { len: st.len, file_id: st.file_id(), header: std.bytes.Bytes.into_vec(move hdr) }))
+}
+
+/// Validates that no checkpoint, header update, or WAL reset/rotation occurred between `pre`,
+/// the full `db_full`/`wal_full` snapshot buffers, and `post`.
+pub fn sql_snap_consistent(
+    pre: SqlSnapFence,
+    db_full: [u8],
+    wal_full: Option<[u8]>,
+    post: SqlSnapFence,
+) -> bool {
+    if pre.db.len != post.db.len || pre.db.len != db_full.len() { return false }
+    if pre.db.file_id != post.db.file_id { return false }
+    if pre.db.header.len() < 100u64 || post.db.header.len() < 100u64 || db_full.len() < 100u64 {
+        return false
+    }
+    let pre_h = pre.db.header.view_of()[0..100]
+    let post_h = post.db.header.view_of()[0..100]
+    if !std.bytes.eq(pre_h, post_h) || !std.bytes.eq(pre_h, db_full[0..100]) { return false }
+    match (pre.wal, wal_full, post.wal) {
+        (.None, .None, .None) => true,
+        (.Some(wpre), .Some(wfull), .Some(wpost)) => {
+            if wpre.len != wpost.len || wpre.len != wfull.len() { return false }
+            if wpre.file_id != wpost.file_id { return false }
+            let h = if wfull.len() < SQL_WAL_HDR_LEN { wfull.len() } else { SQL_WAL_HDR_LEN }
+            if wpre.header.len() != h || wpost.header.len() != h { return false }
+            if h == 0u64 { return true }
+            let wh_pre = wpre.header.view_of()[0..h]
+            let wh_post = wpost.header.view_of()[0..h]
+            std.bytes.eq(wh_pre, wh_post) && std.bytes.eq(wh_pre, wfull[0..h])
+        },
+        _ => false,
+    }
+}
+
+/// Reads DB + optional WAL through a 3-attempt seqlock fence so concurrent checkpoints or WAL resets
+/// cannot tear the in-memory snapshot.
+priv fn read_consistent_sqlite_snapshot(
+    guard: RootGuard,
+    raw_path: str,
+) -> (str, std.bytes.Bytes, Option<std.bytes.Bytes>) needs { std.sys.Fs } fails { ToolError } {
+    for _ in 0u64..SQL_SEQLOCK_ATTEMPTS {
+        let .Some((resolved_pre, db_pre)) = probe_sql_stamp(guard, raw_path, 100u64, true)? else {
+            fail tool_err("io_not_found", "${raw_path}: database not found")
+        }
+        let wal_path = "${resolved_pre}-wal"
+        let journal_path = "${resolved_pre}-journal"
+        let wal_pre: Option<SqlFileStamp> = match probe_sql_stamp(guard, wal_path, SQL_WAL_HDR_LEN, false)? {
+            .Some((_, st)) => .Some(move st),
+            .None => .None,
+        }
+        let j_pre = guard.read_confined_bytes_opt(journal_path, MAX_SQL_JOURNAL_BYTES)?
+        check_no_hot_journal(j_pre)?
+
+        let (resolved, db_bytes) = guard.read_confined_bytes(raw_path, MAX_SQL_DB_BYTES)?
+        let _ = validate_sqlite_header(db_bytes.view_of(), raw_path)?
+        let wal_opt = guard.read_confined_bytes_opt("${resolved}-wal", MAX_SQL_WAL_BYTES)?
+        let j_post = guard.read_confined_bytes_opt("${resolved}-journal", MAX_SQL_JOURNAL_BYTES)?
+        check_no_hot_journal(j_post)?
+
+        let .Some((resolved_post, db_post)) = probe_sql_stamp(guard, raw_path, 100u64, true)? else {
+            continue
+        }
+        let wal_post: Option<SqlFileStamp> = match probe_sql_stamp(guard, "${resolved_post}-wal", SQL_WAL_HDR_LEN, false)? {
+            .Some((_, st)) => .Some(move st),
+            .None => .None,
+        }
+        let wal_buf_opt: Option<std.bytes.Bytes> = match move wal_opt {
+            .Some((_, wb)) => .Some(move wb),
+            .None => .None,
+        }
+        let consistent = if resolved != resolved_pre || resolved != resolved_post {
+            false
+        } else {
+            let pre_fence = SqlSnapFence { db: move db_pre, wal: move wal_pre }
+            let post_fence = SqlSnapFence { db: move db_post, wal: move wal_post }
+            match wal_buf_opt {
+                .Some(wb) => sql_snap_consistent(pre_fence, db_bytes.view_of(), .Some(wb.view_of()), post_fence),
+                .None => sql_snap_consistent(pre_fence, db_bytes.view_of(), .None, post_fence),
+            }
+        }
+        if consistent {
+            return (resolved, move db_bytes, move wal_buf_opt)
+        }
+    }
+    fail tool_err("io_busy", "database modified concurrently during snapshot; retry")
+}
+
+/// Runs `bsql_snap` on `{ path, max_tables? }` strictly read-only in memory (zero `-shm`/sidecar writes).
+pub fn run_bsql_snap(
+    args: bjson.JValue,
+    guard: RootGuard,
+    sip_key: std.crypto.SipKey,
+) -> str needs { std.sys.Fs } fails { ToolError } {
+    let raw_path = jobj_req_str(args, "path")?
+    let max_tables = jobj_opt_u64(args, "max_tables", 50u64, 500u64)?
+    let (resolved, db_bytes, wal_opt) = read_consistent_sqlite_snapshot(guard, raw_path)?
+    let file_bytes = db_bytes.len()
+    let page_size_hdr = validate_sqlite_header(db_bytes.view_of(), raw_path)?
+
+    let wal_bytes: u64 = 0u64
+    if wal_opt is .Some(wal_buf) {
+        wal_bytes = wal_buf.len()
+        apply_wal_overlay(mut db_bytes, wal_buf.view_of(), page_size_hdr)?
+    }
+
+    // Derive true on-disk journal_mode from SQLite 3 header bytes 18..19 (PrivateVolume always reports "memory").
+    let hdr_view = db_bytes.view_of()
+    let journal_mode = if hdr_view.len() >= 20u64 && hdr_view[18] == 2u8 && hdr_view[19] == 2u8 {
+        "wal"
+    } else {
+        "delete"
+    }
+
+    // Open exclusively from the in-memory image: bsqlite never touches std.sys.Fs, never locks,
+    // and never creates or mutates -shm or -wal sidecar files.
+    let db = bsqlite.Database.open_memory_with_key(hdr_view, bsqlite.Access.Reader, sip_key) catch {
+        e => fail tool_err("sqlite_error", bsqlite.error_text(e)),
+    }
+    defer bsqlite.Database.close(move db)
+
+    let page_size = sql_pragma_i64(mut db, "PRAGMA page_size", 0)?
+    let page_count = sql_pragma_i64(mut db, "PRAGMA page_count", 0)?
+    let user_version = sql_pragma_i64(mut db, "PRAGMA user_version", 0)?
+
+    let tbl_rs = db.query("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND lower(substr(name, 1, 7)) != 'sqlite_' ORDER BY name") catch {
+        e => fail tool_err("sqlite_error", bsqlite.error_text(e)),
+    }
+    let tables_total = tbl_rs.rows.len()
+    let tables_shown = if max_tables > 0 && tables_total > max_tables { max_tables } else { tables_total }
+    let tables: Vec<SqlTableSummary> = Vec.with_capacity(tables_shown)
+    let total_rows: u64 = 0
+    for i in 0..tables_shown {
+        let row = tbl_rs.rows[i]
+        if row.vals.len() < 2 { continue }
+        let tname = sql_val_to_str(row.vals[0])
+        let tsql = sql_val_to_str(row.vals[1])
+        let rcnt = sql_count_rows(mut db, tname)?
+        let cols = sql_table_columns(mut db, tname)?
+        total_rows += rcnt
+        tables.push(SqlTableSummary { name: move tname, rows: rcnt, sql: move tsql, columns: move cols })
+    }
+
+    let idx_rs = db.query("SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'index' AND lower(substr(name, 1, 7)) != 'sqlite_' ORDER BY tbl_name, name") catch {
+        e => fail tool_err("sqlite_error", bsqlite.error_text(e)),
+    }
+    let indexes: Vec<SqlIndexSummary> = Vec.with_capacity(idx_rs.rows.len())
+    for row in idx_rs.rows {
+        if row.vals.len() < 3 { continue }
+        indexes.push(SqlIndexSummary {
+            name: sql_val_to_str(row.vals[0]),
+            table: sql_val_to_str(row.vals[1]),
+            sql: sql_val_to_str(row.vals[2]),
+        })
+    }
+
+    let vw_rs = db.query("SELECT name FROM sqlite_schema WHERE type = 'view' ORDER BY name") catch {
+        e => fail tool_err("sqlite_error", bsqlite.error_text(e)),
+    }
+    let views: Vec<str> = Vec.with_capacity(vw_rs.rows.len())
+    for row in vw_rs.rows {
+        if !row.vals.is_empty() {
+            views.push(sql_val_to_str(row.vals[0]))
+        }
+    }
+
+    let w = bjson.PrettyJson.with_capacity(1024, false)
+    w.begin_object()
+    w.key("path", true); w.str_val(resolved)
+    w.key("read_only", false); w.bool_val(true)
+    w.key("file_bytes", false); w.u64_val(file_bytes)
+    w.key("wal_bytes", false); w.u64_val(wal_bytes)
+    w.key("page_size", false); w.i64_val(page_size)
+    w.key("page_count", false); w.i64_val(page_count)
+    w.key("user_version", false); w.i64_val(user_version)
+    w.key("journal_mode", false); w.str_val(journal_mode)
+    w.key("tables_total", false); w.u64_val(tables_total)
+    w.key("tables_shown", false); w.u64_val(tables.len())
+    w.key("truncated", false); w.bool_val(tables_total > tables.len())
+    w.key("total_rows", false); w.u64_val(total_rows)
+    w.key("views", false); push_str_arr(mut w, views.view_of())
+    w.key("indexes", false)
+    w.begin_array()
+    for i in 0..indexes.len() {
+        let ix = indexes[i]
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("name", true); w.str_val(ix.name)
+        w.key("table", false); w.str_val(ix.table)
+        w.key("sql", false); w.str_val(ix.sql)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("tables", false)
+    w.begin_array()
+    for i in 0..tables.len() {
+        let t = tables[i]
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("name", true); w.str_val(t.name)
+        w.key("rows", false); w.u64_val(t.rows)
+        w.key("sql", false); w.str_val(t.sql)
+        w.key("columns", false)
+        w.begin_array()
+        for j in 0..t.columns.len() {
+            let c = t.columns[j]
+            w.sep(j == 0)
+            w.begin_object()
+            w.key("name", true); w.str_val(c.name)
+            w.key("type", false); w.str_val(c.col_type)
+            w.key("not_null", false); w.bool_val(c.not_null)
+            w.key("pk", false); w.i64_val(c.pk)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.into_str()
+}

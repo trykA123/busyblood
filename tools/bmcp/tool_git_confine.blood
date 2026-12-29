@@ -1,0 +1,326 @@
+/// Strict `--root` confinement helpers for Git repository discovery, `git_dir`, `common_dir`,
+/// `objects/info/alternates`, and `.git` metadata trees before any `pkg/git` read.
+namespace bmcp
+
+priv const MAX_GIT_META_SCAN_DIRS: u64 = 4_096u64
+priv const MAX_GIT_ALT_DEPTH: u64 = 8u64
+
+priv fn git_join_anchored(base: str, raw: str) -> str {
+    if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        std.path.join(base, raw)
+    }
+}
+
+priv fn parse_git_pointer_line(raw: [u8]) -> str fails { ToolError } {
+    if std.bytes.find_byte(raw, 0u64, raw.len(), 0u8) < raw.len() {
+        fail tool_err("git_error", "malformed .git or commondir file")
+    }
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail tool_err("git_error", "malformed .git or commondir file"),
+    }
+    let end = text.len()
+    while end > 0u64 && (text.byte(end - 1u64) == '\n' || text.byte(end - 1u64) == '\r') {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        fail tool_err("git_error", "malformed .git or commondir file")
+    }
+    let line = text[0..end].clone()
+    if std.bytes.find_byte2(line, 0u64, line.len(), '\n', '\r') < line.len() {
+        fail tool_err("git_error", "malformed .git or commondir file")
+    }
+    line
+}
+
+/// Checks an optional metadata entry `path` under `guard`: if absent, returns cleanly;
+/// if present (including a symlink or dangling symlink), fails closed if it escapes `--root`.
+priv fn check_git_entry_confined(path: str, guard: RootGuard) needs { std.sys.Fs } fails { ToolError } {
+    if guard.root is .None { return () }
+    let lst = match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st,
+        .Err(e) => {
+            if e.kind is .NotFound || e.kind is .NotDir { return () }
+            fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, path))
+        },
+    }
+    let resolved = guard.resolve_path(path)?
+    if lst.kind == .Symlink {
+        // Symlink inside .git metadata resolved inside root; verify its opened target too.
+        let fd = std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) catch {
+            e => {
+                if e.kind is .NotFound { return () }
+                fail map_nofollow_open_err(e, path)
+            },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let fst = std.sys.Fs.stat_fd(fd) catch {
+            e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, path)),
+        }
+        let _ = guard.verify_open_fd_confined(fd, resolved, path, fst.kind == .Dir)?
+        return ()
+    }
+    if lst.kind == .Dir {
+        let _ = guard.resolve_dir(resolved)?
+    } else if lst.kind == .File {
+        let (_, fd) = guard.open_confined_regular(resolved)?
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Verifies `commondir` inside `git_dir` (if present) stays strictly inside `guard.root`,
+/// returning the canonical `common_dir`.
+priv fn resolve_confined_commondir(git_dir: str, guard: RootGuard) -> str needs { std.sys.Fs } fails { ToolError } {
+    let cd_path = std.path.join(git_dir, "commondir")
+    let lst = match (try std.sys.Fs.lstat(cd_path)) {
+        .Ok(st) => st,
+        .Err(e) => {
+            if e.kind is .NotFound { return git_dir.clone() }
+            fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, cd_path))
+        },
+    }
+    if lst.kind == .Symlink {
+        let _ = guard.resolve_path(cd_path)?
+        fail tool_err("symlink_rejected", "refused symlink commondir file (O_NOFOLLOW): ${cd_path}")
+    }
+    let (_, raw) = guard.read_confined_bytes(cd_path, MAX_WT_FILE_BYTES)?
+    let line = parse_git_pointer_line(raw.view_of())?
+    let anchored = git_join_anchored(git_dir, line)
+    guard.resolve_dir(anchored)?
+}
+
+/// Scans a metadata directory tree (e.g. `refs/`, `objects/`, `worktrees/`) ensuring NO symlink
+/// or subdirectory escapes `guard.root`.
+priv fn verify_git_subtree_confined(root_dir: str, guard: RootGuard) needs { std.sys.Fs } fails { ToolError } {
+    if guard.root is .None { return () }
+    let lst0 = match (try std.sys.Fs.lstat(root_dir)) {
+        .Ok(st) => st,
+        .Err(e) => {
+            if e.kind is .NotFound || e.kind is .NotDir { return () }
+            fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, root_dir))
+        },
+    }
+    let start_dir = if lst0.kind == .Symlink {
+        guard.resolve_dir(root_dir)?
+    } else if lst0.kind == .Dir {
+        guard.resolve_dir(root_dir)?
+    } else {
+        return ()
+    }
+    let stack: Vec<str> = [start_dir.clone()]
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(move start_dir)
+    let visited: u64 = 0u64
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { std.NotFound { .. } => break }
+        visited += 1u64
+        if visited > MAX_GIT_META_SCAN_DIRS {
+            fail tool_err("git_error", "git metadata tree exceeds safe inspection bound")
+        }
+        let (_, entries) = guard.list_confined_dir(cur)?
+        for ent in entries {
+            let child = std.path.join(cur, ent.name)
+            if ent.kind == .Symlink {
+                check_git_entry_confined(child, guard)?
+                let target_res = guard.resolve_path(child)?
+                let is_dir = try {
+                    std.sys.Fs.stat(target_res)?.kind == .Dir
+                } catch { std.sys.IoError { .. } => false }
+                if is_dir && seen.insert(target_res.clone()) {
+                    stack.push(move target_res)
+                }
+            } else if ent.kind == .Dir {
+                let sub = guard.resolve_dir(child)?
+                if seen.insert(sub.clone()) {
+                    stack.push(move sub)
+                }
+            }
+        }
+    }
+}
+
+/// Verifies `objects/info/alternates` (and transitive alternates) stay strictly inside `guard.root`.
+priv fn verify_git_alternates_confined(
+    objects_dir: str,
+    guard: RootGuard,
+    depth: u64,
+    mut seen: Set<str>,
+) needs { std.sys.Fs } fails { ToolError } {
+    if guard.root is .None { return () }
+    if depth > MAX_GIT_ALT_DEPTH {
+        fail tool_err("git_error", "git alternates chain exceeds safe depth")
+    }
+    let alt_path = std.path.join(std.path.join(objects_dir, "info"), "alternates")
+    let lst = match (try std.sys.Fs.lstat(alt_path)) {
+        .Ok(st) => st,
+        .Err(e) => {
+            if e.kind is .NotFound || e.kind is .NotDir { return () }
+            fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, alt_path))
+        },
+    }
+    if lst.kind == .Symlink {
+        let _ = guard.resolve_path(alt_path)?
+        fail tool_err("symlink_rejected", "refused symlink alternates file (O_NOFOLLOW): ${alt_path}")
+    }
+    if lst.kind != .File { return () }
+    let (_, raw) = guard.read_confined_bytes(alt_path, MAX_WT_FILE_BYTES)?
+    let v = raw.view_of()
+    let i: u64 = 0u64
+    while i < v.len() {
+        let nl = std.bytes.find_byte(v, i, v.len(), '\n')
+        let end = if nl > i && v[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        if end > i && v[i] != '#' {
+            let line = std.text.from_utf8_slice(v[i..end]) catch {
+                std.Malformed { .. } => fail tool_err("git_error", "malformed git alternates entry"),
+            }
+            let target = git_join_anchored(objects_dir, line)
+            let alt_res = guard.resolve_dir(target)?
+            if seen.insert(alt_res.clone()) {
+                verify_git_subtree_confined(alt_res, guard)?
+                verify_git_alternates_confined(alt_res, guard, depth + 1u64, mut seen)?
+            }
+        }
+        i = if nl < v.len() { nl + 1u64 } else { v.len() }
+    }
+}
+
+/// Validates that `repo.root`, `repo.git_dir`, `repo.common_dir`, and ALL metadata sub-paths
+/// (HEAD, packed-refs, index, config, shallow, info/exclude, refs/, objects/, alternates, worktrees/)
+/// stay strictly confined inside `guard.root` BEFORE any `pkg/git` metadata/object read.
+pub fn verify_git_repo_confined(repo: git.Repo, guard: RootGuard) needs { std.sys.Fs } fails { ToolError } {
+    if guard.root is .None { return () }
+    if !repo.bare {
+        if repo.root.is_empty() {
+            fail tool_err("path_outside_root", "path_outside_root: empty git worktree root")
+        }
+        let _ = guard.resolve_dir(repo.root)?
+    }
+    let git_dir = guard.resolve_dir(repo.git_dir)?
+    let common_dir = guard.resolve_dir(repo.common_dir)?
+
+    // Check critical single files/dirs in git_dir and common_dir.
+    check_git_entry_confined(std.path.join(git_dir, "HEAD"), guard)?
+    check_git_entry_confined(std.path.join(git_dir, "index"), guard)?
+    check_git_entry_confined(std.path.join(git_dir, "commondir"), guard)?
+    check_git_entry_confined(std.path.join(git_dir, "FETCH_HEAD"), guard)?
+    check_git_entry_confined(std.path.join(git_dir, "MERGE_HEAD"), guard)?
+
+    check_git_entry_confined(std.path.join(common_dir, "config"), guard)?
+    check_git_entry_confined(std.path.join(common_dir, "packed-refs"), guard)?
+    check_git_entry_confined(std.path.join(common_dir, "shallow"), guard)?
+    check_git_entry_confined(std.path.join(common_dir, "info"), guard)?
+    check_git_entry_confined(std.path.join(common_dir, "info/exclude"), guard)?
+
+    // Check refs, objects, alternates, and worktrees subtrees.
+    let common_refs = std.path.join(common_dir, "refs")
+    verify_git_subtree_confined(common_refs, guard)?
+    if git_dir != common_dir {
+        verify_git_subtree_confined(std.path.join(git_dir, "refs"), guard)?
+    }
+    let objects_dir = std.path.join(common_dir, "objects")
+    verify_git_subtree_confined(objects_dir, guard)?
+    let seen_alts: Set<str> = Set.new()
+    let _ = seen_alts.insert(objects_dir.clone())
+    verify_git_alternates_confined(objects_dir, guard, 0u64, mut seen_alts)?
+    verify_git_subtree_confined(std.path.join(common_dir, "worktrees"), guard)?
+}
+
+/// Discovers and opens a Git repository starting at `resolved` WITHOUT ever climbing above
+/// `guard.root` or following a `.git` gitfile, `.git` symlink, or `commondir` outside `guard.root`.
+// blood-polyfill(0.0.26): openat_dirfd_confinement -> retire when pkg/git supports dir-fd/confined opens
+pub fn open_git_repo_confined(resolved: str, guard: RootGuard) -> git.Repo needs { std.sys.Fs } fails { ToolError } {
+    let .Some(root_res) = guard.root else {
+        return open_git_repo(resolved)?
+    }
+    let start_dir = match (try std.sys.Fs.stat(resolved)) {
+        .Ok(st) => {
+            if st.kind == .Dir {
+                resolved.clone()
+            } else {
+                std.path.parent(resolved) catch { std.NotFound { .. } => resolved.clone() }
+            }
+        },
+        .Err(e) => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, resolved)),
+    }
+    guard.check_canonical_inside(start_dir)?
+
+    let cur = start_dir.clone()
+    loop {
+        if !bwalk.is_under_root(cur, root_res) {
+            break
+        }
+        let dot_git = std.path.join(cur, ".git")
+        let dot_st_opt: Option<std.sys.Stat> = match (try std.sys.Fs.lstat(dot_git)) {
+            .Ok(st) => .Some(st),
+            .Err(e) => {
+                if e.kind is .NotFound || e.kind is .NotDir { .None }
+                else { fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, dot_git)) }
+            },
+        }
+        if dot_st_opt is .Some(dst) {
+            let cand_git_dir = match dst.kind {
+                .Dir => guard.resolve_dir(dot_git)?,
+                .Symlink => guard.resolve_dir(dot_git)?,
+                .File => {
+                    let (_, raw) = guard.read_confined_bytes(dot_git, MAX_WT_FILE_BYTES)?
+                    let line = parse_git_pointer_line(raw.view_of())?
+                    if line.len() <= 8u64 || !line.starts_with("gitdir: ") {
+                        fail tool_err("git_error", "malformed .git or commondir file")
+                    }
+                    let target = git_join_anchored(cur, line[8..line.len()].clone())
+                    guard.resolve_dir(target)?
+                },
+                .Other => fail tool_err("git_error", "malformed .git or commondir file"),
+            }
+            let cand_common_dir = resolve_confined_commondir(cand_git_dir, guard)?
+            let head_path = std.path.join(cand_git_dir, "HEAD")
+            let obj_path = std.path.join(cand_common_dir, "objects")
+            check_git_entry_confined(head_path, guard)?
+            check_git_entry_confined(obj_path, guard)?
+            let head_ok = try {
+                std.sys.Fs.stat(head_path)?.kind is .File
+            } catch { std.sys.IoError { .. } => false }
+            let obj_ok = try {
+                std.sys.Fs.stat(obj_path)?.kind is .Dir
+            } catch { std.sys.IoError { .. } => false }
+            if head_ok && obj_ok {
+                let repo = git.open(cur) catch {
+                    std.sys.IoError { kind, path: ep } => fail tool_err(
+                        bcore.io_error_code(kind),
+                        bcore.format_io_error(std.sys.IoError { kind, path: ep }),
+                    ),
+                    e => fail tool_err("git_error", fmt_git_error(e)),
+                }
+                verify_git_repo_confined(repo, guard)?
+                return repo
+            }
+        }
+        if cur == root_res { break }
+        let parent = std.path.parent(cur) catch { std.NotFound { .. } => break }
+        if parent == cur || !bwalk.is_under_root(parent, root_res) { break }
+        cur = parent
+    }
+
+    // Bare repository fallback strictly at `start_dir` (never escaping `--root`).
+    let bare_head = std.path.join(start_dir, "HEAD")
+    let bare_objs = std.path.join(start_dir, "objects")
+    check_git_entry_confined(bare_head, guard)?
+    check_git_entry_confined(bare_objs, guard)?
+    let bare_ok = try {
+        (std.sys.Fs.stat(bare_head)?.kind is .File) && (std.sys.Fs.stat(bare_objs)?.kind is .Dir)
+    } catch { std.sys.IoError { .. } => false }
+    if bare_ok {
+        let _ = resolve_confined_commondir(start_dir, guard)?
+        let repo = git.open_bare(start_dir) catch {
+            std.sys.IoError { kind, path: ep } => fail tool_err(
+                bcore.io_error_code(kind),
+                bcore.format_io_error(std.sys.IoError { kind, path: ep }),
+            ),
+            e => fail tool_err("git_error", fmt_git_error(e)),
+        }
+        verify_git_repo_confined(repo, guard)?
+        return repo
+    }
+    fail tool_err("git_error", "not a git repository")
+}

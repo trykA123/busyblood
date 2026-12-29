@@ -1,0 +1,77 @@
+/// Deterministic SplitMix64 and Xoshiro256** PRNGs matching Rust `rsi-core` bit-for-bit.
+namespace bcrypto
+
+priv const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15u64
+priv const SPLITMIX_MUL1: u64 = 0xbf58_476d_1ce4_e5b9u64
+priv const SPLITMIX_MUL2: u64 = 0x94d0_49bb_1331_11ebu64
+
+/// 64-bit SplitMix64 generator used to expand a single `u64` seed into wider PRNG state.
+@derive(Copy, Eq)
+pub struct SplitMix64 {
+    priv state: u64,
+}
+
+/// Creates a new `SplitMix64` generator initialized with `seed`.
+pub fn SplitMix64.new(seed: u64) -> SplitMix64 {
+    SplitMix64 { state: seed }
+}
+
+/// Advances the generator and returns the next 64-bit pseudorandom word.
+@overflow(wrap)
+pub fn SplitMix64.next_u64(mut rng: SplitMix64) -> u64 {
+    rng.state = rng.state + SPLITMIX_GAMMA
+    let z = rng.state
+    z = (z ^ (z >> 30u64)) * SPLITMIX_MUL1
+    z = (z ^ (z >> 27u64)) * SPLITMIX_MUL2
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic 256-bit Xoshiro256** PRNG seeded via `SplitMix64`.
+@derive(Copy, Eq)
+pub struct Xoshiro256StarStar {
+    priv s: [u64; 4],
+}
+
+/// Seeds `Xoshiro256StarStar` from a single `u64` using four `SplitMix64` draws,
+/// guarding against the degenerate all-zero state.
+pub fn Xoshiro256StarStar.from_seed(seed: u64) -> Xoshiro256StarStar {
+    let sm = SplitMix64.new(seed)
+    let s0 = sm.next_u64()
+    let s1 = sm.next_u64()
+    let s2 = sm.next_u64()
+    let s3 = sm.next_u64()
+    if s0 == 0u64 && s1 == 0u64 && s2 == 0u64 && s3 == 0u64 {
+        s0 = SPLITMIX_GAMMA
+    }
+    Xoshiro256StarStar { s: [s0, s1, s2, s3] }
+}
+
+/// Advances the generator and returns the next 64-bit pseudorandom word.
+@overflow(wrap)
+pub fn Xoshiro256StarStar.next_u64(mut rng: Xoshiro256StarStar) -> u64 {
+    let result = (rng.s[1] * 5u64).rotate_left(7u64) * 9u64
+    let t = rng.s[1] << 17u64
+    rng.s[2] = rng.s[2] ^ rng.s[0]
+    rng.s[3] = rng.s[3] ^ rng.s[1]
+    rng.s[1] = rng.s[1] ^ rng.s[2]
+    rng.s[0] = rng.s[0] ^ rng.s[3]
+    rng.s[2] = rng.s[2] ^ t
+    rng.s[3] = rng.s[3].rotate_left(45u64)
+    result
+}
+
+/// Returns an unbiased uniform integer in `0..bound` via Lemire/rejection sampling
+/// (`threshold = (-bound) mod bound`), matching Rust `rsi-core` bit-for-bit.
+pub fn Xoshiro256StarStar.next_u64_below(mut rng: Xoshiro256StarStar, bound: u64) -> u64 {
+    if bound <= 1u64 {
+        return 0u64
+    }
+    let threshold = bound.wrapping_neg() % bound
+    while true {
+        let r = rng.next_u64()
+        if r >= threshold {
+            return r % bound
+        }
+    }
+    0u64
+}

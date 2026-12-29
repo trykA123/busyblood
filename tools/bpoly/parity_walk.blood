@@ -1,0 +1,438 @@
+/// Symlink-confined package discovery, fail-closed SHA-256 hashing, and `.Git` pin scanning for `bpoly parity`.
+namespace bpoly
+
+/// Fail-closed root/package/manifest error recorded during `bpoly parity`.
+@derive(Eq, Show)
+pub struct ParityFileError {
+    pub root: str
+    pub path: str
+    pub code: str
+    pub detail: str
+}
+
+/// Result of hashing one file with `lstat` symlink rejection and bounded `O_NOFOLLOW` read.
+priv struct FileHashOutcome {
+    priv readable: bool
+    priv sha256: str
+    priv error_code: str
+    priv error_detail: str
+}
+
+priv struct HashResult {
+    priv idx: u64
+    priv outcome: FileHashOutcome
+}
+
+priv fn cmp_parity_errors(a: ParityFileError, b: ParityFileError) -> Ordering {
+    let c1 = std.text.cmp(a.root, b.root)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = std.text.cmp(a.path, b.path)
+    if !(c2 is .Equal) { return c2 }
+    std.text.cmp(a.code, b.code)
+}
+
+priv fn list_lib_packages_checked(
+    root: str,
+    group: str,
+    mut out: Map<str, str>,
+    mut sym_pkgs: Set<str>,
+    mut errors: Vec<ParityFileError>,
+) needs { std.sys.Fs } {
+    let base = if group.is_empty() { root.clone() } else { std.path.join(root, group) }
+    let lst = std.sys.Fs.lstat(base) catch {
+        e => {
+            if !(e.kind is .NotFound) {
+                errors.push(ParityFileError {
+                    root: root.clone(),
+                    path: if group.is_empty() { "." } else { group.clone() },
+                    code: "unreadable_file",
+                    detail: bcore.format_io_error_with_path(e, base),
+                })
+            }
+            return
+        },
+    }
+    if lst.kind == .Symlink {
+        errors.push(ParityFileError {
+            root: root.clone(),
+            path: if group.is_empty() { "." } else { group.clone() },
+            code: "symlink_rejected",
+            detail: "refused symlink library root directory '${group}'",
+        })
+        return
+    }
+    if lst.kind != .Dir {
+        return
+    }
+    if check_canonical_dir_confined(base, root) is .Err((code, detail)) {
+        errors.push(ParityFileError {
+            root: root.clone(),
+            path: if group.is_empty() { "." } else { group.clone() },
+            code,
+            detail,
+        })
+        return
+    }
+    let entries = std.sys.Fs.list(base) catch {
+        e => {
+            errors.push(ParityFileError {
+                root: root.clone(),
+                path: if group.is_empty() { "." } else { group.clone() },
+                code: "unreadable_dir",
+                detail: bcore.format_io_error_with_path(e, base),
+            })
+            return
+        },
+    }
+    let names: Vec<str> = []
+    for ent in entries {
+        names.push(ent.name.clone())
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    for nm in names {
+        let key = if group.is_empty() { nm.clone() } else { "${group}/${nm}" }
+        let child = std.path.join(base, nm)
+        let clst = std.sys.Fs.lstat(child) catch {
+            e => {
+                errors.push(ParityFileError {
+                    root: root.clone(),
+                    path: key,
+                    code: "unreadable_file",
+                    detail: bcore.format_io_error_with_path(e, child),
+                })
+                continue
+            },
+        }
+        if clst.kind == .Symlink {
+            let _ = sym_pkgs.insert(key.clone())
+            errors.push(ParityFileError {
+                root: root.clone(),
+                path: key,
+                code: "symlink_rejected",
+                detail: "refused symlink library package entry '${nm}'",
+            })
+            continue
+        }
+        if clst.kind != .Dir {
+            continue
+        }
+        if check_canonical_dir_confined(child, root) is .Err((code, detail)) {
+            if code == "symlink_rejected" {
+                let _ = sym_pkgs.insert(key.clone())
+            }
+            errors.push(ParityFileError {
+                root: root.clone(),
+                path: key,
+                code,
+                detail,
+            })
+            continue
+        }
+        let mf = std.path.join(child, "package.blood")
+        let mlst_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(mf)?)
+        } catch {
+            e => {
+                if !(e.kind is .NotFound) {
+                    errors.push(ParityFileError {
+                        root: root.clone(),
+                        path: "${key}/package.blood",
+                        code: "unreadable_file",
+                        detail: bcore.format_io_error_with_path(e, mf),
+                    })
+                }
+                .None
+            },
+        }
+        let .Some(mlst) = mlst_opt else { continue }
+        if mlst.kind == .Symlink {
+            let _ = sym_pkgs.insert(key.clone())
+            errors.push(ParityFileError {
+                root: root.clone(),
+                path: "${key}/package.blood",
+                code: "symlink_rejected",
+                detail: "refused symlink package manifest '${key}/package.blood'",
+            })
+            continue
+        }
+        if mlst.kind == .File {
+            out.insert(move key, move child)
+        }
+    }
+}
+
+priv fn discover_lib_packages_checked(
+    root: str,
+    mut sym_pkgs: Set<str>,
+    mut errors: Vec<ParityFileError>,
+) -> (Map<str, str>, bool) needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let has_libs = bwalk.path_exists_safe(std.path.join(root, "libs"))
+    let has_libs_ui = bwalk.path_exists_safe(std.path.join(root, "libs-ui"))
+    if has_libs || has_libs_ui {
+        list_lib_packages_checked(root, "libs", mut out, mut sym_pkgs, mut errors)
+        list_lib_packages_checked(root, "libs-ui", mut out, mut sym_pkgs, mut errors)
+        return (move out, false)
+    }
+    list_lib_packages_checked(root, "", mut out, mut sym_pkgs, mut errors)
+    (move out, true)
+}
+
+/// Walks one real library package directory strictly via `lstat`, rejecting any symlink subdir or file.
+priv fn walk_pkg_dir_checked(
+    pkg_dir: str,
+    root_label: str,
+    pkg_key: str,
+    mut errors: Vec<ParityFileError>,
+) -> (Vec<(str, str)>, Vec<str>) needs { std.sys.Fs } {
+    let files: Vec<(str, str)> = []
+    let sym_rels: Vec<str> = []
+    let stack: Vec<str> = [pkg_dir.clone()]
+    while stack.len() > 0 {
+        let dir = stack.pop() catch { std.NotFound { .. } => break }
+        if check_canonical_dir_confined(dir, root_label) is .Err((code, detail)) {
+            if code == "symlink_rejected" {
+                let rel_d = if dir == pkg_dir { "." } else { bwalk.rel_display(dir, pkg_dir) }
+                sym_rels.push(rel_d)
+            }
+            errors.push(ParityFileError {
+                root: root_label.clone(),
+                path: pkg_key.clone(),
+                code,
+                detail,
+            })
+            continue
+        }
+        let entries = std.sys.Fs.list(dir) catch {
+            e => {
+                errors.push(ParityFileError {
+                    root: root_label.clone(),
+                    path: pkg_key.clone(),
+                    code: "unreadable_dir",
+                    detail: bcore.format_io_error_with_path(e, dir),
+                })
+                continue
+            },
+        }
+        let names: Vec<str> = []
+        for ent in entries {
+            names.push(ent.name.clone())
+        }
+        names.sort_by { a, b => std.text.cmp(a, b) }
+        let subdirs: Vec<str> = []
+        for nm in names {
+            let child = std.path.join(dir, nm)
+            let rel = bwalk.rel_display(child, pkg_dir)
+            let lst = std.sys.Fs.lstat(child) catch {
+                e => {
+                    errors.push(ParityFileError {
+                        root: root_label.clone(),
+                        path: "${pkg_key}/${rel}",
+                        code: "unreadable_file",
+                        detail: bcore.format_io_error_with_path(e, child),
+                    })
+                    continue
+                },
+            }
+            if lst.kind == .Symlink {
+                sym_rels.push(rel.clone())
+                errors.push(ParityFileError {
+                    root: root_label.clone(),
+                    path: "${pkg_key}/${rel}",
+                    code: "symlink_rejected",
+                    detail: "refused symlink inside library package: ${pkg_key}/${rel}",
+                })
+                continue
+            }
+            if lst.kind == .Dir {
+                if !should_skip_tree_dir(nm) {
+                    subdirs.push(move child)
+                }
+            } else if lst.kind == .File && nm.ends_with(".blood") {
+                files.push((move rel, move child))
+            }
+        }
+        let k = subdirs.len()
+        while k > 0 {
+            k -= 1
+            stack.push(subdirs[k].clone())
+        }
+    }
+    files.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    sort_unique_strs(mut sym_rels)
+    (move files, move sym_rels)
+}
+
+priv fn hash_file_checked(abs_path: str, max_bytes: u64) -> FileHashOutcome needs { std.sys.Fs } {
+    let lst = std.sys.Fs.lstat(abs_path) catch {
+        e => return FileHashOutcome {
+            readable: false,
+            sha256: "",
+            error_code: "unreadable_file",
+            error_detail: bcore.format_io_error_with_path(e, abs_path),
+        },
+    }
+    if lst.kind == .Symlink {
+        return FileHashOutcome {
+            readable: false,
+            sha256: "",
+            error_code: "symlink_rejected",
+            error_detail: "refused symlink file: ${abs_path}",
+        }
+    }
+    if lst.kind != .File {
+        return FileHashOutcome {
+            readable: false,
+            sha256: "",
+            error_code: "unreadable_file",
+            error_detail: "not a regular file: ${abs_path}",
+        }
+    }
+    if lst.len > max_bytes {
+        return FileHashOutcome {
+            readable: false,
+            sha256: "",
+            error_code: "oversized_file",
+            error_detail: "file size ${lst.len} exceeds ${max_bytes} byte limit",
+        }
+    }
+    let raw = bwalk.read_file_bounded(abs_path, max_bytes) catch {
+        e => return FileHashOutcome {
+            readable: false,
+            sha256: "",
+            error_code: "unreadable_file",
+            error_detail: bcore.format_io_error_with_path(e, abs_path),
+        },
+    }
+    FileHashOutcome {
+        readable: true,
+        sha256: bcrypto.sha256_hex(raw.view_of()),
+        error_code: "",
+        error_detail: "",
+    }
+}
+
+priv fn hash_files_parallel(paths: Vec<str>, max_bytes: u64) -> Vec<FileHashOutcome> needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = paths.len()
+    if n == 0 {
+        return []
+    }
+    let ranges = make_chunks(n, 4u64)
+    let chunks: Vec<Vec<HashResult>> = std.tasks.par_map(ranges.view_of(), { r =>
+        let local: Vec<HashResult> = Vec.with_capacity(r.hi - r.lo)
+        for i in r.lo..r.hi {
+            local.push(HashResult { idx: i, outcome: hash_file_checked(paths[i], max_bytes) })
+        }
+        local
+    })
+    let out: Vec<FileHashOutcome> = Vec.filled(
+        n,
+        FileHashOutcome { readable: false, sha256: "", error_code: "unreadable_file", error_detail: "missing hash result" },
+    )
+    for ch in chunks {
+        for item in ch {
+            if item.idx < n {
+                out[item.idx] = item.outcome.clone()
+            }
+        }
+    }
+    out
+}
+
+priv fn is_tracked_git_url(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    lower.contains("bloodykit") || lower.contains("busyblood")
+}
+
+priv fn classify_pin_status(rev: str, expected_rev: Option<str>) -> str {
+    match expected_rev {
+        .Some(exp) => if !rev.is_empty() && rev == exp { "current" } else { "stale" },
+        .None => if rev.is_empty() { "unpinned" } else { "observed" },
+    }
+}
+
+priv fn cmp_git_pins(a: GitPinInfo, b: GitPinInfo) -> Ordering {
+    let c1 = std.text.cmp(a.manifest, b.manifest)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = std.text.cmp(a.dep_name, b.dep_name)
+    if !(c2 is .Equal) { return c2 }
+    std.text.cmp(a.path, b.path)
+}
+
+priv fn append_manifest_git_pins(
+    rel: str,
+    deps: [DepSpec],
+    expected_rev: Option<str>,
+    mut pins: Vec<GitPinInfo>,
+) {
+    for d in deps {
+        if d.source_kind == "Git" && is_tracked_git_url(d.git_url) {
+            pins.push(GitPinInfo {
+                manifest: rel.clone(),
+                dep_name: d.name.clone(),
+                url: d.git_url.clone(),
+                path: d.path.clone(),
+                rev: d.git_rev.clone(),
+                tag: d.git_tag.clone(),
+                branch: d.git_branch.clone(),
+                status: classify_pin_status(d.git_rev, expected_rev),
+            })
+        }
+    }
+}
+
+priv fn scan_target_git_pins(
+    target_res: str,
+    expected_rev: Option<str>,
+    max_bytes: u64,
+    mut errors: Vec<ParityFileError>,
+) -> Vec<GitPinInfo> needs { std.sys.Fs } {
+    let walked = walk_tree_checked(target_res)
+    for we in walked.errors {
+        errors.push(ParityFileError {
+            root: target_res.clone(),
+            path: we.path.clone(),
+            code: we.code.clone(),
+            detail: we.detail.clone(),
+        })
+    }
+    let pins: Vec<GitPinInfo> = []
+    for abs_p in walked.files {
+        let rel = bwalk.rel_display(abs_p, target_res)
+        let is_pkg = rel == "package.blood" || rel.ends_with("/package.blood")
+        let is_ws = rel == "workspace.blood" || rel.ends_with("/workspace.blood")
+        if !is_pkg && !is_ws {
+            continue
+        }
+        match read_text_checked(abs_p, max_bytes) {
+            .Ok { text } => {
+                if is_pkg {
+                    let pm = parse_package_manifest(rel, text)
+                    append_manifest_git_pins(rel, pm.deps.view_of(), expected_rev, mut pins)
+                    append_manifest_git_pins(rel, pm.test_deps.view_of(), expected_rev, mut pins)
+                } else {
+                    let ws_deps = parse_workspace_deps(text)
+                    append_manifest_git_pins(rel, ws_deps.view_of(), expected_rev, mut pins)
+                }
+            },
+            .Oversized { size, limit } => {
+                errors.push(ParityFileError {
+                    root: target_res.clone(),
+                    path: rel,
+                    code: "oversized_file",
+                    detail: "manifest size ${size} exceeds ${limit} byte limit",
+                })
+            },
+            .Unreadable { detail } => {
+                errors.push(ParityFileError {
+                    root: target_res.clone(),
+                    path: rel,
+                    code: "unreadable_file",
+                    detail: move detail,
+                })
+            },
+        }
+    }
+    pins.sort_by { a, b => cmp_git_pins(a, b) }
+    pins
+}

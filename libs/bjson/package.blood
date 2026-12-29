@@ -1,4 +1,4 @@
-/// bjson: pure streaming compact/pretty JSON writer, lossy-UTF-8 byte string encoder, and ErrorJson.
+/// bjson: pure streaming compact/pretty JSON writer, lossy-UTF-8 encoder, ErrorJson, strict RFC 8259 parser, and canonical ASCII-safe emitter.
 Package {
     name: "bjson"
     src: "."

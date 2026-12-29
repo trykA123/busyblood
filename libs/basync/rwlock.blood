@@ -1,0 +1,405 @@
+/// Fair FIFO writer-preferring reader-writer lock (`RwLock<T>`) with true concurrent reads.
+// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+namespace basync
+
+/// Internal mutex-guarded state for `RwLock<T>`.
+///
+/// The payload lives inside `Option<Shared<T>>` so multiple concurrent readers hold shared
+/// zero-copy references outside the state mutex. Returning the sole `Shared<T>` from a writer
+/// moves through `handoff_ch` BEFORE releasing the state mutex so `strong_count == 1` is already
+/// established on unlock. Queued writers receive strict FIFO ownership reservation via
+/// `granted_writer` so newly arriving writers or readers cannot barge ahead.
+priv linear struct RwLockState<T: std.Portable + std.Shareable + std.Storable> {
+    data: Option<Shared<T>>,
+    handoff_ch: std.sync.Channel<Shared<T>>,
+    active_readers: u64,
+    writer_active: bool,
+    granted_writer: Option<u64>,
+    next_id: u64,
+    read_waiters: Vec<WaiterEntry>,
+    write_waiters: Vec<WaiterEntry>,
+}
+
+/// Linear acquire step for `RwLock` read or write acquisition.
+priv linear enum RwAcquire<T: std.Portable + std.Shareable + std.Storable> {
+    Acquired { snap: Shared<T> },
+    Wait { id: u64, flag: Shared<std.sync.WaitFlag> },
+}
+
+/// Fair FIFO writer-preferring reader-writer lock supporting true concurrent reads and exclusive writes.
+pub struct RwLock<T: std.Portable + std.Shareable + std.Storable> {
+    priv inner: Shared<Mutex<RwLockState<T>>>,
+    priv handoff_tx: std.sync.Sink<Shared<T>>,
+}
+
+/// Releases an optional `Shared<T>` handle cleanly.
+priv fn release_shared_opt<T: std.Portable + std.Shareable + std.Storable>(move opt: Option<Shared<T>>) {
+    match move opt {
+        .Some(s) => Shared.release(move s),
+        .None => (),
+    }
+}
+
+/// Replaces `st.data` with `next` and releases any previous linear `Shared<T>`.
+priv fn rw_put_data_locked<T: std.Portable + std.Shareable + std.Storable>(
+    mut st: RwLockState<T>,
+    move next: Shared<T>,
+) {
+    let prev = std.mem.replace(mut st.data, .Some(move next))
+    release_shared_opt(move prev)
+}
+
+/// Returns `true` if a writer is queued or currently holds a FIFO grant reservation.
+priv fn rw_has_pending_writer<T: std.Portable + std.Shareable + std.Storable>(st: RwLockState<T>) -> bool {
+    !Vec.is_empty_linear(st.write_waiters) || st.granted_writer.is_some()
+}
+
+/// Releases all linear fields inside `RwLockState<T>` when the final handle closes.
+priv fn drop_rwlock_state<T: std.Portable + std.Shareable + std.Storable>(move st: RwLockState<T>) {
+    let RwLockState {
+        data,
+        handoff_ch,
+        active_readers: _,
+        writer_active: _,
+        granted_writer: _,
+        next_id: _,
+        read_waiters,
+        write_waiters,
+    } = move st
+    release_shared_opt(move data)
+    std.sync.Channel.close_drain(move handoff_ch) { move s => Shared.release(move s) }
+    drop_waiters(move read_waiters)
+    drop_waiters(move write_waiters)
+}
+
+/// Creates a new `RwLock<T>` protecting `value`.
+pub fn RwLock.new<T: std.Portable + std.Shareable + std.Storable>(move value: T) -> RwLock<T> {
+    let ch = std.sync.Channel.new<Shared<T>>(1u64)
+    let sink = ch.sink()
+    let st = RwLockState<T> {
+        data: .Some(Shared.new(move value)),
+        handoff_ch: move ch,
+        active_readers: 0u64,
+        writer_active: false,
+        granted_writer: .None,
+        next_id: 1u64,
+        read_waiters: Vec.new_linear(),
+        write_waiters: Vec.new_linear(),
+    }
+    RwLock<T> {
+        inner: Shared.new_mutex(move st),
+        handoff_tx: move sink,
+    }
+}
+
+/// Clones a shared handle to the same `RwLock<T>`.
+pub fn RwLock.share<T: std.Portable + std.Shareable + std.Storable>(rw: RwLock<T>) -> RwLock<T> {
+    RwLock<T> {
+        inner: rw.inner.share(),
+        handoff_tx: rw.handoff_tx.share(),
+    }
+}
+
+/// Releases this `RwLock<T>` handle, freeing the protected value when the last handle closes.
+pub fn RwLock.close<T: std.Portable + std.Shareable + std.Storable>(move rw: RwLock<T>) {
+    let RwLock { inner, handoff_tx } = move rw
+    std.sync.Sink.release(move handoff_tx)
+    Shared.release_mutex_with(move inner) { move st =>
+        drop_rwlock_state(move st)
+    }
+}
+
+/// Returns the number of currently active concurrent readers.
+pub fn RwLock.reader_count<T: std.Portable + std.Shareable + std.Storable>(rw: RwLock<T>) -> u64 {
+    rw.inner.with_mutex { mut st => st.active_readers }
+}
+
+/// Returns `true` if a writer holds the lock, holds a FIFO grant, or is queued waiting to write.
+pub fn RwLock.has_writer<T: std.Portable + std.Shareable + std.Storable>(rw: RwLock<T>) -> bool {
+    rw.inner.with_mutex { mut st => st.writer_active || rw_has_pending_writer(st) }
+}
+
+/// Returns the number of readers currently queued waiting behind a writer.
+pub fn RwLock.read_waiter_count<T: std.Portable + std.Shareable + std.Storable>(rw: RwLock<T>) -> u64 {
+    rw.inner.with_mutex { mut st => Vec.len_linear(st.read_waiters) }
+}
+
+/// Returns the number of writers currently queued in the FIFO write wait queue.
+pub fn RwLock.write_waiter_count<T: std.Portable + std.Shareable + std.Storable>(rw: RwLock<T>) -> u64 {
+    rw.inner.with_mutex { mut st => Vec.len_linear(st.write_waiters) }
+}
+
+/// Clones `Shared<T>` out of `st.data` while preserving `st.data` intact.
+priv fn rw_clone_data_locked<T: std.Portable + std.Shareable + std.Storable>(
+    mut st: RwLockState<T>,
+) -> Option<Shared<T>> {
+    let cur = std.mem.replace(mut st.data, .None)
+    match move cur {
+        .Some(s) => {
+            let cloned = s.share()
+            rw_put_data_locked(mut st, move s)
+            .Some(move cloned)
+        },
+        .None => .None,
+    }
+}
+
+/// Hands off ownership when idle (`active_readers == 0 && !writer_active && granted_writer.is_none()`):
+/// reserves the head queued writer in FIFO order, or wakes all queued readers if no writers wait.
+priv fn rw_grant_next_locked<T: std.Portable + std.Shareable + std.Storable>(
+    mut st: RwLockState<T>,
+) -> (Option<WaiterEntry>, Vec<WaiterEntry>) {
+    if st.active_readers > 0u64 || st.writer_active || st.granted_writer.is_some() {
+        return (.None, Vec.new_linear())
+    }
+    match move pop_front_waiter(mut st.write_waiters) {
+        .Some(head) => {
+            st.granted_writer = .Some(head.id)
+            (.Some(move head), Vec.new_linear())
+        },
+        .None => (.None, take_all_waiters(mut st.read_waiters)),
+    }
+}
+
+/// Moves a sole `Shared<T>` back into `st.data` via `handoff_tx/handoff_ch` BEFORE releasing the lock,
+/// clears `writer_active`, and wakes the next FIFO writer or all queued readers.
+priv fn rw_restore_sole_and_wake<T: std.Portable + std.Shareable + std.Storable>(
+    rw: RwLock<T>,
+    move sole: Shared<T>,
+) {
+    let sr = rw.handoff_tx.try_send(move sole)
+    match move sr {
+        .Ok(_) => (),
+        .Err(.Full { item }) => Shared.release(move item),
+        .Err(.Closed { item }) => Shared.release(move item),
+    }
+    let (wake_one, wake_readers): (Option<WaiterEntry>, Vec<WaiterEntry>) = rw.inner.with_mutex { mut st =>
+        let r = st.handoff_ch.try_recv()
+        let opt = std.Result.ok(move r)
+        match move opt {
+            .Some(moved_sole) => rw_put_data_locked(mut st, move moved_sole),
+            .None => (),
+        }
+        st.writer_active = false
+        rw_grant_next_locked(mut st)
+    }
+    wake_waiter_opt(move wake_one)
+    wake_and_release_waiters(move wake_readers)
+}
+
+/// Releases one reader lease and grants the head queued writer if this was the last active reader.
+priv fn rw_release_read<T: std.Portable + std.Shareable + std.Storable>(rw: RwLock<T>, move snap: Shared<T>) {
+    // Release our Shared<T> reference BEFORE decrementing active_readers so the granted writer
+    // sees strong_count == 1 immediately upon observing active_readers == 0.
+    Shared.release(move snap)
+    let (wake_one, wake_readers): (Option<WaiterEntry>, Vec<WaiterEntry>) = rw.inner.with_mutex { mut st =>
+        if st.active_readers > 0u64 {
+            st.active_readers -= 1u64
+        }
+        rw_grant_next_locked(mut st)
+    }
+    wake_waiter_opt(move wake_one)
+    wake_and_release_waiters(move wake_readers)
+}
+
+/// Restores `value` after an exclusive write with `strong_count == 1` before unlocking, then wakes next waiter(s).
+priv fn rw_release_write<T: std.Portable + std.Shareable + std.Storable>(rw: RwLock<T>, move value: T) {
+    let sole = Shared.new(move value)
+    rw_restore_sole_and_wake(rw, move sole)
+}
+
+/// Acquires a shared read lease, blocking if a writer is active, granted, or waiting (writer-preferring).
+priv fn rw_acquire_read<T: std.Portable + std.Shareable + std.Storable>(rw: RwLock<T>) -> Shared<T> {
+    loop {
+        let step: RwAcquire<T> = rw.inner.with_mutex { mut st =>
+            if !st.writer_active && !rw_has_pending_writer(st) {
+                match move rw_clone_data_locked(mut st) {
+                    .Some(snap) => {
+                        st.active_readers += 1u64
+                        RwAcquire.Acquired { snap: move snap }
+                    },
+                    .None => {
+                        let id = st.next_id
+                        st.next_id = id + 1u64
+                        let wf = new_wait_flag()
+                        let queued = wf.share()
+                        Vec.push_linear(mut st.read_waiters, WaiterEntry { id: id, flag: move queued })
+                        RwAcquire.Wait { id: id, flag: move wf }
+                    },
+                }
+            } else {
+                let id = st.next_id
+                st.next_id = id + 1u64
+                let wf = new_wait_flag()
+                let queued = wf.share()
+                Vec.push_linear(mut st.read_waiters, WaiterEntry { id: id, flag: move queued })
+                RwAcquire.Wait { id: id, flag: move wf }
+            }
+        }
+        match move step {
+            .Acquired { snap } => return move snap,
+            .Wait { id: _, flag } => {
+                wait_flag_forever(flag)
+                release_wait_flag(move flag)
+            },
+        }
+    }
+}
+
+/// Acquires exclusive write ownership of `T` in strict FIFO writer order without writer starvation.
+priv fn rw_acquire_write<T: std.Portable + std.Shareable + std.Storable>(rw: RwLock<T>) -> T {
+    let my_id: Option<u64> = .None
+    loop {
+        let step: RwAcquire<T> = rw.inner.with_mutex { mut st =>
+            let is_granted = match my_id {
+                .Some(id) => st.granted_writer == .Some(id),
+                .None => false,
+            }
+            let can_take = if is_granted {
+                !st.writer_active && st.active_readers == 0u64
+            } else {
+                !st.writer_active && st.active_readers == 0u64 && !rw_has_pending_writer(st)
+            }
+            if can_take {
+                let data_opt = std.mem.replace(mut st.data, .None)
+                match move data_opt {
+                    .Some(s) => {
+                        if is_granted {
+                            st.granted_writer = .None
+                        }
+                        st.writer_active = true
+                        RwAcquire.Acquired { snap: move s }
+                    },
+                    .None => {
+                        let id = match my_id {
+                            .Some(existing) => existing,
+                            .None => {
+                                let fresh = st.next_id
+                                st.next_id = fresh + 1u64
+                                fresh
+                            },
+                        }
+                        let wf = new_wait_flag()
+                        let queued = wf.share()
+                        Vec.push_linear(mut st.write_waiters, WaiterEntry { id: id, flag: move queued })
+                        RwAcquire.Wait { id: id, flag: move wf }
+                    },
+                }
+            } else {
+                let id = match my_id {
+                    .Some(existing) => existing,
+                    .None => {
+                        let fresh = st.next_id
+                        st.next_id = fresh + 1u64
+                        fresh
+                    },
+                }
+                let wf = new_wait_flag()
+                let queued = wf.share()
+                Vec.push_linear(mut st.write_waiters, WaiterEntry { id: id, flag: move queued })
+                RwAcquire.Wait { id: id, flag: move wf }
+            }
+        }
+        match move step {
+            .Acquired { snap } => {
+                match Shared.try_unwrap(move snap) {
+                    .Ok(val) => return move val,
+                    .Err(still_shared) => {
+                        my_id = .None
+                        rw_restore_sole_and_wake(rw, move still_shared)
+                    },
+                }
+            },
+            .Wait { id, flag } => {
+                my_id = .Some(id)
+                wait_flag_forever(flag)
+                release_wait_flag(move flag)
+            },
+        }
+    }
+}
+
+/// Runs `f` with a shared read borrow of `T`; multiple readers execute concurrently.
+pub fn RwLock.with_read<T: std.Portable + std.Shareable + std.Storable, R: ?Discard>(
+    rw: RwLock<T>,
+    f: |T| -> R from { f },
+) -> R {
+    let snap = rw_acquire_read(rw)
+    let out = snap.with { v => f(v) }
+    rw_release_read(rw, move snap)
+    move out
+}
+
+/// Attempts to run `f` with a shared read borrow without blocking; returns `.None` if a writer is active or pending.
+pub fn RwLock.try_with_read<T: std.Portable + std.Shareable + std.Storable, R: ?Discard>(
+    rw: RwLock<T>,
+    f: |T| -> R from { f },
+) -> Option<R> {
+    let got: Option<Shared<T>> = rw.inner.with_mutex { mut st =>
+        if !st.writer_active && !rw_has_pending_writer(st) {
+            match move rw_clone_data_locked(mut st) {
+                .Some(snap) => {
+                    st.active_readers += 1u64
+                    .Some(move snap)
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    }
+    match move got {
+        .None => .None,
+        .Some(snap) => {
+            let out = snap.with { v => f(v) }
+            rw_release_read(rw, move snap)
+            .Some(move out)
+        },
+    }
+}
+
+/// Runs `f` with exclusive mutable access to `T` in strict FIFO writer order.
+pub fn RwLock.with_write<T: std.Portable + std.Shareable + std.Storable, R: ?Discard>(
+    rw: RwLock<T>,
+    f: |mut T| -> R from { f } fails E,
+) -> R fails E {
+    let val = rw_acquire_write(rw)
+    defer rw_release_write(rw, move val)
+    f(mut val)?
+}
+
+/// Attempts to run `f` with exclusive mutable access without blocking; returns `.None` if contended.
+pub fn RwLock.try_with_write<T: std.Portable + std.Shareable + std.Storable, R: ?Discard>(
+    rw: RwLock<T>,
+    f: |mut T| -> R from { f } fails E,
+) -> Option<R> fails E {
+    let got: Option<Shared<T>> = rw.inner.with_mutex { mut st =>
+        if !st.writer_active && st.active_readers == 0u64 && !rw_has_pending_writer(st) {
+            let data_opt = std.mem.replace(mut st.data, .None)
+            match move data_opt {
+                .Some(s) => {
+                    st.writer_active = true
+                    .Some(move s)
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    }
+    match move got {
+        .None => .None,
+        .Some(s) => {
+            match Shared.try_unwrap(move s) {
+                .Ok(val) => {
+                    defer rw_release_write(rw, move val)
+                    .Some(f(mut val)?)
+                },
+                .Err(still_shared) => {
+                    rw_restore_sole_and_wake(rw, move still_shared)
+                    .None
+                },
+            }
+        },
+    }
+}

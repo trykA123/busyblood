@@ -1,0 +1,390 @@
+/// Unit and multi-threaded PoolTasks stress tests for RwLock, Gate, OnceCell, and scope cancellation.
+namespace basync
+
+/// Helper error type used to verify closure error propagation and lock/cell recovery.
+@derive(Eq, Show, Copy)
+priv struct TestFailError {
+    code: u32,
+}
+
+test "RwLock concurrent readers (Barrier proof), writer exclusion, writer preference, and failure recovery" {
+    provide { std.tasks.PoolTasks } {
+        let rw = RwLock.new<u64>(10u64)
+        defer RwLock.close(move rw)
+        let rw_shared = rw.share()
+        defer RwLock.close(move rw_shared)
+
+        // Prove true concurrent reads: 2 readers synchronize on a 2-party Barrier INSIDE with_read.
+        let bar = std.sync.Barrier.new(2u64)
+        scope {
+            let r1 = fork {
+                rw.with_read { v =>
+                    let _ = bar.wait()
+                    assert rw.reader_count() >= 1u64
+                    assert rw.try_with_write { mut x => x += 1u64 } == .None
+                    v
+                }
+            }
+            let r2 = fork {
+                rw_shared.with_read { v =>
+                    let _ = bar.wait()
+                    v
+                }
+            }
+            assert r1.join_ok() == 10u64
+            assert r2.join_ok() == 10u64
+        }
+        assert rw.reader_count() == 0u64
+
+        // Writer-preferring fairness: while R1 holds read lock and W1 is waiting, R2 cannot barge
+        // ahead of W1 and observes W1's updated value (99) once W1 completes.
+        let r1_entered = Gate.new(false)
+        let r1_release = Gate.new(false)
+        defer Gate.close(move r1_entered)
+        defer Gate.close(move r1_release)
+        scope {
+            let t_r1 = fork {
+                rw.with_read { v =>
+                    r1_entered.open()
+                    r1_release.wait()
+                    v
+                }
+            }
+            r1_entered.wait()
+
+            let t_w1 = fork {
+                rw.with_write { mut v =>
+                    v = 99u64
+                }
+            }
+            wait_until() { rw.has_writer() }
+            assert rw.try_with_read { v => v } == .None
+
+            let t_r2 = fork {
+                rw_shared.with_read { v => v }
+            }
+            wait_until() { rw.read_waiter_count() == 1u64 }
+            r1_release.open()
+
+            assert t_r1.join_ok() == 10u64
+            t_w1.join_ok()
+            assert t_r2.join_ok() == 99u64
+        }
+
+        // Failing closure unlocks cleanly and preserves state.
+        let fail_w: Result<(), TestFailError> = try {
+            rw.with_write { mut v =>
+                v = 123u64
+                fail TestFailError { code: 7u32 }
+            }?
+        }
+        assert fail_w == .Err(TestFailError { code: 7u32 })
+        assert rw.try_with_read { v => v } == .Some(123u64)
+        assert rw.try_with_write { mut v =>
+            v = 124u64
+            v
+        } == .Some(124u64)
+        assert rw.with_read { v => v } == 124u64
+    }
+}
+
+test "RwLock high-contention concurrent writers and monotonic readers stress" {
+    provide { std.tasks.PoolTasks } {
+        let rw = RwLock.new<u64>(0u64)
+        defer RwLock.close(move rw)
+        let done_writers = std.sync.Atomic.new(0u64)
+
+        scope {
+            let w0 = fork {
+                for _ in 0u64..25u64 {
+                    rw.with_write { mut v => v += 1u64 }
+                }
+                let _ = done_writers.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            let w1 = fork {
+                for _ in 0u64..25u64 {
+                    rw.with_write { mut v => v += 1u64 }
+                }
+                let _ = done_writers.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            let w2 = fork {
+                for _ in 0u64..25u64 {
+                    rw.with_write { mut v => v += 1u64 }
+                }
+                let _ = done_writers.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            let w3 = fork {
+                for _ in 0u64..25u64 {
+                    rw.with_write { mut v => v += 1u64 }
+                }
+                let _ = done_writers.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            let r0 = fork {
+                let prev: u64 = 0u64
+                while done_writers.load(std.sync.Ordering.Acquire) < 4u64 {
+                    let cur = rw.with_read { v => v }
+                    assert cur >= prev
+                    prev = cur
+                }
+                prev
+            }
+            w0.join_ok()
+            w1.join_ok()
+            w2.join_ok()
+            w3.join_ok()
+            let _ = r0.join_ok()
+        }
+        assert rw.with_read { v => v } == 100u64
+    }
+}
+
+test "RwLock regression: strict FIFO writer grant prevents writer starvation and try_with_write never wedges" {
+    provide { std.tasks.PoolTasks } {
+        let rw = RwLock.new<u64>(0u64)
+        defer RwLock.close(move rw)
+        let order: Shared<Mutex<Vec<u64>>> = Shared.new_mutex(Vec.new())
+        defer Shared.release_mutex(move order)
+
+        // Hold initial read lock so W1, W2, W3 queue in deterministic FIFO order.
+        let r_in = Gate.new(false)
+        let r_out = Gate.new(false)
+        defer Gate.close(move r_in)
+        defer Gate.close(move r_out)
+        scope {
+            let r_hold = fork {
+                rw.with_read { _ =>
+                    r_in.open()
+                    r_out.wait()
+                }
+            }
+            r_in.wait()
+
+            let w1 = fork {
+                rw.with_write { mut v =>
+                    v = 1u64
+                    order.with_mutex { mut log => log.push(1u64) }
+                }
+            }
+            wait_until() { rw.write_waiter_count() == 1u64 }
+
+            let w2 = fork {
+                rw.with_write { mut v =>
+                    v = 2u64
+                    order.with_mutex { mut log => log.push(2u64) }
+                }
+            }
+            wait_until() { rw.write_waiter_count() == 2u64 }
+
+            let w3 = fork {
+                rw.with_write { mut v =>
+                    v = 3u64
+                    order.with_mutex { mut log => log.push(3u64) }
+                }
+            }
+            wait_until() { rw.write_waiter_count() == 3u64 }
+
+            // Non-blocking try_with_write and try_with_read cannot barge ahead of queued writers.
+            assert rw.try_with_write { mut v => v = 999u64 } == .None
+            assert rw.try_with_read { v => v } == .None
+
+            r_out.open()
+            r_hold.join_ok()
+            w1.join_ok()
+            w2.join_ok()
+            w3.join_ok()
+        }
+
+        let recorded = order.with_mutex { mut log => log.clone() }
+        assert recorded.len() == 3u64
+        assert recorded[0] == 1u64
+        assert recorded[1] == 2u64
+        assert recorded[2] == 3u64
+        assert rw.with_read { v => v } == 3u64
+
+        // Rapid alternating with_write + try_with_write + readers never leaves waiters stranded.
+        let done = std.sync.Atomic.new(false)
+        scope {
+            let writer = fork {
+                for _ in 0u64..40u64 {
+                    rw.with_write { mut v => v += 1u64 }
+                }
+                done.store(true, std.sync.Ordering.Release)
+            }
+            let try_writer = fork {
+                while !done.load(std.sync.Ordering.Acquire) {
+                    let _ = rw.try_with_write { mut v => v += 1u64 }
+                }
+            }
+            let reader = fork {
+                while !done.load(std.sync.Ordering.Acquire) {
+                    let _ = rw.with_read { v => v }
+                }
+            }
+            writer.join_ok()
+            try_writer.join_ok()
+            reader.join_ok()
+        }
+        assert rw.with_read { v => v } >= 43u64
+    }
+}
+
+test "Gate reusable pause/resume and OnceCell concurrent single initialization" {
+    provide { std.tasks.PoolTasks } {
+        let g = Gate.new(false)
+        defer Gate.close(move g)
+        let g_shared = g.share()
+        defer Gate.close(move g_shared)
+        assert !g.is_open()
+        assert !g.wait_timeout(2_000_000u64)
+
+        let passed = std.sync.Atomic.new(0u64)
+        scope {
+            let f1 = fork {
+                g.wait()
+                let _ = passed.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            let f2 = fork {
+                g_shared.wait()
+                let _ = passed.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            wait_until() { g.waiter_count() == 2u64 }
+            g.open()
+            assert g.is_open()
+            f1.join_ok()
+            f2.join_ok()
+        }
+        assert passed.load(std.sync.Ordering.Acquire) == 2u64
+
+        // Re-close gate and verify cancellation while paused.
+        g.close_gate()
+        assert !g.is_open()
+        assert !g.wait_timeout(2_000_000u64)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        scope {
+            let f = fork {
+                wait_until() { g.waiter_count() == 1u64 }
+                cs.cancel()
+            }
+            let tok = cs.token()
+            assert g.wait_cancel(tok, .Some(2_000_000_000u64)) == WaitStatus.Cancelled
+            f.join_ok()
+        }
+
+        // OnceCell set and duplicate rejection.
+        let c1 = OnceCell.new<u64>()
+        defer OnceCell.close(move c1)
+        assert !c1.is_initialized()
+        assert c1.get_cloned() == .None
+        assert c1.set(55u64) == .Ok(())
+        assert c1.is_initialized()
+        assert c1.set(66u64) == .Err(66u64)
+        assert c1.get_cloned() == .Some(55u64)
+
+        // OnceCell failed init does not poison; subsequent init succeeds.
+        let c_err = OnceCell.new<u64>()
+        defer OnceCell.close(move c_err)
+        let r_err: Result<u64, TestFailError> = try {
+            c_err.get_or_init() {
+                fail TestFailError { code: 9u32 }
+            }?
+        }
+        assert r_err == .Err(TestFailError { code: 9u32 })
+        assert !c_err.is_initialized()
+        assert c_err.get_or_init() { 88u64 } == 88u64
+
+        // OnceCell concurrent single initialization across 4 tasks (3 parked while 1 initializes).
+        let c_conc = OnceCell.new<u64>()
+        defer OnceCell.close(move c_conc)
+        let c_shared = c_conc.share()
+        defer OnceCell.close(move c_shared)
+        let init_runs = std.sync.Atomic.new(0u64)
+        let init_entered = Gate.new(false)
+        let init_release = Gate.new(false)
+        defer Gate.close(move init_entered)
+        defer Gate.close(move init_release)
+        scope {
+            let t0 = fork {
+                c_conc.get_or_init() {
+                    init_entered.open()
+                    init_release.wait()
+                    let _ = init_runs.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    777u64
+                }
+            }
+            let t1 = fork {
+                c_shared.get_or_init() {
+                    init_entered.open()
+                    init_release.wait()
+                    let _ = init_runs.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    777u64
+                }
+            }
+            let t2 = fork {
+                c_conc.get_or_init() {
+                    init_entered.open()
+                    init_release.wait()
+                    let _ = init_runs.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    777u64
+                }
+            }
+            let t3 = fork {
+                c_shared.get_or_init() {
+                    init_entered.open()
+                    init_release.wait()
+                    let _ = init_runs.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    777u64
+                }
+            }
+            init_entered.wait()
+            wait_until() { c_conc.waiter_count() == 3u64 }
+            init_release.open()
+            assert t0.join_ok() == 777u64
+            assert t1.join_ok() == 777u64
+            assert t2.join_ok() == 777u64
+            assert t3.join_ok() == 777u64
+        }
+        assert init_runs.load(std.sync.Ordering.Acquire) == 1u64
+    }
+}
+
+test "Notify scope_token zero-poll cancellation and 100-round ping-pong stress" {
+    provide { std.tasks.PoolTasks } {
+        let n = Notify.new()
+        defer Notify.close(move n)
+
+        // Enclosing scope token fast-path cancellation.
+        scope {
+            let tok = std.tasks.scope_token()
+            let canceller = fork {
+                wait_until() { n.waiter_count() == 1u64 }
+                tok.cancel()
+            }
+            assert n.wait_cancel(tok, .Some(2_000_000_000u64)) == WaitStatus.Cancelled
+            canceller.join_ok()
+        }
+        assert n.waiter_count() == 0u64
+
+        // 100-round producer/consumer ping-pong verifying zero lost wakeups.
+        let ping = Notify.new()
+        let pong = Notify.new()
+        defer Notify.close(move ping)
+        defer Notify.close(move pong)
+        let rounds = std.sync.Atomic.new(0u64)
+        scope {
+            let worker = fork {
+                for _ in 0u64..100u64 {
+                    ping.wait()
+                    let _ = rounds.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    pong.notify_one()
+                }
+            }
+            for _ in 0u64..100u64 {
+                ping.notify_one()
+                pong.wait()
+            }
+            worker.join_ok()
+        }
+        assert rounds.load(std.sync.Ordering.Acquire) == 100u64
+    }
+}

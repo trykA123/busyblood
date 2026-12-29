@@ -1,0 +1,259 @@
+/// Strict RFC 8259 JSON parser rejecting duplicate keys, non-finite numbers, lone surrogates,
+/// bare control characters, leading zeros, and trailing content under explicit resource caps.
+namespace bjson
+
+// blood-polyfill(0.0.26): rfc8259_strict_dup_keys -> retire when std.json adds strict duplicate-key rejection
+
+priv const LINEAR_DUP_THRESHOLD: u64 = 32u64
+
+/// Parses `input` strictly per RFC 8259 into a `JValue` with `Int`/`Float` numbers.
+pub fn parse_strict(input: str, limits: ParseLimits) -> JValue fails { StrictJsonError } {
+    let raw: [u8] = input
+    parse_strict_impl(raw, limits, false, .None)?
+}
+
+/// Parses `input` strictly per RFC 8259 using caller-supplied `sip_key` for O(1) HashDoS-safe
+/// duplicate-key checks on large objects.
+pub fn parse_strict_with_key(
+    input: str,
+    limits: ParseLimits,
+    sip_key: std.crypto.SipKey,
+) -> JValue fails { StrictJsonError } {
+    let raw: [u8] = input
+    parse_strict_impl(raw, limits, false, .Some(sip_key))?
+}
+
+/// Parses raw UTF-8 `bytes` strictly per RFC 8259, rejecting invalid UTF-8 with `InvalidUtf8`.
+pub fn parse_strict_bytes(bytes: [u8], limits: ParseLimits) -> JValue fails { StrictJsonError } {
+    std.bytes.validate_utf8(bytes) catch {
+        std.Malformed { at } => fail StrictJsonError.InvalidUtf8 { offset: at },
+    }
+    parse_strict_impl(bytes, limits, false, .None)?
+}
+
+/// Parses `input` strictly per RFC 8259 while preserving raw numeric lexemes in `JValue.RawNum`.
+pub fn parse_strict_raw(input: str, limits: ParseLimits) -> JValue fails { StrictJsonError } {
+    let raw: [u8] = input
+    parse_strict_impl(raw, limits, true, .None)?
+}
+
+/// Parses `input` strictly per RFC 8259 preserving raw numeric lexemes with an explicit `SipKey`.
+pub fn parse_strict_raw_with_key(
+    input: str,
+    limits: ParseLimits,
+    sip_key: std.crypto.SipKey,
+) -> JValue fails { StrictJsonError } {
+    let raw: [u8] = input
+    parse_strict_impl(raw, limits, true, .Some(sip_key))?
+}
+
+priv fn parse_strict_impl(
+    bytes: [u8],
+    limits: ParseLimits,
+    raw_nums: bool,
+    sip_key: Option<std.crypto.SipKey>,
+) -> JValue fails { StrictJsonError } {
+    if bytes.len() > limits.max_bytes {
+        fail StrictJsonError.SizeLimitExceeded { actual: bytes.len(), max: limits.max_bytes }
+    }
+    let st = ParserState {
+        pos: 0u64,
+        depth: 0u64,
+        containers: 0u64,
+        limits,
+        raw_nums,
+        sip_key,
+    }
+    skip_ws(bytes, mut st)
+    let val = parse_value(bytes, mut st)?
+    skip_ws(bytes, mut st)
+    if st.pos != bytes.len() {
+        fail StrictJsonError.TrailingContent { offset: st.pos }
+    }
+    val
+}
+
+priv fn enter_container(mut st: ParserState) fails { StrictJsonError } {
+    st.depth += 1u64
+    if st.depth > st.limits.max_depth {
+        fail StrictJsonError.DepthLimitExceeded { max: st.limits.max_depth }
+    }
+    st.containers += 1u64
+    if st.containers > st.limits.max_containers {
+        fail StrictJsonError.ContainerLimitExceeded { max: st.limits.max_containers }
+    }
+}
+
+priv fn expect_literal(bytes: [u8], mut st: ParserState, lit: str) fails { StrictJsonError } {
+    if matches_lit(bytes, st.pos, lit) {
+        let lb: [u8] = lit
+        st.pos += lb.len()
+        return
+    }
+    let tok = slice_preview(bytes, st.pos, 12u64)
+    if tok.starts_with("NaN") || tok.starts_with("Infinity") || tok.starts_with("-Infinity") {
+        fail StrictJsonError.NonFiniteNumber { token: tok }
+    }
+    fail StrictJsonError.InvalidSyntax { msg: "unexpected literal", offset: st.pos }
+}
+
+priv fn parse_value(bytes: [u8], mut st: ParserState) -> JValue fails { StrictJsonError } {
+    skip_ws(bytes, mut st)
+    if st.pos >= bytes.len() {
+        fail StrictJsonError.UnexpectedEof
+    }
+    let b = bytes[st.pos]
+    if b == '{' {
+        parse_object(bytes, mut st)?
+    } else if b == '[' {
+        parse_array(bytes, mut st)?
+    } else if b == '"' {
+        JValue.Str(parse_string(bytes, mut st)?)
+    } else if b == 't' {
+        expect_literal(bytes, mut st, "true")?
+        JValue.Bool(true)
+    } else if b == 'f' {
+        expect_literal(bytes, mut st, "false")?
+        JValue.Bool(false)
+    } else if b == 'n' {
+        expect_literal(bytes, mut st, "null")?
+        JValue.Null
+    } else if b == 'N' || b == 'I' {
+        fail StrictJsonError.NonFiniteNumber { token: slice_preview(bytes, st.pos, 8u64) }
+    } else if b == '-' || (b >= '0' && b <= '9') {
+        parse_number(bytes, mut st)?
+    } else {
+        fail StrictJsonError.InvalidSyntax { msg: "unexpected token", offset: st.pos }
+    }
+}
+
+priv fn check_dup_sorted(fields: Vec<JField>) fails { StrictJsonError } {
+    let n = fields.len()
+    if n < 2u64 {
+        return
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by { a, b => cmp_json_key(fields[a].key, fields[b].key) }
+    for i in 1..n {
+        let prev = fields[order[i - 1u64]].key
+        let cur = fields[order[i]].key
+        if prev == cur {
+            fail StrictJsonError.DuplicateKey { key: cur.clone() }
+        }
+    }
+}
+
+priv fn parse_object(bytes: [u8], mut st: ParserState) -> JValue fails { StrictJsonError } {
+    enter_container(mut st)?
+    st.pos += 1u64
+    skip_ws(bytes, mut st)
+    let fields: Vec<JField> = []
+    if st.pos < bytes.len() && bytes[st.pos] == '}' {
+        st.pos += 1u64
+        st.depth -= 1u64
+        return JValue.Obj(move fields)
+    }
+
+    let seen: Option<std.SecureMap<str, u8>> = .None
+    let need_sort_dup = false
+
+    while true {
+        skip_ws(bytes, mut st)
+        if st.pos >= bytes.len() {
+            fail StrictJsonError.UnexpectedEof
+        }
+        if bytes[st.pos] != '"' {
+            fail StrictJsonError.InvalidSyntax { msg: "expected string key", offset: st.pos }
+        }
+        let key = parse_string(bytes, mut st)?
+        skip_ws(bytes, mut st)
+        if st.pos >= bytes.len() || bytes[st.pos] != ':' {
+            fail StrictJsonError.InvalidSyntax { msg: "expected ':' after key", offset: st.pos }
+        }
+        st.pos += 1u64
+        let val = parse_value(bytes, mut st)?
+
+        if fields.len() >= st.limits.max_keys_per_object {
+            fail StrictJsonError.KeyLimitExceeded { max: st.limits.max_keys_per_object }
+        }
+        let cur_seen = std.mem.replace<Option<std.SecureMap<str, u8>>>(mut seen, .None)
+        if cur_seen is .Some(m) {
+            if m.contains_str(key) {
+                fail StrictJsonError.DuplicateKey { key: key.clone() }
+            }
+            m.insert(key.clone(), 1u8)
+            seen = .Some(move m)
+        } else if fields.len() < LINEAR_DUP_THRESHOLD {
+            for i in 0..fields.len() {
+                if fields[i].key == key {
+                    fail StrictJsonError.DuplicateKey { key: key.clone() }
+                }
+            }
+        } else if st.sip_key is .Some(sk) {
+            let m: std.SecureMap<str, u8> = std.SecureMap.with_key_and_capacity(sk, fields.len() + 16u64)
+            for i in 0..fields.len() {
+                m.insert(fields[i].key.clone(), 1u8)
+            }
+            if m.contains_str(key) {
+                fail StrictJsonError.DuplicateKey { key: key.clone() }
+            }
+            m.insert(key.clone(), 1u8)
+            seen = .Some(move m)
+        } else {
+            need_sort_dup = true
+        }
+        fields.push(JField { key: move key, value: move val })
+
+        skip_ws(bytes, mut st)
+        if st.pos >= bytes.len() {
+            fail StrictJsonError.UnexpectedEof
+        }
+        let sep = bytes[st.pos]
+        if sep == ',' {
+            st.pos += 1u64
+        } else if sep == '}' {
+            st.pos += 1u64
+            st.depth -= 1u64
+            if need_sort_dup {
+                check_dup_sorted(fields)?
+            }
+            return JValue.Obj(move fields)
+        } else {
+            fail StrictJsonError.InvalidSyntax { msg: "expected ',' or '}'", offset: st.pos }
+        }
+    }
+    JValue.Obj(move fields)
+}
+
+priv fn parse_array(bytes: [u8], mut st: ParserState) -> JValue fails { StrictJsonError } {
+    enter_container(mut st)?
+    st.pos += 1u64
+    skip_ws(bytes, mut st)
+    let items: Vec<JValue> = []
+    if st.pos < bytes.len() && bytes[st.pos] == ']' {
+        st.pos += 1u64
+        st.depth -= 1u64
+        return JValue.Arr(move items)
+    }
+    while true {
+        items.push(parse_value(bytes, mut st)?)
+        skip_ws(bytes, mut st)
+        if st.pos >= bytes.len() {
+            fail StrictJsonError.UnexpectedEof
+        }
+        let sep = bytes[st.pos]
+        if sep == ',' {
+            st.pos += 1u64
+        } else if sep == ']' {
+            st.pos += 1u64
+            st.depth -= 1u64
+            return JValue.Arr(move items)
+        } else {
+            fail StrictJsonError.InvalidSyntax { msg: "expected ',' or ']'", offset: st.pos }
+        }
+    }
+    JValue.Arr(move items)
+}

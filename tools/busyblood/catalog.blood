@@ -24,7 +24,7 @@ pub struct ForMatch {
     pub subcommands: Vec<str>
 }
 
-/// Returns the complete catalog of all 21 tools + `busyblood` meta-binary.
+/// Returns the complete catalog of all 23 tools + `busyblood` meta-binary (24 total).
 pub fn tool_catalog() -> Vec<ToolSpec> {
     [
         ToolSpec {
@@ -217,6 +217,24 @@ pub fn tool_catalog() -> Vec<ToolSpec> {
             example: "bslot status --json",
         },
         ToolSpec {
+            name: "bpoly",
+            category: "audit",
+            summary: "Parallel Blood polyfill graduation auditor, library hash-parity verifier, and workspace caps checker",
+            subcommands: ["scan", "parity", "caps"],
+            extensions: ["POLYFILLS.md", "package.blood", "workspace.blood"],
+            caps: ["Env", "Fs", "Stdio", "Scheduler"],
+            example: "bpoly scan --strict --json",
+        },
+        ToolSpec {
+            name: "bmcp",
+            category: "mcp",
+            summary: "Read-only capability-confined pure-Blood MCP JSON-RPC 2.0 stdio server",
+            subcommands: ["--root", "--list-tools", "--max-bytes"],
+            extensions: [],
+            caps: ["Env", "Fs", "Stdio", "Clock", "Random", "Scheduler"],
+            example: "bmcp --root . --list-tools --json",
+        },
+        ToolSpec {
             name: "busyblood",
             category: "meta",
             summary: "Self-contained discovery, cheatsheet, and file-to-tool router",
@@ -277,6 +295,10 @@ pub fn resolve_for_query(raw_query: str) -> Option<ForMatch> {
         "bwatch"
     } else if q == "slot" || q == "bslot" || q == "cargo-slot" || q == "sched" || q == "schedule" || q == "psi" || q == "cgroup" {
         "bslot"
+    } else if q == "polyfill" || q == "polyfills" || q == "parity" || q == "caps" || q == "bpoly" || q == "polyfills.md" {
+        "bpoly"
+    } else if q == "mcp" || q == "jsonrpc" || q == "bmcp" {
+        "bmcp"
     } else if q == "log" || q == "logs" || q == "diagnostics" {
         "blog"
     } else if q == "md" || q == "markdown" || q == "docs" {
@@ -314,7 +336,7 @@ pub fn resolve_for_query(raw_query: str) -> Option<ForMatch> {
     .None
 }
 
-/// Returns a concise 1-screen cheatsheet covering all 21 tools + `busyblood`.
+/// Returns a concise 1-screen cheatsheet covering all 23 tools + `busyblood`.
 pub fn cheatsheet_text() -> str {
     "busyblood ${bcore.TOOLKIT_VERSION} - Blood Agent CLI Toolkit Cheatsheet\n"
         .concat("====================================================\n")
@@ -339,6 +361,8 @@ pub fn cheatsheet_text() -> str {
         .concat("pty       bpty      run --timeout --send --wait bpty run --timeout 5000 -- sh\n")
         .concat("watch     bwatch    --once --timeout --debounce bwatch --timeout 5000 --json src/\n")
         .concat("sched     bslot     status/run/<cmd...>        bslot status --json\n")
+        .concat("audit     bpoly     scan/parity/caps           bpoly scan --strict --json\n")
+        .concat("mcp       bmcp      --root/--list-tools        bmcp --root . --list-tools --json\n")
         .concat("\n")
         .concat("Common flags: --json | --lines N | --max-bytes N | --quiet | -V/--version | -h/--help\n")
         .concat("Discover:     busyblood --list [--json] | busyblood for <ext|topic> [--json]\n")

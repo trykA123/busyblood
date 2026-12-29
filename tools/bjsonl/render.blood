@@ -201,15 +201,22 @@ pub fn format_audit_json(r: AuditReport, budget: bcore.OutputBudget) -> Result<s
         if budget.lines < nf { nf = budget.lines }
     }
     loop {
-        let w = bjson.PrettyJson.with_capacity(256 + (nt + nf) * 48, false)
+        let w = bjson.PrettyJson.with_capacity(384 + (nt + nf) * 48, false)
         w.begin_object()
         w.key("ok", true); w.bool_val(true)
+        w.key("files_scanned", false); w.u64_val(r.files_scanned)
         w.key("lines_total", false); w.u64_val(r.lines_total)
         w.key("valid_lines", false); w.u64_val(r.valid_lines)
         w.key("malformed_lines", false); w.u64_val(r.malformed_lines)
         w.key("busyblood_total", false); w.u64_val(r.busyblood_total)
         w.key("fallback_total", false); w.u64_val(r.fallback_total)
         w.key("adoption_pct", false); w.raw(bcore.fmt_fixed2(r.adoption_pct))
+        w.key("high_roi_busyblood", false); w.u64_val(r.high_roi_busyblood)
+        w.key("high_roi_fallbacks", false); w.u64_val(r.high_roi_fallbacks)
+        w.key("high_roi_adoption_pct", false); w.raw(bcore.fmt_fixed2(r.high_roi_adoption_pct))
+        w.key("neutral_search_total", false); w.u64_val(r.neutral_search_total)
+        w.key("est_fallback_stdout_bytes", false); w.u64_val(r.est_fallback_stdout_bytes)
+        w.key("est_fallback_tokens", false); w.u64_val(r.est_fallback_tokens)
         w.key("top_tools", false); push_tool_array(mut w, r.top_tools.view_of(), nt)
         w.key("top_fallbacks", false); push_tool_array(mut w, r.top_fallbacks.view_of(), nf)
         let trunc = r.truncated || nt < r.top_tools.len() || nf < r.top_fallbacks.len()
@@ -232,9 +239,10 @@ pub fn format_audit_json(r: AuditReport, budget: bcore.OutputBudget) -> Result<s
 
 /// Renders `AuditReport` as human-readable telemetry summary.
 pub fn format_audit_text(r: AuditReport) -> str {
-    let out = std.text.with_capacity(256)
-    out.push("lines: ${r.lines_total} valid=${r.valid_lines} malformed=${r.malformed_lines}\n")
-    out.push("calls: busyblood=${r.busyblood_total} fallback=${r.fallback_total} adoption=${bcore.fmt_fixed2(r.adoption_pct)}%\n")
+    let out = std.text.with_capacity(320)
+    out.push("files: ${r.files_scanned} lines=${r.lines_total} valid=${r.valid_lines} malformed=${r.malformed_lines}\n")
+    out.push("high_roi: busyblood=${r.high_roi_busyblood} fallbacks=${r.high_roi_fallbacks} adoption=${bcore.fmt_fixed2(r.high_roi_adoption_pct)}% neutral_search=${r.neutral_search_total}\n")
+    out.push("overall: busyblood=${r.busyblood_total} fallback=${r.fallback_total} adoption=${bcore.fmt_fixed2(r.adoption_pct)}% est_fallback_bytes=${r.est_fallback_stdout_bytes} est_fallback_tokens=${r.est_fallback_tokens}\n")
     if !r.top_tools.is_empty() {
         out.push("top_tools:\n")
         for t in r.top_tools {

@@ -1,0 +1,435 @@
+/// MCP JSON-RPC 2.0 stdio transport framing, strict request parsing, and `OutputBudget` encoding.
+namespace bmcp
+
+/// Primary MCP protocol version supported by `bmcp`.
+pub const MCP_PROTO_2024: str = "2024-11-05"
+
+/// Newer MCP protocol version also accepted and negotiated cleanly.
+pub const MCP_PROTO_2025: str = "2025-03-26"
+
+/// Hard maximum size of a single incoming JSON-RPC line (2 MiB).
+pub const MAX_RPC_MSG_BYTES: u64 = 2_097_152u64
+
+/// Default `OutputBudget` cap for MCP tool payloads (32 KiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 32_768u64
+
+/// Hard upper ceiling for MCP tool payload output budgets (256 KiB).
+pub const HARD_MAX_OUTPUT_BYTES: u64 = 262_144u64
+
+/// Standard JSON-RPC 2.0 error codes.
+pub const RPC_PARSE_ERROR: i64 = -32700i64
+pub const RPC_INVALID_REQUEST: i64 = -32600i64
+pub const RPC_METHOD_NOT_FOUND: i64 = -32601i64
+pub const RPC_INVALID_PARAMS: i64 = -32602i64
+
+/// JSON-RPC 2.0 request identifier (integer, string, or null).
+@derive(Eq, Show)
+pub enum RpcId {
+    Null,
+    Int(i64),
+    Str(str),
+}
+
+/// Strictly validated JSON-RPC 2.0 request or notification.
+pub struct RpcRequest {
+    pub id: Option<RpcId>
+    pub method: str
+    pub params: Option<bjson.JValue>
+}
+
+/// Protocol-level JSON-RPC 2.0 error returned before tool execution.
+@derive(Eq, Show)
+pub struct RpcError {
+    pub id: RpcId
+    pub code: i64
+    pub message: str
+}
+
+/// Outcome of reading one newline-delimited message from stdin.
+@derive(Eq, Show)
+pub enum ReadLineResult {
+    Line(str),
+    Oversized(u64),
+    Eof,
+}
+
+/// Bounded streaming newline-delimited stdin reader (`std.sys.Stdio.read_in`).
+pub struct LineReader {
+    priv buf: std.bytes.Bytes
+    priv pos: u64
+    priv max_bytes: u64
+    priv eof: bool
+}
+
+/// Creates a `LineReader` enforcing `max_bytes` per line.
+pub fn LineReader.new(max_bytes: u64) -> LineReader {
+    LineReader {
+        buf: std.bytes.Bytes.with_capacity(4096),
+        pos: 0,
+        max_bytes,
+        eof: false,
+    }
+}
+
+priv fn LineReader.compact(mut r: LineReader) {
+    if r.pos == 0 { return () }
+    let view = r.buf.view_of()
+    let rem = view.len() - r.pos
+    if rem == 0 {
+        r.buf.clear()
+        r.pos = 0
+        return ()
+    }
+    let next = std.bytes.Bytes.with_capacity(if rem < 4096 { 4096 } else { rem })
+    next.push_bytes(view[r.pos..view.len()])
+    r.buf = move next
+    r.pos = 0
+}
+
+priv fn LineReader.drain_until_nl(mut r: LineReader) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let view = r.buf.view_of()
+        let nl = std.bytes.find_byte(view, r.pos, view.len(), '\n')
+        if nl < view.len() {
+            r.pos = nl + 1
+            r.compact()
+            return ()
+        }
+        r.buf.clear()
+        r.pos = 0
+        if r.eof { return () }
+        let n = std.sys.Stdio.read_in(mut r.buf)?
+        if n == 0 {
+            r.eof = true
+            return ()
+        }
+    }
+}
+
+/// Reads the next line (stripping `\r\n`), returning `.Oversized` if a line exceeds `max_bytes`.
+pub fn LineReader.next_line(mut r: LineReader) -> ReadLineResult needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let view = r.buf.view_of()
+        let avail = view.len() - r.pos
+        let nl = std.bytes.find_byte(view, r.pos, view.len(), '\n')
+        if nl < view.len() {
+            let line_len = nl - r.pos
+            if line_len > r.max_bytes {
+                r.pos = nl + 1
+                r.compact()
+                return .Oversized(line_len)
+            }
+            let end = if nl > r.pos && view[nl - 1] == '\r' { nl - 1 } else { nl }
+            let slice = view[r.pos..end]
+            let line_str = std.text.from_utf8_lossy(slice)
+            r.pos = nl + 1
+            if r.pos >= 65_536 || r.pos == r.buf.len() {
+                r.compact()
+            }
+            return .Line(move line_str)
+        }
+        if avail > r.max_bytes {
+            r.drain_until_nl()?
+            return .Oversized(avail)
+        }
+        if r.eof {
+            if avail == 0 {
+                return .Eof
+            }
+            let end = if view[view.len() - 1] == '\r' { view.len() - 1 } else { view.len() }
+            let line_str = std.text.from_utf8_lossy(view[r.pos..end])
+            r.buf.clear()
+            r.pos = 0
+            return .Line(move line_str)
+        }
+        if r.pos > 0 && r.pos >= 32_768 {
+            r.compact()
+        }
+        let got = std.sys.Stdio.read_in(mut r.buf)?
+        if got == 0 {
+            r.eof = true
+        }
+    }
+}
+
+/// Formats a `bjson.StrictJsonError` into a concise diagnostic string.
+pub fn format_strict_json_error(e: bjson.StrictJsonError) -> str {
+    match e {
+        .SizeLimitExceeded { actual, max } => "message size ${actual} exceeds limit ${max}",
+        .DepthLimitExceeded { max } => "JSON depth exceeds limit ${max}",
+        .ContainerLimitExceeded { max } => "JSON container count exceeds limit ${max}",
+        .KeyLimitExceeded { max } => "JSON key count exceeds limit ${max}",
+        .DuplicateKey { key } => "duplicate JSON object key '${key}'",
+        .NonFiniteNumber { token } => "non-finite JSON number '${token}'",
+        .InvalidSyntax { msg, offset } => "JSON syntax error at byte ${offset}: ${msg}",
+        .InvalidEscape { msg, offset } => "JSON escape error at byte ${offset}: ${msg}",
+        .InvalidNumber { lexeme, offset } => "invalid JSON number '${lexeme}' at byte ${offset}",
+        .InvalidUtf8 { offset } => "invalid UTF-8 at byte ${offset}",
+        .UnexpectedEof => "unexpected end of JSON input",
+        .TrailingContent { offset } => "trailing content after JSON at byte ${offset}",
+    }
+}
+
+/// Looks up field `key` in a `bjson.JValue.Obj`, returning `.None` if absent or non-object.
+pub fn jobj_get(v: bjson.JValue, key: str) -> Option<bjson.JValue> {
+    match v {
+        .Obj(fields) => {
+            for f in fields {
+                if f.key == key {
+                    return .Some(f.value.clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Extracts a required string argument `key` from object `args`.
+pub fn jobj_req_str(args: bjson.JValue, key: str) -> str fails { ToolError } {
+    match jobj_get(args, key) {
+        .Some(.Str(s)) => s,
+        .Some(_) => fail tool_err("invalid_argument", "argument '${key}' must be a string"),
+        .None => fail tool_err("invalid_argument", "missing required argument '${key}'"),
+    }
+}
+
+/// Extracts an optional string argument `key` from object `args` (`null` treated as `.None`).
+pub fn jobj_opt_str(args: bjson.JValue, key: str) -> Option<str> fails { ToolError } {
+    match jobj_get(args, key) {
+        .Some(.Str(s)) => .Some(s),
+        .Some(.Null) | .None => .None,
+        .Some(_) => fail tool_err("invalid_argument", "argument '${key}' must be a string"),
+    }
+}
+
+/// Extracts an optional non-negative integer argument `key`, clamping to `max_val`.
+pub fn jobj_opt_u64(args: bjson.JValue, key: str, default_val: u64, max_val: u64) -> u64 fails { ToolError } {
+    match jobj_get(args, key) {
+        .None | .Some(.Null) => default_val,
+        .Some(.Int(n)) => {
+            if n < 0 {
+                fail tool_err("invalid_argument", "argument '${key}' must be a non-negative integer")
+            }
+            let u = n.to_u64()
+            if max_val > 0 && u > max_val { max_val } else { u }
+        },
+        .Some(_) => fail tool_err("invalid_argument", "argument '${key}' must be an integer"),
+    }
+}
+
+/// Parses and validates a single JSON-RPC 2.0 request line via `bjson.parse_strict_with_key`.
+pub fn parse_rpc_line(line: str, sip_key: std.crypto.SipKey) -> Result<RpcRequest, RpcError> {
+    let limits = bjson.ParseLimits.with_max_bytes(MAX_RPC_MSG_BYTES)
+    let val = bjson.parse_strict_with_key(line, limits, sip_key) catch {
+        e => return .Err(RpcError {
+            id: .Null,
+            code: RPC_PARSE_ERROR,
+            message: "Parse error: ${format_strict_json_error(e)}",
+        }),
+    }
+    if !(val is .Obj(_)) {
+        return .Err(RpcError {
+            id: .Null,
+            code: RPC_INVALID_REQUEST,
+            message: "Invalid Request: expected JSON object",
+        })
+    }
+    let id_opt: Option<RpcId> = match jobj_get(val, "id") {
+        .None => .None,
+        .Some(.Null) => .Some(.Null),
+        .Some(.Int(n)) => .Some(.Int(n)),
+        .Some(.Str(s)) => .Some(.Str(s)),
+        .Some(_) => return .Err(RpcError {
+            id: .Null,
+            code: RPC_INVALID_REQUEST,
+            message: "Invalid Request: 'id' must be integer, string, or null",
+        }),
+    }
+    let err_id = match id_opt {
+        .Some(id_val) => id_val.clone(),
+        .None => RpcId.Null,
+    }
+    match jobj_get(val, "jsonrpc") {
+        .Some(.Str(ver)) if ver == "2.0" => (),
+        _ => return .Err(RpcError {
+            id: err_id,
+            code: RPC_INVALID_REQUEST,
+            message: "Invalid Request: 'jsonrpc' must be \"2.0\"",
+        }),
+    }
+    let method = match jobj_get(val, "method") {
+        .Some(.Str(m)) if !m.is_empty() => m,
+        _ => return .Err(RpcError {
+            id: err_id,
+            code: RPC_INVALID_REQUEST,
+            message: "Invalid Request: 'method' must be a non-empty string",
+        }),
+    }
+    let params: Option<bjson.JValue> = match jobj_get(val, "params") {
+        .None | .Some(.Null) => .None,
+        .Some(.Obj(fs)) => .Some(.Obj(move fs)),
+        .Some(.Arr(xs)) => .Some(.Arr(move xs)),
+        .Some(_) => return .Err(RpcError {
+            id: err_id,
+            code: RPC_INVALID_REQUEST,
+            message: "Invalid Request: 'params' must be an object or array",
+        }),
+    }
+    .Ok(RpcRequest { id: id_opt, method, params })
+}
+
+priv fn push_rpc_id(mut w: bjson.PrettyJson, id: RpcId) {
+    match id {
+        .Null => w.null_val(),
+        .Int(n) => w.i64_val(n),
+        .Str(s) => w.str_val(s),
+    }
+}
+
+/// Encodes a JSON-RPC 2.0 success response line (`result_json` is pre-formatted valid JSON).
+pub fn encode_rpc_result(id: RpcId, result_json: str) -> str {
+    let w = bjson.PrettyJson.with_capacity(result_json.len() + 64, false)
+    w.begin_object()
+    w.key("jsonrpc", true); w.str_val("2.0")
+    w.key("id", false); push_rpc_id(mut w, id)
+    w.key("result", false); w.raw(result_json)
+    w.end_object()
+    w.newline()
+    w.into_str()
+}
+
+/// Encodes a JSON-RPC 2.0 error response line.
+pub fn encode_rpc_error(id: RpcId, code: i64, message: str) -> str {
+    let w = bjson.PrettyJson.with_capacity(message.len() + 96, false)
+    w.begin_object()
+    w.key("jsonrpc", true); w.str_val("2.0")
+    w.key("id", false); push_rpc_id(mut w, id)
+    w.key("error", false)
+    w.begin_object()
+    w.key("code", true); w.i64_val(code)
+    w.key("message", false); w.str_val(message)
+    w.end_object()
+    w.end_object()
+    w.newline()
+    w.into_str()
+}
+
+/// Negotiates protocol version (`2025-03-26` if requested, otherwise `2024-11-05`) and encodes `initialize` result.
+pub fn encode_initialize_result(client_proto: Option<str>, root: Option<str>) -> str {
+    let proto = match client_proto {
+        .Some(v) if v == MCP_PROTO_2025 => MCP_PROTO_2025,
+        _ => MCP_PROTO_2024,
+    }
+    let scope_note = match root {
+        .Some(r) => " Root-confined to ${r}.",
+        .None => "",
+    }
+    let instructions = "bmcp: read-only, capability-confined pure-Blood MCP server (compile-time zero .Net, zero .Process, zero FFI block). Prefer these 7 in-process tools over shell git/cat/sqlite3/jq.${scope_note}"
+    let w = bjson.PrettyJson.with_capacity(384, false)
+    w.begin_object()
+    w.key("protocolVersion", true); w.str_val(proto)
+    w.key("capabilities", false)
+    w.begin_object()
+    w.key("tools", true); w.empty_object()
+    w.end_object()
+    w.key("serverInfo", false)
+    w.begin_object()
+    w.key("name", true); w.str_val("bmcp")
+    w.key("version", false); w.str_val(bcore.TOOLKIT_VERSION)
+    w.end_object()
+    w.key("instructions", false); w.str_val(instructions)
+    w.end_object()
+    w.into_str()
+}
+
+priv fn encode_trunc_envelope(payload_json: str, limit: u64, preview_cap: u64) -> str {
+    // Never pass max_bytes == 0 to OutputBudget (0 means unlimited in bcore.OutputBudget).
+    let preview = if preview_cap == 0u64 {
+        ""
+    } else {
+        let budget = bcore.OutputBudget { lines: 0, max_bytes: preview_cap, quiet: false }
+        let (p, _) = budget.apply_text(payload_json)
+        p
+    }
+    let w = bjson.PrettyJson.with_capacity(limit + 64, false)
+    w.begin_object()
+    w.key("truncated", true); w.bool_val(true)
+    w.key("total_bytes", false); w.u64_val(payload_json.len())
+    w.key("returned_bytes", false); w.u64_val(preview.len())
+    w.key("next_offset", false); w.u64_val(preview.len())
+    w.key("max_bytes", false); w.u64_val(limit)
+    w.key("preview", false); w.str_val(preview)
+    w.end_object()
+    w.into_str()
+}
+
+/// Applies `bcore.OutputBudget` (clamped to `HARD_MAX_OUTPUT_BYTES`) strictly to `payload_json`.
+/// Always returns valid JSON of length `<= limit` for every positive `max_bytes` (even `1..=128`),
+/// using a full cursor envelope with binary-searched UTF-8 preview whenever it fits and falling
+/// back to compact valid JSON truncation markers for tiny budgets.
+pub fn apply_output_budget_json(payload_json: str, max_bytes: u64) -> str {
+    let limit = if max_bytes == 0 {
+        DEFAULT_MAX_OUTPUT_BYTES
+    } else if max_bytes > HARD_MAX_OUTPUT_BYTES {
+        HARD_MAX_OUTPUT_BYTES
+    } else {
+        max_bytes
+    }
+    if payload_json.len() <= limit {
+        return payload_json.clone()
+    }
+    let empty_env = encode_trunc_envelope(payload_json, limit, 0u64)
+    if empty_env.len() <= limit {
+        let headroom = limit - empty_env.len()
+        let hi = if headroom < payload_json.len() { headroom } else { payload_json.len() }
+        let lo: u64 = 0u64
+        let best = empty_env
+        while lo < hi {
+            let mid = lo + (hi - lo + 1u64) / 2u64
+            let cand = encode_trunc_envelope(payload_json, limit, mid)
+            if cand.len() <= limit {
+                lo = mid
+                best = cand
+            } else {
+                hi = mid - 1u64
+            }
+        }
+        return best
+    }
+    let w = bjson.PrettyJson.with_capacity(64, false)
+    w.begin_object()
+    w.key("truncated", true); w.bool_val(true)
+    w.key("total_bytes", false); w.u64_val(payload_json.len())
+    w.key("max_bytes", false); w.u64_val(limit)
+    w.end_object()
+    let compact = w.into_str()
+    if compact.len() <= limit {
+        return compact
+    }
+    if limit >= 18u64 {
+        return "{\"truncated\":true}"
+    }
+    if limit >= 2u64 {
+        return "{}"
+    }
+    "0"
+}
+
+/// Encodes an MCP `CallToolResult` with bounded text content and `isError` flag.
+pub fn encode_tool_result(payload_json: str, is_error: bool, max_bytes: u64) -> str {
+    let bounded = apply_output_budget_json(payload_json, max_bytes)
+    let w = bjson.PrettyJson.with_capacity(bounded.len() + 64, false)
+    w.begin_object()
+    w.key("content", true)
+    w.begin_array()
+    w.sep(true)
+    w.begin_object()
+    w.key("type", true); w.str_val("text")
+    w.key("text", false); w.str_val(bounded)
+    w.end_object()
+    w.end_array()
+    w.key("isError", false); w.bool_val(is_error)
+    w.end_object()
+    w.into_str()
+}

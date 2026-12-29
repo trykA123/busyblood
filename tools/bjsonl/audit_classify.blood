@@ -1,0 +1,366 @@
+/// Shell command unwrapping, pipeline-aware tokenization, and high-ROI vs neutral classification.
+namespace bjsonl
+
+/// Classification outcome for a single simple command inside a shell invocation.
+@derive(Eq, Show)
+pub enum CmdClass {
+    Busyblood { name: str },
+    HighRoiFallback { name: str, est_bytes: u64 },
+    NeutralSearch { name: str },
+    Other,
+}
+
+/// Returns `true` when `cmd` is a `busyblood` or `blood-cli` binary name.
+pub fn is_busyblood_cmd(cmd: str) -> bool {
+    cmd == "blog" || cmd == "bmap" || cmd == "byq" || cmd == "bgit"
+        || cmd == "bpdf" || cmd == "bgguf" || cmd == "bxml" || cmd == "bparq"
+        || cmd == "bmermaid" || cmd == "bimg" || cmd == "bdiff" || cmd == "bsql"
+        || cmd == "bbin" || cmd == "benv" || cmd == "bdoc" || cmd == "barc"
+        || cmd == "busyblood" || cmd == "bjsonl" || cmd == "bpty" || cmd == "bdeps"
+        || cmd == "bwatch" || cmd == "bgrep" || cmd == "bjq" || cmd == "btoml"
+        || cmd == "bcsv" || cmd == "bawk2" || cmd == "blood-loc" || cmd == "blood-sd"
+        || cmd == "bfd" || cmd == "bdu"
+}
+
+/// Returns `true` when `cmd` is a legacy tracked raw shell fallback binary name.
+pub fn is_fallback_cmd(cmd: str) -> bool {
+    cmd == "cat" || cmd == "grep" || cmd == "rg" || cmd == "jq"
+        || cmd == "yq" || cmd == "xq" || cmd == "sqlite3" || cmd == "find"
+        || cmd == "sed" || cmd == "awk" || cmd == "readelf" || cmd == "objdump"
+        || cmd == "identify" || cmd == "magick" || cmd == "compare"
+        || cmd == "pdftotext" || cmd == "tar" || cmd == "unzip"
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    let sn = s.len()
+    let pn = suffix.len()
+    if sn < pn { return false }
+    let off = sn - pn
+    for i in 0..pn {
+        if ascii_lower_byte(s.byte(off + i)) != ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_quotes(tok: str) -> str {
+    let n = tok.len()
+    if n >= 2 {
+        let a = tok.byte(0)
+        let b = tok.byte(n - 1)
+        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
+            return tok[1..n - 1].clone()
+        }
+    }
+    tok.clone()
+}
+
+priv fn basename_of(tok: str) -> str {
+    let clean = strip_quotes(tok)
+    let last_slash: u64 = 0
+    let has_slash = false
+    for i in 0..clean.len() {
+        if clean.byte(i) == '/' {
+            last_slash = i + 1
+            has_slash = true
+        }
+    }
+    if has_slash && last_slash < clean.len() {
+        clean[last_slash..clean.len()].clone()
+    } else {
+        clean
+    }
+}
+
+priv fn is_env_assign(tok: str) -> bool {
+    if tok.is_empty() { return false }
+    let first = tok.byte(0)
+    if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_') {
+        return false
+    }
+    for i in 1..tok.len() {
+        let b = tok.byte(i)
+        if b == '=' { return true }
+        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    false
+}
+
+/// Returns `true` when `tok` looks like a structured/log/env data file path.
+pub fn is_data_log_target(tok: str) -> bool {
+    let clean = strip_quotes(tok)
+    if clean.is_empty() || clean.starts_with("-") {
+        return false
+    }
+    let base = basename_of(clean)
+    if base == ".env" || base.starts_with(".env.") {
+        return true
+    }
+    ends_with_ci(clean, ".log")
+        || ends_with_ci(clean, ".jsonl")
+        || ends_with_ci(clean, ".ndjson")
+        || ends_with_ci(clean, ".pdf")
+        || ends_with_ci(clean, ".xml")
+        || ends_with_ci(clean, ".yaml")
+        || ends_with_ci(clean, ".yml")
+        || ends_with_ci(clean, ".env")
+}
+
+/// Returns `true` when any token in `toks` references a `.log`/`.jsonl`/`.pdf`/`.yaml`/`.env` file.
+pub fn tokens_reference_data_target(toks: [str]) -> bool {
+    for i in 0..toks.len() {
+        if is_data_log_target(toks[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn skip_wrappers(toks: [str]) -> u64 {
+    let idx: u64 = 0
+    while idx < toks.len() {
+        let t = toks[idx]
+        if is_env_assign(t) {
+            idx += 1
+            continue
+        }
+        let base = basename_of(t)
+        if base == "command" || base == "env" || base == "time" || base == "exec" || base == "sudo" {
+            idx += 1
+            while idx < toks.len() && (toks[idx].starts_with("-") || is_env_assign(toks[idx])) {
+                idx += 1
+            }
+            continue
+        }
+        if base == "nice" || base == "ionice" {
+            idx += 1
+            while idx < toks.len() && toks[idx].starts_with("-") {
+                let f = toks[idx]
+                idx += 1
+                if (f == "-n" || f == "-c") && idx < toks.len() {
+                    idx += 1
+                }
+            }
+            continue
+        }
+        if base == "timeout" {
+            idx += 1
+            while idx < toks.len() && toks[idx].starts_with("-") {
+                idx += 1
+            }
+            if idx < toks.len() { idx += 1 }
+            continue
+        }
+        if base == "bslot" {
+            idx += 1
+            while idx < toks.len() {
+                let f = toks[idx]
+                idx += 1
+                if f == "--" {
+                    break
+                }
+            }
+            continue
+        }
+        return idx
+    }
+    idx
+}
+
+/// If `toks` is `bash|sh|zsh [-lc|-c] <script>`, returns the unquoted inner script string.
+pub fn extract_subshell_script(toks: [str]) -> Option<str> {
+    let idx = skip_wrappers(toks)
+    if idx >= toks.len() { return .None }
+    let base = basename_of(toks[idx])
+    if base != "bash" && base != "sh" && base != "zsh" {
+        return .None
+    }
+    let j = idx + 1
+    while j < toks.len() {
+        let f = toks[j]
+        if f == "-c" || f == "-lc" || f == "-ec" || f == "-euo" {
+            if f == "-euo" {
+                j += 2
+                continue
+            }
+            if j + 1 < toks.len() {
+                return .Some(strip_quotes(toks[j + 1]))
+            }
+            return .None
+        }
+        if f.starts_with("-") && f.contains("c") && !f.starts_with("--") {
+            if j + 1 < toks.len() {
+                return .Some(strip_quotes(toks[j + 1]))
+            }
+            return .None
+        }
+        if f.starts_with("-") {
+            j += 1
+            continue
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn classify_git(toks: [str], start: u64) -> CmdClass {
+    let j = start + 1
+    while j < toks.len() {
+        let f = toks[j]
+        if f == "-C" || f == "-c" || f == "--git-dir" || f == "--work-tree" || f == "--namespace" {
+            j += 2
+            continue
+        }
+        if f.starts_with("-") {
+            j += 1
+            continue
+        }
+        if f == "status" {
+            return .HighRoiFallback { name: "git status", est_bytes: 512 }
+        }
+        if f == "log" {
+            return .HighRoiFallback { name: "git log", est_bytes: 1024 }
+        }
+        if f == "diff" {
+            for k in (j + 1)..toks.len() {
+                let df = toks[k]
+                if df == "--name-only" || df == "--quiet" || df == "--exit-code" || df == "--cached" || df == "--staged" {
+                    return .Other
+                }
+            }
+            return .HighRoiFallback { name: "git diff", est_bytes: 2048 }
+        }
+        return .Other
+    }
+    .Other
+}
+
+priv fn classify_tar(toks: [str], start: u64) -> CmdClass {
+    let j = start + 1
+    let has_x = false
+    let has_big_o = false
+    let first_arg = true
+    while j < toks.len() {
+        let f = toks[j]
+        if f == "--list" {
+            return .HighRoiFallback { name: "tar", est_bytes: 1024 }
+        }
+        if f == "--to-stdout" {
+            has_big_o = true
+        } else if f.starts_with("-") && !f.starts_with("--") {
+            for k in 1..f.len() {
+                let ch = f.byte(k)
+                if ch == 't' { return .HighRoiFallback { name: "tar", est_bytes: 1024 } }
+                if ch == 'x' { has_x = true }
+                if ch == 'O' { has_big_o = true }
+            }
+        } else if first_arg && !f.starts_with("-") {
+            for k in 0..f.len() {
+                let ch = f.byte(k)
+                if ch == 't' { return .HighRoiFallback { name: "tar", est_bytes: 1024 } }
+                if ch == 'x' { has_x = true }
+                if ch == 'O' { has_big_o = true }
+            }
+        }
+        first_arg = false
+        j += 1
+    }
+    if has_x && has_big_o {
+        .HighRoiFallback { name: "tar", est_bytes: 1024 }
+    } else {
+        .Other
+    }
+}
+
+priv fn classify_unzip(toks: [str], start: u64) -> CmdClass {
+    for j in (start + 1)..toks.len() {
+        let f = toks[j]
+        if f.starts_with("-") && !f.starts_with("--") {
+            for k in 1..f.len() {
+                let ch = f.byte(k)
+                if ch == 'l' || ch == 'p' || ch == 'v' || ch == 'Z' {
+                    return .HighRoiFallback { name: "unzip", est_bytes: 1024 }
+                }
+            }
+        }
+    }
+    .Other
+}
+
+priv fn classify_cat(toks: [str], start: u64) -> CmdClass {
+    let has_operand = false
+    let has_out_redir = false
+    for j in (start + 1)..toks.len() {
+        let f = toks[j]
+        if f.starts_with("<<") {
+            return .Other
+        }
+        if f == ">" || f == ">>" || f.starts_with(">") {
+            has_out_redir = true
+            continue
+        }
+        if !f.starts_with("-") {
+            has_operand = true
+        }
+    }
+    if has_out_redir && !has_operand {
+        return .Other
+    }
+    .HighRoiFallback { name: "cat", est_bytes: 2048 }
+}
+
+/// Classifies one simple command token slice given whether its pipeline already touched a data/log file.
+pub fn classify_simple_tokens(toks: [str], pipe_has_data_target: bool) -> CmdClass {
+    let idx = skip_wrappers(toks)
+    if idx >= toks.len() {
+        return .Other
+    }
+    let base = basename_of(toks[idx])
+    if is_busyblood_cmd(base) {
+        return .Busyblood { name: base }
+    }
+    if base == "git" {
+        return classify_git(toks, idx)
+    }
+    if base == "cat" {
+        return classify_cat(toks, idx)
+    }
+    if base == "tar" {
+        return classify_tar(toks, idx)
+    }
+    if base == "unzip" {
+        return classify_unzip(toks, idx)
+    }
+    if base == "sqlite3" || base == "jq" || base == "yq" || base == "xq" {
+        return .HighRoiFallback { name: base, est_bytes: 1024 }
+    }
+    if base == "pdftotext" || base == "readelf" || base == "objdump" {
+        return .HighRoiFallback { name: base, est_bytes: 2048 }
+    }
+    if base == "magick" || base == "identify" || base == "compare" {
+        return .HighRoiFallback { name: base, est_bytes: 512 }
+    }
+    if base == "python3" || base == "python" {
+        for j in (idx + 1)..toks.len() {
+            if toks[j] == "-c" {
+                return .HighRoiFallback { name: "python3 -c", est_bytes: 1024 }
+            }
+        }
+        return .Other
+    }
+    if base == "rg" || base == "grep" || base == "egrep" || base == "fgrep" {
+        let norm = if base == "egrep" || base == "fgrep" { "grep" } else { base }
+        if pipe_has_data_target || tokens_reference_data_target(toks[(idx + 1)..toks.len()]) {
+            return .HighRoiFallback { name: norm, est_bytes: 1536 }
+        }
+        return .NeutralSearch { name: norm }
+    }
+    .Other
+}

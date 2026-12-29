@@ -1,0 +1,376 @@
+/// Deterministic task-cluster paired bootstrap, exact Gray-code/MC sign-flip permutation test,
+/// and Holm-Bonferroni step-down FWER control matching Rust `rsi-core` bit-for-bit.
+namespace bstats
+
+/// Upper bound on bootstrap or Monte Carlo resample counts to bound CPU and memory.
+pub const MAX_BOOTSTRAP_RESAMPLES: u64 = 200_000u64
+
+/// Maximum task cluster count for exact `2^N` Gray-code sign-flip enumeration.
+pub const SIGN_FLIP_EXACT_LIMIT: u64 = 20u64
+
+/// Tie-tolerance epsilon matching Rust `rsi-core` sign-flip threshold comparison.
+pub const SIGN_FLIP_EPS: f64 = 1e-15
+
+/// Clopper-Pearson confidence level used for conservative Monte Carlo sign-flip bounds.
+pub const SIGN_FLIP_MC_CP_ALPHA: f64 = 1e-4
+
+priv const GRAY_RESYNC_MASK: u64 = 0x3ffu64
+priv const SIGN_FLIP_SCALE_THRESHOLD: f64 = 1e280
+priv const BOOTSTRAP_DIRECT_MAX_ABS: f64 = 1e150
+priv const POW2_NEG_16: f64 = 1.0 / 65536.0
+priv const POW2_POS_16: f64 = 65536.0
+priv const POW2_NEG_32: f64 = 1.0 / 4_294_967_296.0
+priv const POW2_POS_32: f64 = 4_294_967_296.0
+
+/// Validation errors returned by `bstats` statistical tests.
+@derive(Eq, Show)
+pub enum StatsError {
+    EmptyInput,
+    NonFiniteInput,
+    InvalidResamples { got: u64, max: u64 },
+    InvalidAlpha { msg: str },
+    InvalidPValue { index: u64 },
+    InvalidRange { start: u64, end: u64, total: u64 },
+}
+
+/// Summary statistics from deterministic task-cluster paired bootstrap.
+@derive(Copy)
+pub struct BootstrapSummary {
+    pub mean: f64,
+    pub lcb: f64,
+    pub p_value: f64,
+    pub alpha: f64,
+    pub resamples: u64,
+    pub task_count: u64,
+}
+
+/// Canonicalizes `-0.0` to `+0.0` while preserving all other finite floats.
+pub fn normalize_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+priv fn validate_finite_nonempty(xs: [f64]) fails { StatsError } {
+    if xs.len() == 0u64 {
+        fail StatsError.EmptyInput
+    }
+    for i in 0..xs.len() {
+        if !xs[i].is_finite() {
+            fail StatsError.NonFiniteInput
+        }
+    }
+}
+
+/// Returns `(scale, inv_scale)` as an exact power of two (`1.0`, `2^-16`, or `2^-32`)
+/// scaling down only when `max_abs > 1e280` so `2.0 * d` and signed sums never overflow `f64.MAX`
+/// while never scaling up tiny inputs and keeping all normal inputs 0-ULP untouched.
+priv fn sign_flip_scale_pair(xs: [f64], extra_abs: f64) -> (f64, f64) {
+    let max_abs = extra_abs
+    for i in 0..xs.len() {
+        let a = xs[i].abs()
+        if a > max_abs {
+            max_abs = a
+        }
+    }
+    if max_abs > SIGN_FLIP_SCALE_THRESHOLD {
+        if xs.len() <= 1024u64 {
+            (POW2_NEG_16, POW2_POS_16)
+        } else {
+            (POW2_NEG_32, POW2_POS_32)
+        }
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+priv fn scale_slice_vec(xs: [f64], scale: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i] * scale)
+    }
+    out
+}
+
+/// Computes a deterministic task-cluster paired bootstrap lower `(1 - alpha)` confidence bound
+/// using `bcrypto.Xoshiro256StarStar` with identical draw order to Rust `rsi-core`.
+pub fn task_cluster_paired_bootstrap(
+    task_deltas: [f64],
+    resamples: u64,
+    alpha: f64,
+    seed: u64,
+) -> BootstrapSummary fails { StatsError } {
+    validate_finite_nonempty(task_deltas)?
+    if resamples == 0u64 || resamples > MAX_BOOTSTRAP_RESAMPLES {
+        fail StatsError.InvalidResamples { got: resamples, max: MAX_BOOTSTRAP_RESAMPLES }
+    }
+    if !alpha.is_finite() || alpha <= 0.0 || alpha > 0.5 {
+        fail StatsError.InvalidAlpha { msg: "bootstrap alpha must be finite and in (0.0, 0.5]" }
+    }
+
+    let n = task_deltas.len()
+    let n_f = n.to_f64()
+    let max_abs = 0.0
+    for i in 0..n {
+        let a = task_deltas[i].abs()
+        if a > max_abs {
+            max_abs = a
+        }
+    }
+    let divide_terms = max_abs > BOOTSTRAP_DIRECT_MAX_ABS
+    let term_vec: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        term_vec.push(if divide_terms { task_deltas[i] / n_f } else { task_deltas[i] })
+    }
+    let terms = term_vec.view_of()
+
+    let total_sum = 0.0
+    for i in 0..n {
+        total_sum += terms[i]
+    }
+    let mean = normalize_zero(if divide_terms { total_sum } else { total_sum / n_f })
+
+    let rng = bcrypto.Xoshiro256StarStar.from_seed(seed)
+    let boot_means: Vec<f64> = Vec.with_capacity(resamples)
+    let non_positive_count: u64 = 0u64
+
+    for _ in 0..resamples {
+        let sum = 0.0
+        for _ in 0..n {
+            let pick = rng.next_u64_below(n)
+            sum += terms[pick]
+        }
+        let bmean = normalize_zero(if divide_terms { sum } else { sum / n_f })
+        if bmean <= 0.0 {
+            non_positive_count += 1u64
+        }
+        boot_means.push(bmean)
+    }
+
+    let s = boot_means.items.slice_mut(0u64, resamples)
+    std.slice.sort_f64(mut s)
+
+    let raw_idx = (alpha * resamples.to_f64()).floor().to_u64()
+    let idx = if raw_idx >= resamples { resamples - 1u64 } else { raw_idx }
+    let lcb = normalize_zero(boot_means[idx])
+    let p_value = (non_positive_count + 1u64).to_f64() / (resamples + 1u64).to_f64()
+
+    BootstrapSummary {
+        mean,
+        lcb,
+        p_value,
+        alpha,
+        resamples,
+        task_count: n,
+    }
+}
+
+/// Alias for `task_cluster_paired_bootstrap` returning the paired bootstrap confidence summary.
+pub fn paired_bootstrap_ci(
+    task_deltas: [f64],
+    resamples: u64,
+    alpha: f64,
+    seed: u64,
+) -> BootstrapSummary fails { StatsError } {
+    task_cluster_paired_bootstrap(task_deltas, resamples, alpha, seed)?
+}
+
+priv fn recompute_signed_sum(task_deltas: [f64], mask: u64) -> f64 {
+    let sum = 0.0
+    for idx in 0..task_deltas.len() {
+        if ((mask >> idx) & 1u64) == 1u64 {
+            sum += task_deltas[idx]
+        } else {
+            sum -= task_deltas[idx]
+        }
+    }
+    sum
+}
+
+/// Counts exact Gray-code sign-flip permutations over `[start_idx, end_idx)` whose mean is at least
+/// `normalize_zero(observed) - SIGN_FLIP_EPS`, with periodic and boundary IEEE-754 sum resync.
+///
+/// Partitioning `[0, 2^N)` into disjoint contiguous sub-ranges and summing their counts yields
+/// a bit-for-bit identical total to the unpartitioned sweep, enabling safe parallel fan-out.
+pub fn sign_flip_range_count(
+    diffs: [f64],
+    start_idx: u64,
+    end_idx: u64,
+    observed: f64,
+) -> u64 fails { StatsError } {
+    validate_finite_nonempty(diffs)?
+    if !observed.is_finite() {
+        fail StatsError.NonFiniteInput
+    }
+    let n = diffs.len()
+    if n > SIGN_FLIP_EXACT_LIMIT {
+        fail StatsError.InvalidRange { start: start_idx, end: end_idx, total: 0u64 }
+    }
+    let total = 1u64 << n
+    if start_idx > end_idx || end_idx > total {
+        fail StatsError.InvalidRange { start: start_idx, end: end_idx, total }
+    }
+    if start_idx == end_idx {
+        return 0u64
+    }
+
+    let n_f = n.to_f64()
+    let (scale, _) = sign_flip_scale_pair(diffs, observed.abs())
+    let scaled_vec = scale_slice_vec(diffs, scale)
+    let work = scaled_vec.view_of()
+    let eps = SIGN_FLIP_EPS * scale
+    let threshold = normalize_zero(observed * scale) - eps
+    let max_abs = 1.0
+    for i in 0..n {
+        let a = work[i].abs()
+        if a > max_abs {
+            max_abs = a
+        }
+    }
+    let resync_band = 1e-10 * max_abs
+
+    let prev_gray = start_idx ^ (start_idx >> 1u64)
+    let sum = recompute_signed_sum(work, prev_gray)
+    let extreme: u64 = if (sum / n_f) >= threshold { 1u64 } else { 0u64 }
+
+    let i = start_idx + 1u64
+    while i < end_idx {
+        let gray = i ^ (i >> 1u64)
+        let diff = gray ^ prev_gray
+        let bit = diff.trailing_zeros()
+        if (gray & diff) != 0u64 {
+            sum += 2.0 * work[bit]
+        } else {
+            sum -= 2.0 * work[bit]
+        }
+        prev_gray = gray
+
+        if (i & GRAY_RESYNC_MASK) == 0u64 {
+            sum = recompute_signed_sum(work, gray)
+        }
+        let mean = sum / n_f
+        if (mean - threshold).abs() <= resync_band {
+            sum = recompute_signed_sum(work, gray)
+            mean = sum / n_f
+        }
+        if mean >= threshold {
+            extreme += 1u64
+        }
+        i += 1u64
+    }
+    extreme
+}
+
+/// Exact null-calibrated one-sided sign-flip permutation p-value over task clusters.
+///
+/// Uses exact `2^N` Gray-code enumeration for `N <= 20` and deterministic seeded Monte Carlo
+/// with a conservative Clopper-Pearson upper bound (`alpha = 1e-4`) for `N > 20`.
+pub fn exact_sign_flip_p_value(
+    task_deltas: [f64],
+    seed: u64,
+    mc_resamples: u64,
+) -> f64 fails { StatsError } {
+    validate_finite_nonempty(task_deltas)?
+    if mc_resamples == 0u64 || mc_resamples > MAX_BOOTSTRAP_RESAMPLES {
+        fail StatsError.InvalidResamples { got: mc_resamples, max: MAX_BOOTSTRAP_RESAMPLES }
+    }
+
+    let n = task_deltas.len()
+    let n_f = n.to_f64()
+    let (scale, inv_scale) = sign_flip_scale_pair(task_deltas, 0.0)
+    let scaled_vec = scale_slice_vec(task_deltas, scale)
+    let work = scaled_vec.view_of()
+
+    let total_sum = 0.0
+    for i in 0..n {
+        total_sum += work[i]
+    }
+    let obs_scaled = normalize_zero(total_sum / n_f)
+
+    if n <= SIGN_FLIP_EXACT_LIMIT {
+        let total = 1u64 << n
+        let obs_unscaled = normalize_zero(obs_scaled * inv_scale)
+        let extreme = sign_flip_range_count(task_deltas, 0u64, total, obs_unscaled)?
+        return extreme.to_f64() / total.to_f64()
+    }
+
+    let eps = SIGN_FLIP_EPS * scale
+    let threshold = obs_scaled - eps
+    let rng = bcrypto.Xoshiro256StarStar.from_seed(seed)
+    let extreme: u64 = 0u64
+    for _ in 0..mc_resamples {
+        let sum = 0.0
+        let bits: u64 = 0u64
+        for idx in 0..n {
+            let bit_idx = idx % 64u64
+            if bit_idx == 0u64 {
+                bits = rng.next_u64()
+            }
+            if ((bits >> bit_idx) & 1u64) == 1u64 {
+                sum += work[idx]
+            } else {
+                sum -= work[idx]
+            }
+        }
+        if (sum / n_f) >= threshold {
+            extreme += 1u64
+        }
+    }
+    let empirical = (1u64 + extreme).to_f64() / (mc_resamples + 1u64).to_f64()
+    let upper = clopper_pearson_upper(extreme, mc_resamples, SIGN_FLIP_MC_CP_ALPHA)
+    let best = if empirical > upper { empirical } else { upper }
+    if best > 1.0 { 1.0 } else { best }
+}
+
+@derive(Copy)
+priv struct IndexedP {
+    orig_idx: u64,
+    p: f64,
+}
+
+priv fn cmp_indexed_p(a: IndexedP, b: IndexedP) -> Ordering {
+    if a.p < b.p {
+        .Less
+    } else if a.p > b.p {
+        .Greater
+    } else if a.orig_idx < b.orig_idx {
+        .Less
+    } else if a.orig_idx > b.orig_idx {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Holm-Bonferroni (1979) step-down procedure controlling FWER at level `alpha`.
+///
+/// Returns rejection booleans aligned with the caller's original `p_values` ordering.
+pub fn holm_bonferroni_stepdown(p_values: [f64], alpha: f64) -> Vec<bool> fails { StatsError } {
+    let m = p_values.len()
+    if m == 0u64 {
+        fail StatsError.EmptyInput
+    }
+    if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+        fail StatsError.InvalidAlpha { msg: "holm_bonferroni_stepdown alpha must be finite and in (0.0, 1.0)" }
+    }
+    let indexed: Vec<IndexedP> = Vec.with_capacity(m)
+    for idx in 0..m {
+        let p = p_values[idx]
+        if !p.is_finite() || p < 0.0 || p > 1.0 {
+            fail StatsError.InvalidPValue { index: idx }
+        }
+        indexed.push(IndexedP { orig_idx: idx, p })
+    }
+
+    indexed.sort_by { a, b => cmp_indexed_p(a, b) }
+
+    let rejected: Vec<bool> = Vec.filled<bool>(m, false)
+    for rank in 0..m {
+        let item = indexed[rank]
+        let threshold = alpha / (m - rank).to_f64()
+        if item.p <= threshold {
+            rejected[item.orig_idx] = true
+        } else {
+            break
+        }
+    }
+    rejected
+}

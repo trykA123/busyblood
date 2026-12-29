@@ -1,0 +1,155 @@
+/// JSON and human-readable text formatters for `bpoly scan`.
+namespace bpoly
+
+priv fn push_str_vec(mut w: bjson.PrettyJson, items: [str]) {
+    if items.is_empty() {
+        w.empty_array()
+        return
+    }
+    w.begin_array()
+    for i in 0..items.len() {
+        w.sep(i == 0)
+        w.str_val(items[i])
+    }
+    w.end_array()
+}
+
+/// Formats `ScanReport` as compact single-line JSON (`schema_version: "bpoly.scan.v1"`).
+pub fn format_scan_json(rep: ScanReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let w = bjson.PrettyJson.with_capacity(1024 + rep.markers.len() * 192, false)
+    w.begin_object()
+    w.key("schema_version", true); w.str_val("bpoly.scan.v1")
+    w.key("ok", false); w.bool_val(rep.ok)
+    w.key("roots", false)
+    if rep.roots.is_empty() {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        for i in 0..rep.roots.len() {
+            let rt = rep.roots[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("path", true); w.str_val(rt.path)
+            w.key("toolchain", false); w.str_val(rt.toolchain)
+            w.key("files_scanned", false); w.u64_val(rt.files_scanned)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.key("registry_path", false)
+    match rep.registry_path {
+        .Some(rp) => w.str_val(rp),
+        .None => w.null_val(),
+    }
+    w.key("summary", false)
+    w.begin_object()
+    w.key("files_scanned", true); w.u64_val(rep.files_scanned)
+    w.key("tagged_total", false); w.u64_val(rep.markers.len())
+    w.key("current", false); w.u64_val(rep.current_count)
+    w.key("upgrade_due", false); w.u64_val(rep.upgrade_due_count)
+    w.key("untagged", false); w.u64_val(rep.untagged.len())
+    w.key("registered_tags", false); w.u64_val(rep.registered_tags_count)
+    w.key("unregistered_tags", false); w.u64_val(rep.unregistered.len())
+    w.key("orphaned_registry_tags", false); w.u64_val(rep.orphaned_registry.len())
+    w.key("file_errors", false); w.u64_val(rep.file_errors.len())
+    w.end_object()
+
+    w.key("markers", false)
+    if rep.markers.is_empty() {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        for i in 0..rep.markers.len() {
+            let m = rep.markers[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("root", true); w.str_val(m.root)
+            w.key("file", false); w.str_val(m.file)
+            w.key("line", false); w.u64_val(m.line)
+            w.key("version", false); w.str_val(m.version)
+            w.key("active_toolchain", false); w.str_val(m.active_toolchain)
+            w.key("status", false); w.str_val(m.status)
+            w.key("tag", false); w.str_val(m.tag)
+            w.key("retire_target", false); w.str_val(m.retire_target)
+            w.key("registered", false); w.bool_val(m.registered)
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.key("untagged", false)
+    if rep.untagged.is_empty() {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        for i in 0..rep.untagged.len() {
+            let u = rep.untagged[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("root", true); w.str_val(u.root)
+            w.key("file", false); w.str_val(u.file)
+            w.key("line", false); w.u64_val(u.line)
+            w.key("reason", false); w.str_val(u.reason)
+            w.key("comment", false); w.str_val(u.comment)
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.key("unregistered", false); push_str_vec(mut w, rep.unregistered.view_of())
+    w.key("orphaned_registry", false); push_str_vec(mut w, rep.orphaned_registry.view_of())
+    w.key("file_errors", false)
+    if rep.file_errors.is_empty() {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        for i in 0..rep.file_errors.len() {
+            let fe = rep.file_errors[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("root", true); w.str_val(fe.root)
+            w.key("file", false); w.str_val(fe.file)
+            w.key("code", false); w.str_val(fe.code)
+            w.key("detail", false); w.str_val(fe.detail)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.newline()
+    let rendered = w.into_str()
+    if budget.max_bytes > 0 && rendered.len() > budget.max_bytes {
+        return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)")
+    }
+    .Ok(move rendered)
+}
+
+/// Formats `ScanReport` as a concise human-readable summary.
+pub fn format_scan_text(rep: ScanReport) -> str {
+    let out = std.text.with_capacity(512 + rep.markers.len() * 96)
+    let status = if rep.ok { "OK" } else { "DRIFT" }
+    out.push("bpoly scan [${status}]: files=${rep.files_scanned} tagged=${rep.markers.len()} current=${rep.current_count} upgrade_due=${rep.upgrade_due_count} untagged=${rep.untagged.len()} unregistered=${rep.unregistered.len()} orphaned=${rep.orphaned_registry.len()} file_errors=${rep.file_errors.len()}\n")
+    for rt in rep.roots {
+        out.push("  root: ${rt.path} (toolchain=${rt.toolchain}, files=${rt.files_scanned})\n")
+    }
+    if rep.registry_path is .Some(rp) {
+        out.push("  registry: ${rp} (registered_tags=${rep.registered_tags_count})\n")
+    }
+    for m in rep.markers {
+        let reg_note = if m.registered { "" } else { " [unregistered]" }
+        out.push("  [${m.status}] ${m.file}:${m.line} (${m.version}): ${m.tag}${reg_note}\n")
+    }
+    for u in rep.untagged {
+        out.push("  [${u.reason}] ${u.file}:${u.line}: ${u.comment}\n")
+    }
+    if !rep.unregistered.is_empty() {
+        out.push("  unregistered tags: ${std.text.join(rep.unregistered, ", ")}\n")
+    }
+    if !rep.orphaned_registry.is_empty() {
+        out.push("  orphaned registry tags (ready to retire): ${std.text.join(rep.orphaned_registry, ", ")}\n")
+    }
+    for fe in rep.file_errors {
+        out.push("  [${fe.code}] ${fe.file}: ${fe.detail}\n")
+    }
+    out
+}

@@ -12,7 +12,10 @@ priv enum Subcmd {
 
 priv struct CliConfig {
     priv cmd: Subcmd,
-    priv input: Option<str>,
+    priv inputs: Vec<str>,
+    priv dir: Option<str>,
+    priv recent: u64,
+    priv recent_set: bool,
     priv field: Option<str>,
     priv grep: Option<str>,
     priv sample: u64,
@@ -30,10 +33,12 @@ priv fn help_text() -> str {
         .concat("  bjsonl schema <FILE|-> [--sample N] [--strict] [--json]\n")
         .concat("  bjsonl top <FILE|-> --field <KEY> [--top N] [--strict] [--json]\n")
         .concat("  bjsonl slice <FILE|-> [--from N] [--lines N] [--grep STR] [--strict] [--json]\n")
-        .concat("  bjsonl audit <FILE|-> [--top N] [--strict] [--json]\n\n")
+        .concat("  bjsonl audit [FILE|...] [--dir DIR] [--recent N] [--top N] [--strict] [--json]\n\n")
         .concat("ALIASES:\n")
         .concat("  info, inspect   Aliases for 'schema'\n\n")
         .concat("OPTIONS:\n")
+        .concat("  --dir DIR       Discover transcripts under DIR (AGY brain or flat JSONL)\n")
+        .concat("  --recent N      Newest N transcripts for 'audit --dir' (default: 25, 0 = all)\n")
         .concat("  --field KEY     Field name or dot-path for 'top'\n")
         .concat("  --top N         Maximum histogram rows (default: 20)\n")
         .concat("  --sample N      Stop schema inference after N valid records\n")
@@ -48,6 +53,14 @@ priv fn help_text() -> str {
         .concat("  -h, --help      Show this help message\n")
 }
 
+priv fn help_config() -> CliConfig {
+    CliConfig {
+        cmd: .Help, inputs: [], dir: .None, recent: DEFAULT_AUDIT_RECENT, recent_set: false,
+        field: .None, grep: .None, sample: 0, top_n: 20, from_line: 1, strict: false,
+        as_json: false, budget: bcore.OutputBudget.default(),
+    }
+}
+
 priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
     if args.is_empty() {
         fail bcore.FlagError { msg: "missing subcommand (expected schema, top, slice, or audit)" }
@@ -56,6 +69,9 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
     let cmd: Subcmd = .Schema
     let cmd_set = false
     let pos: Vec<str> = []
+    let dir: Option<str> = .None
+    let recent: u64 = DEFAULT_AUDIT_RECENT
+    let recent_set = false
     let field: Option<str> = .None
     let grep: Option<str> = .None
     let sample: u64 = 0
@@ -70,15 +86,16 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
             .Flag { name, inline } => {
                 if name == "-h" || name == "--help" {
                     bcore.reject_flag_value(name, inline)?
-                    return CliConfig {
-                        cmd: .Help, input: .None, field: .None, grep: .None,
-                        sample: 0, top_n: 20, from_line: 1, strict: false,
-                        as_json: false, budget: bcore.OutputBudget.default(),
-                    }
+                    return help_config()
                 } else if name == "--json" {
                     as_json = bcore.parse_bool_flag("--json", move inline)?
                 } else if name == "--strict" {
                     strict = bcore.parse_bool_flag("--strict", move inline)?
+                } else if name == "--dir" {
+                    dir = .Some(cur.take_value("--dir", move inline)?)
+                } else if name == "--recent" {
+                    recent = cur.take_u64("--recent", move inline)?
+                    recent_set = true
                 } else if name == "--field" {
                     field = .Some(cur.take_value("--field", move inline)?)
                 } else if name == "--grep" {
@@ -98,11 +115,7 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
             .Pos { value, after_dd } => {
                 if !after_dd && !cmd_set && pos.is_empty() {
                     if value == "help" {
-                        return CliConfig {
-                            cmd: .Help, input: .None, field: .None, grep: .None,
-                            sample: 0, top_n: 20, from_line: 1, strict: false,
-                            as_json: false, budget: bcore.OutputBudget.default(),
-                        }
+                        return help_config()
                     } else if value == "schema" || value == "info" || value == "inspect" {
                         cmd = .Schema; cmd_set = true; continue
                     } else if value == "top" {
@@ -123,10 +136,14 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
     if !cmd_set {
         fail bcore.FlagError { msg: "missing subcommand (expected schema, top, slice, or audit)" }
     }
-    if pos.len() > 1 {
-        fail bcore.FlagError { msg: "unexpected extra argument '${pos[1]}'" }
+    if !(cmd is .Audit) {
+        if pos.len() > 1 {
+            fail bcore.FlagError { msg: "unexpected extra argument '${pos[1]}'" }
+        }
+        if dir.is_some() || recent_set {
+            fail bcore.FlagError { msg: "--dir and --recent are only supported by 'audit'" }
+        }
     }
-    let input: Option<str> = if pos.len() == 1 { .Some(pos[0].clone()) } else { .None }
     if cmd is .Top {
         let valid_field = match field {
             .Some(f) => !f.is_empty(),
@@ -137,7 +154,8 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
         }
     }
     CliConfig {
-        cmd, input, field, grep, sample, top_n, from_line, strict, as_json, budget,
+        cmd, inputs: move pos, dir, recent, recent_set, field, grep, sample, top_n,
+        from_line, strict, as_json, budget,
     }
 }
 
@@ -210,20 +228,21 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         e => return bio.emit_cli_error("bjsonl", cfg.as_json, "io_error", bseed.format_random_error(e), .None, 1u8),
     }
 
+    let single_input: Option<str> = if cfg.inputs.len() == 1 { .Some(cfg.inputs[0].clone()) } else { .None }
     match cfg.cmd {
         .Schema => {
             let acc = SchemaAcc.new(sip_key, cfg.sample)
-            let scan_res = try scan_input_lines(cfg.input.clone(), { ln, raw =>
+            let scan_res = try scan_input_lines(single_input.clone(), { ln, raw =>
                 acc.feed_line(ln, raw, cfg.strict)?
             })
             if scan_res is .Err(e) {
-                return emit_scan_error(e, cfg.input, cfg.as_json)
+                return emit_scan_error(e, single_input, cfg.as_json)
             }
             let report = acc.finish(cfg.budget.lines)
             if cfg.as_json {
                 match format_schema_json(report, cfg.budget) {
                     .Ok(s) => emit_output(s, true, cfg.budget),
-                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, cfg.input, 2u8),
+                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, single_input, 2u8),
                 }
             } else {
                 emit_output(format_schema_text(report), false, cfg.budget)
@@ -232,18 +251,18 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         .Top => {
             let field = cfg.field ?? ""
             let acc = TopAcc.new(sip_key, field)
-            let scan_res = try scan_input_lines(cfg.input.clone(), { ln, raw =>
+            let scan_res = try scan_input_lines(single_input.clone(), { ln, raw =>
                 acc.feed_line(ln, raw, cfg.strict)?
                 true
             })
             if scan_res is .Err(e) {
-                return emit_scan_error(e, cfg.input, cfg.as_json)
+                return emit_scan_error(e, single_input, cfg.as_json)
             }
             let report = acc.finish(cfg.top_n)
             if cfg.as_json {
                 match format_top_json(report, cfg.budget) {
                     .Ok(s) => emit_output(s, true, cfg.budget),
-                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, cfg.input, 2u8),
+                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, single_input, 2u8),
                 }
             } else {
                 emit_output(format_top_text(report), false, cfg.budget)
@@ -251,17 +270,17 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         },
         .Slice => {
             let acc = SliceAcc.new(cfg.from_line, cfg.budget.lines, cfg.grep)
-            let scan_res = try scan_input_lines(cfg.input.clone(), { ln, raw =>
+            let scan_res = try scan_input_lines(single_input.clone(), { ln, raw =>
                 acc.feed_line(ln, raw, cfg.strict)?
             })
             if scan_res is .Err(e) {
-                return emit_scan_error(e, cfg.input, cfg.as_json)
+                return emit_scan_error(e, single_input, cfg.as_json)
             }
             let report = acc.finish()
             if cfg.as_json {
                 match format_slice_json(report, cfg.budget) {
                     .Ok(s) => emit_output(s, true, cfg.budget),
-                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, cfg.input, 2u8),
+                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, single_input, 2u8),
                 }
             } else {
                 emit_output(format_slice_text(report), false, cfg.budget)
@@ -269,18 +288,50 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         },
         .Audit => {
             let acc = AuditAcc.new(sip_key)
-            let scan_res = try scan_input_lines(cfg.input.clone(), { ln, raw =>
-                acc.feed_line(ln, raw, cfg.strict)?
-                true
-            })
-            if scan_res is .Err(e) {
-                return emit_scan_error(e, cfg.input, cfg.as_json)
+            let targets: Vec<str> = []
+            for i in 0..cfg.inputs.len() {
+                targets.push(cfg.inputs[i].clone())
+            }
+            if cfg.dir is .Some(d) {
+                let disc = try discover_audit_files(d, cfg.recent)
+                match disc {
+                    .Ok(paths) => {
+                        for i in 0..paths.len() {
+                            targets.push(paths[i].clone())
+                        }
+                    },
+                    .Err(e) => return emit_scan_error(e, .Some(d.clone()), cfg.as_json),
+                }
+            }
+            if targets.is_empty() && cfg.dir.is_none() {
+                acc.begin_file()
+                let scan_res = try scan_input_lines(.None, { ln, raw =>
+                    acc.feed_line(ln, raw, cfg.strict)?
+                    true
+                })
+                if scan_res is .Err(e) {
+                    return emit_scan_error(e, .None, cfg.as_json)
+                }
+                acc.end_file()
+            } else {
+                for i in 0..targets.len() {
+                    let p = targets[i].clone()
+                    acc.begin_file()
+                    let scan_res = try scan_input_lines(.Some(p.clone()), { ln, raw =>
+                        acc.feed_line(ln, raw, cfg.strict)?
+                        true
+                    })
+                    if scan_res is .Err(e) {
+                        return emit_scan_error(e, .Some(p), cfg.as_json)
+                    }
+                    acc.end_file()
+                }
             }
             let report = acc.finish(cfg.top_n)
             if cfg.as_json {
                 match format_audit_json(report, cfg.budget) {
                     .Ok(s) => emit_output(s, true, cfg.budget),
-                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, cfg.input, 2u8),
+                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, single_input, 2u8),
                 }
             } else {
                 emit_output(format_audit_text(report), false, cfg.budget)

@@ -1,0 +1,247 @@
+/// Native pure-Blood workspace capability, zero-FFI, and `.Git` publishability auditor (`bpoly caps`).
+namespace bpoly
+
+/// Complete sorted report emitted by `bpoly caps`.
+@derive(Eq, Show)
+pub struct CapsReport {
+    pub ok: bool
+    pub workspace_root: str
+    pub max_caps: Option<Vec<str>>
+    pub workspaces: Vec<WorkspaceManifest>
+    pub packages: Vec<PackageManifest>
+    pub lib_packages_count: u64
+    pub lib_files_scanned: u64
+    pub violations: Vec<CapViolation>
+}
+
+priv struct ProbeJob {
+    priv abs_path: str
+    priv rel_path: str
+    priv package_name: str
+}
+
+priv fn cmp_violations(a: CapViolation, b: CapViolation) -> Ordering {
+    let c1 = std.text.cmp(a.file, b.file)
+    if !(c1 is .Equal) { return c1 }
+    if a.line < b.line { return .Less }
+    if a.line > b.line { return .Greater }
+    let c2 = std.text.cmp(a.code, b.code)
+    if !(c2 is .Equal) { return c2 }
+    std.text.cmp(a.detail, b.detail)
+}
+
+priv fn package_dir_of(manifest_rel: str) -> str {
+    if manifest_rel == "package.blood" {
+        return ""
+    }
+    let suffix = "/package.blood"
+    if manifest_rel.ends_with(suffix) {
+        return manifest_rel[0..(manifest_rel.len() - suffix.len())].clone()
+    }
+    ""
+}
+
+priv fn find_owning_lib_package(file_rel: str, lib_dirs: [(str, str)]) -> Option<str> {
+    let best_len: u64 = 0
+    let best_name: Option<str> = .None
+    for pair in lib_dirs {
+        let dir = pair.0
+        if dir.is_empty() {
+            if best_name.is_none() {
+                best_name = .Some(pair.1.clone())
+            }
+        } else if file_rel.starts_with("${dir}/") && dir.len() >= best_len {
+            best_len = dir.len()
+            best_name = .Some(pair.1.clone())
+        }
+    }
+    best_name
+}
+
+priv fn push_read_violation(
+    mut violations: Vec<CapViolation>,
+    rel: str,
+    pkg: str,
+    res: ReadTextResult,
+) {
+    match res {
+        .Ok { .. } => (),
+        .Oversized { size, limit } => {
+            violations.push(CapViolation {
+                code: "oversized_file",
+                file: rel.clone(),
+                line: 1,
+                package_name: pkg.clone(),
+                detail: "file size ${size} exceeds ${limit} byte limit",
+            })
+        },
+        .Unreadable { detail } => {
+            violations.push(CapViolation {
+                code: "unreadable_file",
+                file: rel.clone(),
+                line: 1,
+                package_name: pkg.clone(),
+                detail: detail.clone(),
+            })
+        },
+    }
+}
+
+/// Runs the native pure-Blood workspace capability audit with an explicit per-file byte limit.
+pub fn run_caps_with_limit(
+    workspace_root: str,
+    max_caps: Option<Vec<str>>,
+    max_file_bytes: u64,
+) -> CapsReport needs { std.sys.Fs, std.tasks.Tasks } fails { BpolyError } {
+    let ws_res = ensure_dir_resolved(workspace_root)?
+    let walked = walk_tree_checked(ws_res)
+
+    let workspaces: Vec<WorkspaceManifest> = []
+    let packages: Vec<PackageManifest> = []
+    let lib_blood_files: Vec<(str, str)> = []
+    let violations: Vec<CapViolation> = []
+
+    for we in walked.errors {
+        violations.push(CapViolation {
+            code: we.code.clone(),
+            file: we.path.clone(),
+            line: 1,
+            package_name: "",
+            detail: we.detail.clone(),
+        })
+    }
+
+    for abs_p in walked.files {
+        let rel = bwalk.rel_display(abs_p, ws_res)
+        if rel == "workspace.blood" || rel.ends_with("/workspace.blood") {
+            let r = read_text_checked(abs_p, max_file_bytes)
+            if r is .Ok { text } {
+                workspaces.push(parse_workspace_manifest(rel, text))
+            } else {
+                push_read_violation(mut violations, rel, "", r)
+            }
+        } else if rel == "package.blood" || rel.ends_with("/package.blood") {
+            let r = read_text_checked(abs_p, max_file_bytes)
+            if r is .Ok { text } {
+                packages.push(parse_package_manifest(rel, text))
+            } else {
+                push_read_violation(mut violations, rel, "", r)
+            }
+        } else if rel.ends_with(".blood") && is_library_manifest_path(rel) {
+            lib_blood_files.push((abs_p.clone(), move rel))
+        }
+    }
+
+    workspaces.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
+    packages.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
+
+    let lock_caps: Map<str, Vec<str>> = Map.new()
+    let lock_path = std.path.join(ws_res, "package.lock")
+    if bwalk.path_exists_safe(lock_path) {
+        let lr = read_text_checked(lock_path, max_file_bytes)
+        if lr is .Ok { text } {
+            lock_caps = parse_lock_caps(text)
+        } else {
+            push_read_violation(mut violations, "package.lock", "", lr)
+        }
+    }
+
+    let ws_caps: Map<str, Vec<str>> = Map.new()
+    let lib_dirs: Vec<(str, str)> = []
+    let lib_packages_count: u64 = 0
+    for pm in packages {
+        if !pm.name.is_empty() && pm.has_caps {
+            ws_caps.insert(pm.name.clone(), pm.caps.clone())
+        }
+        if pm.is_lib {
+            lib_packages_count += 1
+            let pdir = package_dir_of(pm.rel_path)
+            let pname = if pm.name.is_empty() { pm.rel_path.clone() } else { pm.name.clone() }
+            lib_dirs.push((move pdir, move pname))
+        }
+    }
+
+    for ws in workspaces {
+        if ws.parse_error is .Some(err) {
+            violations.push(CapViolation {
+                code: "workspace_syntax",
+                file: ws.rel_path.clone(),
+                line: 1,
+                package_name: "",
+                detail: err.clone(),
+            })
+        } else if !ws.grants.is_empty() {
+            violations.push(CapViolation {
+                code: "workspace_nonzero_grants",
+                file: ws.rel_path.clone(),
+                line: 1,
+                package_name: "",
+                detail: "workspace declares non-empty grants: [.${std.text.join(ws.grants, ", .")}]",
+            })
+        }
+    }
+
+    for pm in packages {
+        audit_package_rules(pm, ws_caps, lock_caps, max_caps, mut violations)
+    }
+
+    let probe_jobs: Vec<ProbeJob> = Vec.with_capacity(lib_blood_files.len())
+    for pair in lib_blood_files {
+        let owner = find_owning_lib_package(pair.1, lib_dirs.view_of()) ?? ""
+        probe_jobs.push(ProbeJob {
+            abs_path: pair.0.clone(),
+            rel_path: pair.1.clone(),
+            package_name: move owner,
+        })
+    }
+
+    let ranges = make_chunks(probe_jobs.len(), 4u64)
+    let probe_chunks: Vec<Vec<CapViolation>> = std.tasks.par_map(ranges.view_of(), { r =>
+        let local: Vec<CapViolation> = []
+        for i in r.lo..r.hi {
+            let jb = probe_jobs[i]
+            let rr = read_text_checked(jb.abs_path, max_file_bytes)
+            if rr is .Ok { text } {
+                let hits = scan_ambient_os_probes(text)
+                for h in hits {
+                    local.push(CapViolation {
+                        code: "lib_ambient_os_probe",
+                        file: jb.rel_path.clone(),
+                        line: h.0,
+                        package_name: jb.package_name.clone(),
+                        detail: "ambient OS probe '${h.1}' in library source breaks .Git service_wiring",
+                    })
+                }
+            } else {
+                push_read_violation(mut local, jb.rel_path, jb.package_name, rr)
+            }
+        }
+        local
+    })
+    for ch in probe_chunks {
+        for v in ch {
+            violations.push(v.clone())
+        }
+    }
+
+    violations.sort_by { a, b => cmp_violations(a, b) }
+    let ok = violations.is_empty()
+    CapsReport {
+        ok,
+        workspace_root: ws_res,
+        max_caps: max_caps.clone(),
+        workspaces: move workspaces,
+        packages: move packages,
+        lib_packages_count,
+        lib_files_scanned: probe_jobs.len(),
+        violations: move violations,
+    }
+}
+
+/// Runs the native pure-Blood workspace capability, zero-FFI, and `.Git` publishability audit.
+pub fn run_caps(
+    workspace_root: str,
+    max_caps: Option<Vec<str>>,
+) -> CapsReport needs { std.sys.Fs, std.tasks.Tasks } fails { BpolyError } {
+    run_caps_with_limit(workspace_root, max_caps, MAX_BLOOD_FILE_BYTES)?
+}

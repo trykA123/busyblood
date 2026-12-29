@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# End-to-end regression test proving all 8 busyblood libraries (bcore, bjson, bsched, bseed, bio, blex, bwalk, btest)
+# End-to-end regression test proving all 13 busyblood libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bnet, btest)
 # lock, type-check, lint (0 findings), and pass tests when imported as external `.Git` dependencies.
 #
 # Usage:
@@ -63,21 +63,26 @@ CONSUMER="$TMP_WORK/consumer"
 mkdir -p "$CONSUMER"
 
 cat > "$CONSUMER/package.blood" <<EOF
-/// Standalone external .Git consumer regression package for all 8 busyblood libraries.
+/// Standalone external .Git consumer regression package for all 13 busyblood libraries.
 Package {
     name: "consumer"
     src: "."
     entry: "consumer.main"
-    caps: [.Env, .Fs, .Stdio, .Random]
-    test_caps: [.Env, .Fs, .Stdio, .Random]
+    caps: [.Env, .Fs, .Stdio, .Random, .Scheduler]
+    test_caps: [.Env, .Fs, .Stdio, .Random, .Scheduler]
     deps: [
         Dep { name: "bcore", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bcore" }, caps: [] }
         Dep { name: "bjson", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bjson" }, caps: [] }
+        Dep { name: "bcrypto", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bcrypto" }, caps: [] }
+        Dep { name: "bstats", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bstats" }, caps: [] }
         Dep { name: "bsched", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bsched" }, caps: [] }
         Dep { name: "bseed", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bseed" }, caps: [.Random] }
         Dep { name: "bio", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bio" }, caps: [.Fs, .Stdio] }
         Dep { name: "blex", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/blex" }, caps: [] }
         Dep { name: "bwalk", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bwalk" }, caps: [.Fs] }
+        Dep { name: "basync", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/basync" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "bmotion", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bmotion" }, caps: [] }
+        Dep { name: "bnet", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bnet" }, caps: [] }
     ]
     test_deps: [
         Dep { name: "btest", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/btest" }, caps: [] }
@@ -86,26 +91,46 @@ Package {
 EOF
 
 cat > "$CONSUMER/main.blood" <<'EOF'
-/// External consumer exercising bcore, bjson, bsched, bseed, bio, blex, and bwalk via .Git dependencies.
+/// External consumer exercising bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, and bnet via .Git dependencies.
 namespace consumer
 
-/// Verifies version formatting, JSON error encoding, bsched, bseed, blex, bwalk, and stdout writing.
+/// Verifies version formatting, JSON strict/canonical encoding, bcrypto, bstats, bsched, bseed, blex, bwalk, basync, bmotion, bnet, and stdout writing.
 pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live } {
         let arch = bcore.cpu_arch_name(std.os.host_arch_raw())
         let ver = bcore.format_version_json("consumer", bcore.TOOLKIT_VERSION, arch)
         let err_line = bjson.encode_error("sample")
+        let strict_res = try {
+            let parsed = bjson.parse_strict("{\"b\":1e16,\"a\":-0.0}", bjson.ParseLimits.default())?
+            bjson.emit_canonical(parsed)?
+        }
+        let strict_ok = strict_res == .Ok("{\"a\":-0.0,\"b\":1e+16}")
+        let crypto_ok = bcrypto.sha256_text("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
+            bcrypto.ct_eq(bcrypto.sha256_bytes("abc"), bcrypto.sha256_bytes("abc"))
+        let stats_ok = bstats.clopper_pearson_upper(0u64, 10_000u64, 1e-4) > 0.0009
         let cmd_argv: Vec<str> = ["cargo", "build", "--release"]
         let bkt = bsched.classify_command(cmd_argv.view_of())
         let nbnc = blex.count_rust_prod_nbnc("fn a() {}\n#[cfg(test)]\nmod t { fn b() {} }\n")
         let lang_ok = bwalk.language_for_path("src/lib.rs", true) == .Some("rust")
+        let n = basync.Notify.new()
+        n.notify_one()
+        let async_ok = n.try_consume()
+        basync.Notify.close(move n)
+        let spring_ok = bmotion.liquid_spring_step(bmotion.LiquidSpringInput {
+            pos: 100.0, vel: 0.0, target: 100.0, start: 0.0,
+            k: bmotion.PRESET_POURED.k, c: bmotion.PRESET_POURED.c,
+            dt: 0.016, max_overshoot_permille: bmotion.LIQUID_DEFAULT_OVERSHOOT_PERMILLE,
+        }).settled
+        let net_ok = bnet.is_public_hostname("example.com") &&
+            bnet.is_public_ipv4(1, 1, 1, 1) &&
+            !bnet.is_public_ipv4(127, 0, 0, 1)
         let key_ok = try {
             let _ = bseed.random_sip_key()?
             true
         } catch {
             std.os.Errno { .. } => false,
         }
-        if !key_ok || err_line.is_empty() || !(bkt is .Heavy) || nbnc != 1 || !lang_ok {
+        if !key_ok || err_line.is_empty() || !strict_ok || !crypto_ok || !stats_ok || !(bkt is .Heavy) || nbnc != 1 || !lang_ok || !async_ok || !spring_ok || !net_ok {
             return 1u8
         }
         bio.write_stdout("consumer", ver)
@@ -114,13 +139,39 @@ pub fn main() -> u8 {
 EOF
 
 cat > "$CONSUMER/consumer_tests.blood" <<'EOF'
-/// Integration tests exercising all 8 .Git-imported libraries (bcore, bjson, bsched, bseed, bio, blex, bwalk, btest).
+/// Integration tests exercising all 13 .Git-imported libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bnet, btest).
 namespace consumer
 
-test "external .Git imports work across bcore, bjson, bsched, bseed, bio, blex, bwalk, and btest" {
+test "external .Git imports work across all 13 busyblood libraries" {
     assert bcore.cpu_arch_name(.Some(.X86_64)) == "x86_64"
     assert bcore.cpu_arch_name(.Some(.Aarch64)) == "aarch64"
     assert bcore.cpu_arch_name(.None) == "unknown"
+
+    // bcrypto SHA-256, HMAC-SHA256, ct_eq, and Xoshiro256StarStar
+    assert bcrypto.sha256_text("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert bcrypto.hmac_sha256_hex("Jefe", "what do ya want for nothing?") ==
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    assert bcrypto.ct_eq("same", "same") && !bcrypto.ct_eq("same", "diff")
+    let xo = bcrypto.Xoshiro256StarStar.from_seed(77u64)
+    assert xo.next_u64() == 0x7075f9263cea6413u64
+
+    // bstats beta, bootstrap, sign-flip, and Holm-Bonferroni
+    assert bstats.clopper_pearson_upper(0u64, 10_000u64, 1e-4).to_bits() == 0x3f4e2aa2f45d9c32u64
+    let deltas: [f64; 8] = [0.25, -0.05, 0.4, 0.1, 0.3, 0.15, -0.1, 0.5]
+    let boot = bstats.task_cluster_paired_bootstrap(deltas, 1000u64, 0.05, 77u64)?
+    assert boot.lcb.to_bits() == 0x3fb3333333333333u64
+    let sf = bstats.exact_sign_flip_p_value(deltas, 7u64, 1000u64)?
+    assert sf > 0.0 && sf <= 1.0
+    let hb = bstats.holm_bonferroni_stepdown([0.04, 0.01, 0.02, 0.03], 0.05)?
+    assert !hb[0] && hb[1] && !hb[2] && !hb[3]
+
+    // bjson strict RFC 8259 parser + canonical emitter + SHA-256 interop
+    let parsed = bjson.parse_strict("{\"z\":1e15,\"a\":1000000000000000.25,\"u\":\"\u{00e9}\u{1f600}\"}", bjson.ParseLimits.default())?
+    let canon = bjson.emit_canonical(parsed)?
+    assert canon == "{\"a\":1000000000000000.2,\"u\":\"\\u00e9\\ud83d\\ude00\",\"z\":1000000000000000.0}"
+    assert bcrypto.is_valid_sha256_hex(bcrypto.sha256_text(canon))
+    assert (try bjson.parse_strict("{\"k\":1,\"k\":2}", bjson.ParseLimits.default())) ==
+        .Err(bjson.StrictJsonError.DuplicateKey { key: "k" })
 
     let psi = bsched.parse_psi_memory("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")?
     let mem = bsched.parse_meminfo("MemTotal: 32000000 kB\nMemAvailable: 16000000 kB\nSwapTotal: 16000000 kB\nSwapFree: 12000000 kB\n")?
@@ -136,6 +187,23 @@ test "external .Git imports work across bcore, bjson, bsched, bseed, bio, blex, 
     assert bwalk.language_for_path("main.blood", true) == .Some("blood")
     assert bwalk.is_test_path("tests/unit.rs")
     assert bwalk.glob_match("src/app.rs", "src/*.rs")
+
+    let st_m = bmotion.spring_state_with_preset(0.0, 50.0, bmotion.PRESET_LEADING)
+    assert !bmotion.reduced_motion_snap(mut st_m)
+    assert st_m.x == 50.0 && st_m.v == 0.0
+    let gb = bmotion.gooey_bridge(bmotion.GooeyBridgeInput {
+        ax: 0.0, ay: 0.0, aw: 20.0, ah: 20.0,
+        bx: 30.0, by: 0.0, bw: 20.0, bh: 20.0,
+        reach: 20.0,
+    })
+    assert gb.active && gb.strength_permille == 250
+
+    assert bnet.is_public_hostname("example.com")
+    assert !bnet.is_public_hostname("router.local")
+    assert bnet.is_public_ipv4(93, 184, 216, 34)
+    assert !bnet.is_public_ipv4(169, 254, 169, 254)
+    assert bnet.validate_raster_magic("<svg/>") == .None
+    assert bnet.extract_head_icon_href("<head><link rel=\"icon\" href=\"/f.png\"></head>") == .Some("/f.png")
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/r/src")?
@@ -161,6 +229,44 @@ test "external .Git imports work across bcore, bjson, bsched, bseed, bio, blex, 
     dm.insert("k", 7u64)
     assert dm.get_cloned_str("k") == .Some(7u64)
 
+    let (otx, orx) = basync.oneshot<u64>()
+    assert otx.send(123u64) == .Ok(())
+    assert orx.try_recv() == .Ok(123u64)
+    basync.OneshotRx.close(move orx)
+
+    let (wtx, wrx) = basync.watch<u64>(1u64)
+    assert wtx.send(2u64) == 1u64
+    assert wrx.borrow_and_update() == 2u64
+    basync.WatchRx.close(move wrx)
+    basync.WatchTx.close(move wtx)
+
+    let (btx, brx) = basync.broadcast<u64>(2u64)
+    let _ = btx.send(10u64)
+    let _ = btx.send(20u64)
+    let _ = btx.send(30u64)
+    assert brx.try_recv() == .Err(basync.BroadcastError.Lagged { skipped: 1u64 })
+    assert brx.try_recv() == .Ok(20u64)
+    basync.BroadcastRx.close(move brx)
+    basync.BroadcastTx.close(move btx)
+
+    let rw = basync.RwLock.new<u64>(5u64)
+    rw.with_write { mut v => v = 9u64 }
+    assert rw.with_read { v => v } == 9u64
+    basync.RwLock.close(move rw)
+
+    let cell = basync.OnceCell.new<u64>()
+    assert cell.get_or_init() { 42u64 } == 42u64
+    basync.OnceCell.close(move cell)
+
+    provide { std.sys.Poll.Test } {
+        let r = basync.Reactor.open(8u64)?
+        defer { let _ = try basync.Reactor.close(move r) }
+        let th = r.schedule_at(50u64)
+        let evs: Vec<basync.ReactorEvent> = Vec.new()
+        assert r.poll_once(50u64, .Some(0u64), mut evs)? == 1u64
+        assert evs[0] == basync.ReactorEvent.TimerFired { handle: th }
+    }
+
     provide { std.sys.Random.Live, std.sys.Stdio.Capture } {
         let key = bseed.random_sip_key()?
         let sm: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
@@ -178,7 +284,7 @@ echo "test-git-libs: repo=$REPO rev=$REV"
 (
     cd "$CONSUMER"
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/consumer" blood pkg lock
-    for dep in bcore bjson bsched bseed bio blex bwalk btest; do
+    for dep in bcore bjson bcrypto bstats bsched bseed bio blex bwalk basync bmotion bnet btest; do
         if ! grep -Fq "name: \"$dep\"" package.lock; then
             echo "FAIL [test-git-libs]: package.lock missing locked dep '$dep'" >&2
             exit 1
@@ -252,4 +358,44 @@ EOF
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bio-only" blood check
 )
 
-echo "test-git-libs: PASS (8/8 .Git deps + standalone bio transitive lock, check, lint=0, and test)"
+# Also verify standalone transitive resolution when importing only bstats via .Git
+BSTATS_ONLY="$TMP_WORK/bstats-only"
+mkdir -p "$BSTATS_ONLY"
+
+cat > "$BSTATS_ONLY/package.blood" <<EOF
+/// Transitive .Git consumer importing only bstats (must lock bcrypto automatically).
+Package {
+    name: "bstats_only"
+    src: "."
+    entry: "bstats_only.main"
+    caps: []
+    deps: [
+        Dep { name: "bstats", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bstats" }, caps: [] }
+    ]
+}
+EOF
+
+cat > "$BSTATS_ONLY/main.blood" <<'EOF'
+/// Verifies bstats works standalone via .Git without an explicit bcrypto dep.
+namespace bstats_only
+
+/// Runs clopper_pearson_upper using only a direct bstats .Git dependency.
+pub fn main() -> u8 {
+    let cp = bstats.clopper_pearson_upper(0u64, 10_000u64, 1e-4)
+    if cp > 0.0009 && cp < 0.001 { 0u8 } else { 1u8 }
+}
+EOF
+
+(
+    cd "$BSTATS_ONLY"
+    BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bstats-only" blood pkg lock
+    for dep in bstats bcrypto; do
+        if ! grep -Fq "name: \"$dep\"" package.lock; then
+            echo "FAIL [test-git-libs]: bstats-only package.lock missing transitive dep '$dep'" >&2
+            exit 1
+        fi
+    done
+    BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bstats-only" blood check
+)
+
+echo "test-git-libs: PASS (13/13 .Git deps + standalone bio & bstats transitive lock, check, lint=0, and test)"

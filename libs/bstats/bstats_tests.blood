@@ -1,0 +1,205 @@
+/// Golden numerical parity tests for `libs/bstats` against Rust `rsi-core` (`stats_beta.rs`, `bootstrap.rs`).
+namespace bstats
+
+priv fn naive_exact_sign_flip(task_deltas: [f64]) -> f64 {
+    let n = task_deltas.len()
+    let n_f = n.to_f64()
+    let sum0 = 0.0
+    for i in 0..n {
+        sum0 += task_deltas[i]
+    }
+    let obs_mean = normalize_zero(sum0 / n_f)
+    let threshold = obs_mean - SIGN_FLIP_EPS
+    let total = 1u64 << n
+    let extreme: u64 = 0u64
+    for mask in 0..total {
+        let s = 0.0
+        for idx in 0..n {
+            if ((mask >> idx) & 1u64) == 1u64 {
+                s += task_deltas[idx]
+            } else {
+                s -= task_deltas[idx]
+            }
+        }
+        if (s / n_f) >= threshold {
+            extreme += 1u64
+        }
+    }
+    extreme.to_f64() / total.to_f64()
+}
+
+test "ln_gamma and regularized_incomplete_beta match analytic identities" {
+    assert (ln_gamma(1.0) - 0.0).abs() < 1e-13
+    assert (ln_gamma(5.0) - 24.0f64.ln()).abs() < 1e-12
+    assert (ln_gamma(0.5) - std.f64.PI.sqrt().ln()).abs() < 1e-13
+
+    assert (regularized_incomplete_beta(0.5, 1.0, 1.0) - 0.5).abs() < 1e-13
+    let x = 0.25
+    let expected_1_7 = 1.0 - (1.0 - x).pow(7.0)
+    assert (regularized_incomplete_beta(x, 1.0, 7.0) - expected_1_7).abs() < 1e-13
+    assert (regularized_incomplete_beta(0.7, 5.0, 1.0) - 0.7f64.pow(5.0)).abs() < 1e-13
+    assert regularized_incomplete_beta(0.0, 2.0, 3.0) == 0.0
+    assert regularized_incomplete_beta(1.0, 2.0, 3.0) == 1.0
+}
+
+test "clopper_pearson_upper matches Rust stats_beta.rs golden bounds and edge cases" {
+    assert clopper_pearson_upper(10u64, 10u64, 1e-4) == 1.0
+    assert clopper_pearson_upper(0u64, 0u64, 1e-4) == 1.0
+    assert clopper_pearson_upper(0u64, 10u64, 0.0) == 1.0
+    assert clopper_pearson_upper(0u64, 10u64, 1.0) == 0.0
+
+    let cp0 = clopper_pearson_upper(0u64, 10_000u64, 1e-4)
+    assert cp0.to_bits() == 0x3f4e2aa2f45d9c32u64
+
+    let cp500 = clopper_pearson_upper(500u64, 10_000u64, 1e-4)
+    assert cp500.to_bits() == 0x3fadffc113327e49u64
+
+    let cp_big = clopper_pearson_upper(10_000u64, 200_000u64, 1e-4)
+    assert cp_big.to_bits() == 0x3faa8a503a44b529u64
+
+    let cp_small = clopper_pearson_upper(3u64, 20u64, 0.05)
+    assert (cp_small - 0.34366380431428156).abs() < 1e-15
+}
+
+test "task_cluster_paired_bootstrap matches Rust bootstrap.rs bit-for-bit" {
+    let deltas: [f64; 8] = [0.25, -0.05, 0.4, 0.1, 0.3, 0.15, -0.1, 0.5]
+    let summary = task_cluster_paired_bootstrap(deltas, 1000u64, 0.05, 77u64)?
+    assert summary.mean.to_bits() == 0x3fc8ccccccccccccu64
+    assert summary.lcb.to_bits() == 0x3fb3333333333333u64
+    assert summary.p_value.to_bits() == 0x3f7475a4718cea43u64
+    assert summary.resamples == 1000u64
+    assert summary.task_count == 8u64
+
+    let alias_summary = paired_bootstrap_ci(deltas, 1000u64, 0.05, 77u64)?
+    assert alias_summary.lcb.to_bits() == summary.lcb.to_bits()
+    assert alias_summary.p_value.to_bits() == summary.p_value.to_bits()
+}
+
+test "exact_sign_flip_p_value matches naive enumeration bit-for-bit for N=1,3,4,5,8,10,12 and ties" {
+    let c1: [f64; 1] = [0.0]
+    assert exact_sign_flip_p_value(c1, 7u64, 1000u64)?.to_bits() == naive_exact_sign_flip(c1).to_bits()
+
+    let c3: [f64; 3] = [1.0, 1.0, 1.0]
+    assert exact_sign_flip_p_value(c3, 7u64, 1000u64)?.to_bits() == naive_exact_sign_flip(c3).to_bits()
+
+    let c4: [f64; 4] = [0.0, 1.0, 1.0, 1.0]
+    assert exact_sign_flip_p_value(c4, 7u64, 1000u64)?.to_bits() == naive_exact_sign_flip(c4).to_bits()
+
+    let c5: [f64; 5] = [0.2, -0.2, 0.4, 0.0, 0.2]
+    assert exact_sign_flip_p_value(c5, 7u64, 1000u64)?.to_bits() == naive_exact_sign_flip(c5).to_bits()
+
+    let zeros: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    assert exact_sign_flip_p_value(zeros, 7u64, 1000u64)? == 1.0
+
+    let cancel: [f64; 8] = [1e8, -1e8, 1e-4, 2e-4, -1e-4, 3e-4, 0.0, 1e-4]
+    assert exact_sign_flip_p_value(cancel, 7u64, 1000u64)?.to_bits() == naive_exact_sign_flip(cancel).to_bits()
+
+    let c10: [f64; 10] = [0.1, -0.1, 0.2, 0.3, -0.05, 0.4, 0.0, 0.15, -0.2, 0.25]
+    assert exact_sign_flip_p_value(c10, 7u64, 1000u64)?.to_bits() == naive_exact_sign_flip(c10).to_bits()
+
+    let c12: [f64; 12] = [0.1, -0.05, 0.2, 0.0, 0.15, -0.1, 0.3, 0.05, -0.02, 0.12, 0.08, 0.22]
+    assert exact_sign_flip_p_value(c12, 7u64, 1000u64)?.to_bits() == naive_exact_sign_flip(c12).to_bits()
+}
+
+test "sign_flip_range_count partitioned chunks sum bit-for-bit to full Gray-code count" {
+    let diffs: [f64; 12] = [1e8, -1e8, 1e-4, 2e-4, -1e-4, 3e-4, 0.0, 1e-4, -2e-4, 4e-4, 0.0, 1e-4]
+    let sum0 = 0.0
+    for i in 0..12u64 {
+        sum0 += diffs[i]
+    }
+    let obs = normalize_zero(sum0 / 12.0)
+    let total = 1u64 << 12u64
+    let full = sign_flip_range_count(diffs, 0u64, total, obs)?
+
+    // Partition into 7 uneven chunks spanning GRAY_RESYNC_MASK boundaries
+    let cuts: [u64; 8] = [0u64, 1u64, 17u64, 1024u64, 1025u64, 2050u64, 3500u64, total]
+    let part_sum: u64 = 0u64
+    for c in 0..7u64 {
+        part_sum += sign_flip_range_count(diffs, cuts[c], cuts[c + 1u64], obs)?
+    }
+    assert part_sum == full
+    assert sign_flip_range_count(diffs, 500u64, 500u64, obs)? == 0u64
+}
+
+test "exact_sign_flip_p_value MC path (N=21) matches Rust bootstrap.rs golden value" {
+    let d21: Vec<f64> = Vec.with_capacity(21u64)
+    for i in 0..21u64 {
+        let v = if (i % 5u64) == 0u64 { -0.05 } else { 0.1 + i.to_f64() * 0.01 }
+        d21.push(v)
+    }
+    let p = exact_sign_flip_p_value(d21.view_of(), 999u64, 2000u64)?
+    assert p.to_bits() == 0x3f72d1c4e36c621eu64
+}
+
+test "holm_bonferroni_stepdown enforces step-down ordering, ties, and validation" {
+    let ps: [f64; 4] = [0.04, 0.01, 0.02, 0.03]
+    // Sorted: 0.01 <= 0.05/4 (0.0125) reject; 0.02 > 0.05/3 (0.01667) stop!
+    let r1 = holm_bonferroni_stepdown(ps, 0.05)?
+    assert r1.len() == 4u64
+    assert !r1[0] && r1[1] && !r1[2] && !r1[3]
+
+    let ps2: [f64; 3] = [0.024, 0.01, 0.04]
+    // Sorted: 0.01 <= 0.05/3 (0.0167) reject; 0.024 <= 0.05/2 (0.025) reject; 0.04 <= 0.05/1 reject
+    let r2 = holm_bonferroni_stepdown(ps2, 0.05)?
+    assert r2[0] && r2[1] && r2[2]
+
+    // Validation failures
+    let empty: [f64; 0] = []
+    let empty_err = try holm_bonferroni_stepdown(empty, 0.05)
+    assert empty_err.is_err()
+
+    let bad_p: [f64; 1] = [1.5]
+    let bad_p_err = try holm_bonferroni_stepdown(bad_p, 0.05)
+    assert bad_p_err.is_err()
+
+    let bad_a_err = try holm_bonferroni_stepdown(ps, 1.0)
+    assert bad_a_err.is_err()
+}
+
+test "sign-flip and bootstrap avoid +-Inf/NaN overflow on extreme 1e308 inputs" {
+    // [1e308, -1e308] + 18 zeros: exact p-value MUST be 0.75 (3 of 4 sign patterns >= 0)
+    let big20: [f64; 20] = [
+        1e308, -1e308, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    let p20 = exact_sign_flip_p_value(big20, 7u64, 1000u64)?
+    assert p20 == 0.75
+
+    // Partitioned Gray-code sum across 4 uneven chunks must equal full 2^20 sweep (786432)
+    let total20 = 1u64 << 20u64
+    let full20 = sign_flip_range_count(big20, 0u64, total20, 0.0)?
+    assert full20 == 786_432u64
+    let c0 = sign_flip_range_count(big20, 0u64, 131_073u64, 0.0)?
+    let c1 = sign_flip_range_count(big20, 131_073u64, 524_288u64, 0.0)?
+    let c2 = sign_flip_range_count(big20, 524_288u64, 900_000u64, 0.0)?
+    let c3 = sign_flip_range_count(big20, 900_000u64, total20, 0.0)?
+    assert c0 + c1 + c2 + c3 == full20
+
+    // [1e308, 1e308]: exact p-value MUST be 0.25 and paired bootstrap must stay finite at 1e308
+    let pair_big: [f64; 2] = [1e308, 1e308]
+    assert exact_sign_flip_p_value(pair_big, 7u64, 1000u64)? == 0.25
+    let bsum = task_cluster_paired_bootstrap(pair_big, 200u64, 0.05, 77u64)?
+    assert bsum.mean == 1e308
+    assert bsum.lcb == 1e308
+    assert bsum.p_value == 1.0 / 201.0
+
+    // MC path (N=21) with extreme 1e308 values must remain finite and valid
+    let big21: [f64; 21] = [
+        1e308, 1e308, 1e308, 1e308, 1e308, 1e308, 1e308,
+        1e308, 1e308, 1e308, 1e308, 1e308, 1e308, 1e308,
+        1e308, 1e308, 1e308, 1e308, 1e308, 1e308, 1e308,
+    ]
+    let p21 = exact_sign_flip_p_value(big21, 99u64, 500u64)?
+    assert p21.is_finite() && p21 > 0.0 && p21 <= 1.0
+
+    // Tiny deltas (20 x 1e-160) must NOT scale up and must preserve SIGN_FLIP_EPS = 1e-15 tie tolerance
+    let tiny20: [f64; 20] = [1e-160; 20]
+    assert exact_sign_flip_p_value(tiny20, 7u64, 1000u64)? == 1.0
+
+    // Mixed [1e308, 1e-200] paired bootstrap must neither overflow nor underflow [1e-200, 1e-200] to 0.0
+    let mixed: [f64; 2] = [1e308, 1e-200]
+    let msum = task_cluster_paired_bootstrap(mixed, 200u64, 0.05, 77u64)?
+    assert msum.mean.is_finite() && msum.mean > 0.0
+    assert msum.lcb == 1e-200
+    assert msum.p_value == 1.0 / 201.0
+}

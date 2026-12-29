@@ -1,0 +1,142 @@
+/// Pure Blood 9-term Lanczos `ln_gamma`, modified Lentz regularized incomplete beta `I_x(a, b)`,
+/// and conservative one-sided Clopper-Pearson upper confidence bound matching Rust `rsi-core`.
+namespace bstats
+
+priv const LANCZOS_G: f64 = 7.0
+priv const LANCZOS_P: [f64; 9] = [
+    0.999_999_999_999_809_9,
+    676.520_368_121_885_1,
+    -1_259.139_216_722_402_8,
+    771.323_428_777_653_1,
+    -176.615_029_162_140_6,
+    12.507_343_278_686_905,
+    -0.138_571_095_265_720_12,
+    9.984_369_578_019_572e-6,
+    1.505_632_735_149_311_6e-7,
+]
+
+priv fn clamp01(v: f64) -> f64 {
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Computes `ln(Gamma(z))` for `z > 0` via the 9-term Lanczos approximation (`g = 7`).
+pub fn ln_gamma(z: f64) -> f64 {
+    if z < 0.5 {
+        return std.f64.PI.ln() - (std.f64.PI * z).sin().ln() - ln_gamma(1.0 - z)
+    }
+    let zm1 = z - 1.0
+    let x = LANCZOS_P[0]
+    for idx in 1..9u64 {
+        x += LANCZOS_P[idx] / (zm1 + idx.to_f64())
+    }
+    let t = zm1 + LANCZOS_G + 0.5
+    0.5 * (2.0 * std.f64.PI).ln() + (zm1 + 0.5) * t.ln() - t + x.ln()
+}
+
+/// Computes the regularized incomplete beta function `I_x(a, b)` for `x in [0, 1]`,
+/// `a > 0`, `b > 0` using the modified Lentz continued fraction.
+pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    if x >= 1.0 {
+        return 1.0
+    }
+    let log_bt = ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (-x).log1p()
+    let bt = log_bt.exp()
+    let threshold = (a + 1.0) / (a + b + 2.0)
+    if x < threshold {
+        clamp01(bt * betacf(a, b, x) / a)
+    } else {
+        clamp01(1.0 - bt * betacf(b, a, 1.0 - x) / b)
+    }
+}
+
+priv fn betacf(a: f64, b: f64, x: f64) -> f64 {
+    let max_iter: u64 = 2000u64
+    let eps: f64 = 3.0e-15
+    let fpmin: f64 = 1.0e-300
+
+    let qab = a + b
+    let qap = a + 1.0
+    let qam = a - 1.0
+    let c = 1.0
+    let d = 1.0 - qab * x / qap
+    if d.abs() < fpmin {
+        d = fpmin
+    }
+    d = 1.0 / d
+    let h = d
+
+    for m in 1..=max_iter {
+        let mf = m.to_f64()
+        let m2 = 2.0 * mf
+
+        let aa_even = mf * (b - mf) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa_even * d
+        if d.abs() < fpmin {
+            d = fpmin
+        }
+        c = 1.0 + aa_even / c
+        if c.abs() < fpmin {
+            c = fpmin
+        }
+        d = 1.0 / d
+        h *= d * c
+
+        let aa_odd = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa_odd * d
+        if d.abs() < fpmin {
+            d = fpmin
+        }
+        c = 1.0 + aa_odd / c
+        if c.abs() < fpmin {
+            c = fpmin
+        }
+        d = 1.0 / d
+        let del = d * c
+        h *= del
+        if (del - 1.0).abs() < eps {
+            break
+        }
+    }
+    h
+}
+
+/// Exact one-sided `(1 - alpha)` Clopper-Pearson upper confidence bound for a
+/// binomial proportion given `k` successes in `n` trials.
+///
+/// Solves `P(X <= k | p) = I_{1 - p}(n - k, k + 1) = alpha` by 64-step bisection,
+/// returning `hi` so rounding errs strictly on the conservative upper side.
+pub fn clopper_pearson_upper(k: u64, n: u64, alpha: f64) -> f64 {
+    if n == 0u64 || k >= n || !alpha.is_finite() || alpha <= 0.0 {
+        return 1.0
+    }
+    if alpha >= 1.0 {
+        return 0.0
+    }
+    if k == 0u64 {
+        return clamp01(-((alpha.ln() / n.to_f64()).expm1()))
+    }
+
+    let a = (n - k).to_f64()
+    let b = (k + 1u64).to_f64()
+    let lo = 0.0
+    let hi = 1.0
+    for _ in 0..64u64 {
+        let mid = 0.5 * (lo + hi)
+        let tail = regularized_incomplete_beta(1.0 - mid, a, b)
+        if tail > alpha {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    clamp01(hi)
+}

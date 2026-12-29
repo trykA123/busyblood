@@ -1,0 +1,186 @@
+/// Canonical sorted-key ASCII-safe RFC 8259 JSON emitter matching Python `json.dumps`
+/// (`sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False`) and Rust `rsi-core`.
+namespace bjson
+
+priv fn push_u16_hex_escape(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_str("\\u")
+    out.push_byte(std.enc.hex_digit_lower(((unit >> 12u32) & 0x0fu32).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower(((unit >> 8u32) & 0x0fu32).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower(((unit >> 4u32) & 0x0fu32).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((unit & 0x0fu32).to_u64()))
+}
+
+/// Appends `s` as an `ensure_ascii=True` quoted JSON string matching Rust `rsi-core/src/json_emit.rs`
+/// (escaping controls, DEL `0x7f`, BMP non-ASCII as `\uxxxx`, and astral scalars as UTF-16 surrogate pairs).
+pub fn push_canonical_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for cp in s.chars() {
+        if cp == 0x22u32 {
+            out.push_str("\\\"")
+        } else if cp == 0x5cu32 {
+            out.push_str("\\\\")
+        } else if cp == 0x08u32 {
+            out.push_str("\\b")
+        } else if cp == 0x0cu32 {
+            out.push_str("\\f")
+        } else if cp == 0x0au32 {
+            out.push_str("\\n")
+        } else if cp == 0x0du32 {
+            out.push_str("\\r")
+        } else if cp == 0x09u32 {
+            out.push_str("\\t")
+        } else if cp < 0x20u32 {
+            push_u16_hex_escape(mut out, cp)
+        } else if cp <= 0x7eu32 {
+            out.push_byte(cp.to_u8())
+        } else if cp <= 0xffffu32 {
+            push_u16_hex_escape(mut out, cp)
+        } else {
+            let v = cp - 0x10000u32
+            let hi = 0xd800u32 + (v >> 10u32)
+            let lo = 0xdc00u32 + (v & 0x3ffu32)
+            push_u16_hex_escape(mut out, hi)
+            push_u16_hex_escape(mut out, lo)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Escapes and quotes `s` using canonical ASCII-safe JSON semantics.
+pub fn escape_canonical_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    push_canonical_str(mut out, s)
+    out.into_str_lossy()
+}
+
+/// Appends a finite `f64` formatted identically to Python `json.dumps` / Rust `rsi-core/src/json_emit.rs`
+/// (preserving `-0.0` vs `0.0`, shortest round-trip decimal with ties to even, plain for `-4 <= exp < 16`,
+/// and `e+dd`/`e-dd` zero-padded two-digit exponent otherwise). Rejects NaN and infinities.
+pub fn push_canonical_f64(mut out: std.bytes.Bytes, v: f64) fails { StrictJsonError } {
+    if !v.is_finite() {
+        fail StrictJsonError.NonFiniteNumber { token: std.text.show<f64>(v) }
+    }
+    if v == 0.0 {
+        if (v.to_bits() >> 63u64) != 0u64 {
+            out.push_str("-0.0")
+        } else {
+            out.push_str("0.0")
+        }
+        return
+    }
+
+    let tmp = std.text.with_capacity(32u64)
+    std.text.push_f64_shortest(mut tmp, v)
+    let raw: [u8] = tmp
+    let n = raw.len()
+    let e_pos = n
+    for i in 0..n {
+        if raw[i] == 'e' || raw[i] == 'E' {
+            e_pos = i
+            break
+        }
+    }
+    if e_pos == n {
+        out.push_bytes(raw)
+        return
+    }
+
+    // Emit mantissa + 'e' + explicit sign ('+'/'-') + zero-padded >= 2 exponent digits.
+    out.push_bytes(raw[0..e_pos])
+    out.push_byte('e')
+    let exp_start = e_pos + 1u64
+    if exp_start < n && raw[exp_start] == '-' {
+        out.push_byte('-')
+        exp_start += 1u64
+    } else if exp_start < n && raw[exp_start] == '+' {
+        out.push_byte('+')
+        exp_start += 1u64
+    } else {
+        out.push_byte('+')
+    }
+    let exp_len = n - exp_start
+    if exp_len == 1u64 {
+        out.push_byte('0')
+    }
+    out.push_bytes(raw[exp_start..n])
+}
+
+/// Formats a finite `f64` canonically, failing with `NonFiniteNumber` on NaN/Infinity.
+pub fn format_canonical_f64(v: f64) -> str fails { StrictJsonError } {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    push_canonical_f64(mut out, v)?
+    out.into_str_lossy()
+}
+
+priv fn emit_value_at(
+    mut out: std.bytes.Bytes,
+    val: JValue,
+    depth: u64,
+    max_depth: u64,
+) fails { StrictJsonError } {
+    if depth > max_depth {
+        fail StrictJsonError.DepthLimitExceeded { max: max_depth }
+    }
+    match val {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Int(n) => out.push_i64(n),
+        .Float(v) => push_canonical_f64(mut out, v)?,
+        .RawNum { raw, is_float } => {
+            let _ = is_float
+            validate_rfc8259_number_lexeme(raw)?
+            out.push_str(raw)
+        },
+        .Str(s) => push_canonical_str(mut out, s),
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                emit_value_at(mut out, items[i], depth + 1u64, max_depth)?
+            }
+            out.push_byte(']')
+        },
+        .Obj(fields) => {
+            let n = fields.len()
+            let order: Vec<u64> = Vec.with_capacity(n)
+            for i in 0..n {
+                order.push(i)
+            }
+            order.sort_by { a, b => cmp_json_key(fields[a].key, fields[b].key) }
+            for i in 1..n {
+                if fields[order[i - 1u64]].key == fields[order[i]].key {
+                    fail StrictJsonError.DuplicateKey { key: fields[order[i]].key.clone() }
+                }
+            }
+            out.push_byte('{')
+            for i in 0..n {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                let f = fields[order[i]]
+                push_canonical_str(mut out, f.key)
+                out.push_byte(':')
+                emit_value_at(mut out, f.value, depth + 1u64, max_depth)?
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Appends canonical sorted-key ASCII-safe JSON for `val` into `out` up to `max_depth`.
+pub fn emit_canonical_into(
+    mut out: std.bytes.Bytes,
+    val: JValue,
+    max_depth: u64,
+) fails { StrictJsonError } {
+    emit_value_at(mut out, val, 0u64, max_depth)?
+}
+
+/// Emits canonical sorted-key ASCII-safe RFC 8259 JSON for `val` (default max depth 64).
+pub fn emit_canonical(val: JValue) -> str fails { StrictJsonError } {
+    let out = std.bytes.Bytes.new()
+    emit_value_at(mut out, val, 0u64, STRICT_DEFAULT_MAX_DEPTH)?
+    out.into_str_lossy()
+}

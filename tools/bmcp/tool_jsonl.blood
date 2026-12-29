@@ -1,0 +1,384 @@
+/// `bjsonl_audit` MCP tool handler: v2 AGY/Codex/Claude/flat JSONL adoption & token-waste auditor.
+namespace bmcp
+
+priv const AUDIT_LARGE_SEARCH_BYTES: u64 = 8_192u64
+priv const AUDIT_MAX_TRANSCRIPT_BYTES: u64 = 67_108_864u64
+
+priv struct AuditPending {
+    priv high_roi_count: u64
+    priv neutral_only: bool
+    priv neutral_name: str
+    priv est_bytes: u64
+    priv call_id: str
+    priv matched: bool
+}
+
+priv struct AuditRow {
+    priv name: str
+    priv count: u64
+}
+
+priv struct AuditState {
+    priv files_scanned: u64
+    priv lines_total: u64
+    priv valid_lines: u64
+    priv malformed_lines: u64
+    priv busyblood_total: u64
+    priv fallback_total: u64
+    priv high_roi_busyblood: u64
+    priv high_roi_fallbacks: u64
+    priv neutral_search_total: u64
+    priv est_fallback_stdout_bytes: u64
+    priv tools: std.SecureMap<str, u64>
+    priv fallbacks: std.SecureMap<str, u64>
+    priv pending: Vec<AuditPending>
+    priv pending_head: u64
+}
+
+priv fn audit_inc_map(mut m: std.SecureMap<str, u64>, key: str) {
+    if m.index_of_str_opt(key) is .Some(idx) {
+        m.with_value_mut(idx, { mut c => c += 1 })
+    } else if m.len() < 256 {
+        m.insert(key.clone(), 1u64)
+    }
+}
+
+priv fn AuditState.flush(mut st: AuditState) {
+    for i in st.pending_head..st.pending.len() {
+        let p = st.pending[i]
+        if !p.matched && p.high_roi_count > 0 {
+            st.est_fallback_stdout_bytes += p.est_bytes
+        }
+    }
+    st.pending.clear()
+    st.pending_head = 0
+}
+
+priv fn AuditState.apply_segments(
+    mut st: AuditState,
+    cmd: str,
+    depth: u64,
+    mut hr_count: u64,
+    mut est_bytes: u64,
+    mut neutral_count: u64,
+    mut neutral_name: str,
+    mut other_or_bb: u64,
+) {
+    let segs = audit_split_segments(cmd)
+    let pipe_data = false
+    for seg in segs {
+        if !seg.piped_from_prev { pipe_data = false }
+        if depth < 2 {
+            if audit_extract_subshell(seg.tokens.view_of()) is .Some(inner) {
+                st.apply_segments(inner, depth + 1, mut hr_count, mut est_bytes, mut neutral_count, mut neutral_name, mut other_or_bb)
+                continue
+            }
+        }
+        let has_data = audit_tokens_have_data(seg.tokens.view_of())
+        match audit_classify_tokens(seg.tokens.view_of(), pipe_data) {
+            .Busyblood { name } => {
+                st.busyblood_total += 1
+                st.high_roi_busyblood += 1
+                audit_inc_map(mut st.tools, name)
+                other_or_bb += 1
+            },
+            .HighRoiFallback { name, est_bytes: eb } => {
+                st.fallback_total += 1
+                st.high_roi_fallbacks += 1
+                audit_inc_map(mut st.fallbacks, name)
+                hr_count += 1
+                est_bytes += eb
+            },
+            .NeutralSearch { name } => {
+                st.fallback_total += 1
+                st.neutral_search_total += 1
+                neutral_count += 1
+                neutral_name = name
+            },
+            .Other => { other_or_bb += 1 },
+        }
+        if has_data { pipe_data = true }
+    }
+}
+
+priv fn AuditState.record_shell(mut st: AuditState, raw_cmd: str, call_id: str) {
+    let cmd = audit_unwrap_agy_cmd(raw_cmd)
+    let hr_count: u64 = 0
+    let est_bytes: u64 = 0
+    let neutral_count: u64 = 0
+    let neutral_name = ""
+    let other_or_bb: u64 = 0
+    st.apply_segments(cmd, 0, mut hr_count, mut est_bytes, mut neutral_count, mut neutral_name, mut other_or_bb)
+    if st.pending.len() >= 1024 { st.flush() }
+    st.pending.push(AuditPending {
+        high_roi_count: hr_count,
+        neutral_only: hr_count == 0 && other_or_bb == 0 && neutral_count == 1,
+        neutral_name,
+        est_bytes,
+        call_id: call_id.clone(),
+        matched: false,
+    })
+}
+
+priv fn AuditState.record_cmd_array(mut st: AuditState, arr: std.json.Cursor, call_id: str) fails { std.json.Bad } {
+    let toks: Vec<str> = []
+    let cur = arr
+    while cur.next_elem()? is .Some(el) {
+        if el.kind()? == .Str { toks.push(el.as_str()?) }
+    }
+    if toks.is_empty() { return () }
+    if audit_extract_subshell(toks.view_of()) is .Some(inner) {
+        st.record_shell(inner, call_id)
+        return ()
+    }
+    let hr_count: u64 = 0
+    let est_bytes: u64 = 0
+    let neutral_count: u64 = 0
+    let neutral_name = ""
+    let other_or_bb: u64 = 0
+    match audit_classify_tokens(toks.view_of(), false) {
+        .Busyblood { name } => {
+            st.busyblood_total += 1
+            st.high_roi_busyblood += 1
+            audit_inc_map(mut st.tools, name)
+            other_or_bb += 1
+        },
+        .HighRoiFallback { name, est_bytes: eb } => {
+            st.fallback_total += 1
+            st.high_roi_fallbacks += 1
+            audit_inc_map(mut st.fallbacks, name)
+            hr_count += 1
+            est_bytes += eb
+        },
+        .NeutralSearch { name } => {
+            st.fallback_total += 1
+            st.neutral_search_total += 1
+            neutral_count += 1
+            neutral_name = name
+        },
+        .Other => { other_or_bb += 1 },
+    }
+    st.pending.push(AuditPending {
+        high_roi_count: hr_count,
+        neutral_only: hr_count == 0 && other_or_bb == 0 && neutral_count == 1,
+        neutral_name,
+        est_bytes,
+        call_id: call_id.clone(),
+        matched: false,
+    })
+}
+
+priv fn AuditState.correlate(mut st: AuditState, call_id: str, out_bytes: u64) {
+    let found_idx: Option<u64> = .None
+    if !call_id.is_empty() {
+        for i in st.pending_head..st.pending.len() {
+            if !st.pending[i].matched && st.pending[i].call_id == call_id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if found_idx is .None {
+        while st.pending_head < st.pending.len() && st.pending[st.pending_head].matched {
+            st.pending_head += 1
+        }
+        if st.pending_head < st.pending.len() { found_idx = .Some(st.pending_head) }
+    }
+    let .Some(idx) = found_idx else { return () }
+    let p = st.pending[idx].clone()
+    st.pending[idx].matched = true
+    if idx == st.pending_head { st.pending_head += 1 }
+    if p.high_roi_count > 0 {
+        st.est_fallback_stdout_bytes += out_bytes
+    } else if p.neutral_only && out_bytes > AUDIT_LARGE_SEARCH_BYTES {
+        if st.neutral_search_total > 0 { st.neutral_search_total -= 1 }
+        st.high_roi_fallbacks += 1
+        audit_inc_map(mut st.fallbacks, p.neutral_name)
+        st.est_fallback_stdout_bytes += out_bytes
+    }
+}
+
+priv fn AuditState.walk_json(mut st: AuditState, c: std.json.Cursor, depth: u64, ctx_id: str) fails { std.json.Bad } {
+    if depth > 8 { return () }
+    match c.kind()? {
+        .Object => {
+            let lid = ctx_id.clone()
+            if c.opt_str("call_id")? is .Some(cid) { lid = cid }
+            else if c.opt_str("id")? is .Some(cid) { lid = cid }
+            let obj = c
+            while obj.next_field()? is .Some(f) {
+                if f.key_eq("CommandLine") || f.key_eq("commandLine") || f.key_eq("command")
+                    || f.key_eq("cmd") || f.key_eq("command_line") || f.key_eq("shell_command")
+                {
+                    let k = f.value.kind()?
+                    if k == .Str { st.record_shell(f.value.as_str()?, lid); continue }
+                    if k == .Array { st.record_cmd_array(f.value, lid)?; continue }
+                }
+                if f.key_eq("arguments") || f.key_eq("args") || f.key_eq("tool_input") || f.key_eq("input") {
+                    if f.value.kind()? == .Str {
+                        let raw_a = f.value.as_str()?.trim()
+                        if raw_a.starts_with("{") {
+                            let _ = try { st.walk_json(std.json.Cursor.new(raw_a), depth + 1, lid)?; true } catch { std.json.Bad { .. } => false }
+                        }
+                        continue
+                    }
+                }
+                st.walk_json(f.value, depth + 1, lid)?
+            }
+        },
+        .Array => {
+            let arr = c
+            while arr.next_elem()? is .Some(el) { st.walk_json(el, depth + 1, ctx_id)? }
+        },
+        .Null | .Bool | .Number | .Str => (),
+    }
+}
+
+priv fn AuditState.feed_line(mut st: AuditState, raw: [u8]) {
+    st.lines_total += 1
+    let lo: u64 = 0
+    let hi = raw.len()
+    while lo < hi && (raw[lo] == ' ' || raw[lo] == '\t' || raw[lo] == '\r' || raw[lo] == '\n') { lo += 1 }
+    while hi > lo && (raw[hi - 1] == ' ' || raw[hi - 1] == '\t' || raw[hi - 1] == '\r' || raw[hi - 1] == '\n') { hi -= 1 }
+    if lo == hi { return () }
+    let trimmed = raw[lo..hi]
+    let cur = std.json.Cursor.new(trimmed)
+    let ok = try {
+        let handled = if cur.kind()? == .Object {
+            let typ = cur.opt_str("type")? ?? ""
+            let role = cur.opt_str("role")? ?? ""
+            let is_res = (typ == "GENERIC" && cur.opt_field("exit_code")?.is_some())
+                || role == "tool" || typ == "tool_result" || typ == "function_call_output"
+            if is_res {
+                let cid = cur.opt_str("tool_call_id")? ?? (cur.opt_str("call_id")? ?? "")
+                let content = cur.opt_str("content")? ?? (cur.opt_str("output")? ?? "")
+                st.correlate(cid, measure_audit_output_bytes(content))
+                true
+            } else { false }
+        } else { false }
+        if !handled { st.walk_json(cur, 0, "")? }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if ok { st.valid_lines += 1 } else { st.malformed_lines += 1 }
+}
+
+priv fn sorted_audit_rows(m: std.SecureMap<str, u64>, limit: u64) -> Vec<AuditRow> {
+    let ks = m.keys_view()
+    let vs = m.values_view()
+    let rows: Vec<AuditRow> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() { rows.push(AuditRow { name: ks[i].clone(), count: vs[i] }) }
+    rows.sort_by { a, b =>
+        if a.count > b.count { .Less }
+        else if a.count < b.count { .Greater }
+        else { std.text.cmp(a.name, b.name) }
+    }
+    if limit > 0 && rows.len() > limit {
+        let cut: Vec<AuditRow> = Vec.with_capacity(limit)
+        for i in 0..limit { cut.push(rows[i].clone()) }
+        cut
+    } else {
+        rows
+    }
+}
+
+priv fn fmt_pct_1(num: u64, other: u64) -> str {
+    let denom = num + other
+    if denom == 0 { return "0.0" }
+    let tenths = (num * 1000u64 + denom / 2) / denom
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// Runs `bjsonl_audit` on `{ dir, recent? }` and returns compact JSON.
+pub fn run_bjsonl_audit(
+    args: bjson.JValue,
+    guard: RootGuard,
+    sip_key: std.crypto.SipKey,
+) -> str needs { std.sys.Fs } fails { ToolError } {
+    let raw_dir = jobj_req_str(args, "dir")?
+    let recent = jobj_opt_u64(args, "recent", 25u64, 500u64)?
+    let dir_guard = guard.narrow_to_dir(raw_dir)?
+    let resolved_dir = dir_guard.root ?? ""
+    let files = discover_transcripts(dir_guard, resolved_dir, recent)?
+
+    let st = AuditState {
+        files_scanned: 0,
+        lines_total: 0,
+        valid_lines: 0,
+        malformed_lines: 0,
+        busyblood_total: 0,
+        fallback_total: 0,
+        high_roi_busyblood: 0,
+        high_roi_fallbacks: 0,
+        neutral_search_total: 0,
+        est_fallback_stdout_bytes: 0,
+        tools: std.SecureMap.with_key_and_capacity(sip_key, 32),
+        fallbacks: std.SecureMap.with_key_and_capacity(sip_key, 32),
+        pending: [],
+        pending_head: 0,
+    }
+    for fpath in files {
+        let raw = match (try dir_guard.read_confined_bytes(fpath, AUDIT_MAX_TRANSCRIPT_BYTES)) {
+            .Ok((_, data)) => data,
+            .Err(e) => {
+                if e.code == "path_outside_root" { fail e }
+                continue
+            },
+        }
+        st.flush()
+        st.files_scanned += 1
+        let bytes = raw.view_of()
+        let pos: u64 = 0
+        while pos < bytes.len() {
+            let nl = std.bytes.find_byte(bytes, pos, bytes.len(), '\n')
+            let end = if nl < bytes.len() { nl } else { bytes.len() }
+            st.feed_line(bytes[pos..end])
+            if nl >= bytes.len() { break }
+            pos = nl + 1
+        }
+        st.flush()
+    }
+    st.flush()
+
+    let top_tools = sorted_audit_rows(st.tools, 20)
+    let top_fallbacks = sorted_audit_rows(st.fallbacks, 20)
+    let est_tokens = (st.est_fallback_stdout_bytes + 3u64) / 4u64
+
+    let w = bjson.PrettyJson.with_capacity(1024, false)
+    w.begin_object()
+    w.key("dir", true); w.str_val(resolved_dir)
+    w.key("files_scanned", false); w.u64_val(st.files_scanned)
+    w.key("lines_total", false); w.u64_val(st.lines_total)
+    w.key("valid_lines", false); w.u64_val(st.valid_lines)
+    w.key("malformed_lines", false); w.u64_val(st.malformed_lines)
+    w.key("busyblood_total", false); w.u64_val(st.busyblood_total)
+    w.key("fallback_total", false); w.u64_val(st.fallback_total)
+    w.key("adoption_pct", false); w.raw(fmt_pct_1(st.busyblood_total, st.fallback_total))
+    w.key("high_roi_busyblood", false); w.u64_val(st.high_roi_busyblood)
+    w.key("high_roi_fallbacks", false); w.u64_val(st.high_roi_fallbacks)
+    w.key("high_roi_adoption_pct", false); w.raw(fmt_pct_1(st.high_roi_busyblood, st.high_roi_fallbacks))
+    w.key("neutral_search_total", false); w.u64_val(st.neutral_search_total)
+    w.key("est_fallback_stdout_bytes", false); w.u64_val(st.est_fallback_stdout_bytes)
+    w.key("est_fallback_tokens", false); w.u64_val(est_tokens)
+    w.key("top_tools", false)
+    w.begin_array()
+    for i in 0..top_tools.len() {
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("name", true); w.str_val(top_tools[i].name)
+        w.key("count", false); w.u64_val(top_tools[i].count)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("top_fallbacks", false)
+    w.begin_array()
+    for i in 0..top_fallbacks.len() {
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("name", true); w.str_val(top_fallbacks[i].name)
+        w.key("count", false); w.u64_val(top_fallbacks[i].count)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.into_str()
+}

@@ -1,0 +1,426 @@
+/// Optional `--root` canonical and descriptor-bound confinement helpers for `bmcp` (zero FFI).
+namespace bmcp
+
+/// Typed error returned by tool handlers and path confinement checks.
+@derive(Eq, Show)
+pub struct ToolError {
+    pub code: str
+    pub message: str
+}
+
+/// Constructs a `ToolError` with explicit `code` and `message`.
+pub fn tool_err(code: str, message: str) -> ToolError {
+    ToolError { code: code.clone(), message: message.clone() }
+}
+
+/// Canonical root confinement guard (`root: .None` means unrestricted).
+@derive(Eq)
+pub struct RootGuard {
+    pub root: Option<str>
+    priv root_dpath: Option<str>
+    priv root_id: Option<std.sys.FileId>
+}
+
+/// Constructs an unrestricted `RootGuard`.
+pub fn RootGuard.unrestricted() -> RootGuard {
+    RootGuard { root: .None, root_dpath: .None, root_id: .None }
+}
+
+// blood-polyfill(0.0.26): openat_dirfd_confinement -> retire when std.sys.Fs exposes non-FFI DirFd/openat
+priv fn probe_open_fd_dpath(fd: std.os.Fd) -> Option<str> needs { std.sys.Fs } {
+    if !std.os.linux() { return .None }
+    if !(std.sys.Fs.native_fd(fd) is .Some(_)) { return .None }
+    let raw = fd.borrow().raw_fd()
+    if raw < 0i32 { return .None }
+    let proc_link = "/proc/self/fd/${raw}"
+    try { .Some(std.sys.Fs.read_link(proc_link)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Maps `std.sys.IoError` from an `O_NOFOLLOW` open into a `ToolError`, turning `ELOOP` into `symlink_rejected`.
+priv fn map_nofollow_open_err(e: std.sys.IoError, raw_label: str) -> ToolError {
+    match e.kind {
+        .Other { code } if code == std.os.ELOOP => tool_err(
+            "symlink_rejected",
+            "refused symlink (O_NOFOLLOW): ${raw_label}",
+        ),
+        _ => tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, raw_label)),
+    }
+}
+
+/// Constructs a `RootGuard` from an optional `--root` directory path, canonicalizing it once,
+/// opening it to pin its kernel `d_path` and `FileId`, and verifying it is a directory.
+pub fn RootGuard.from_opt(root_opt: Option<str>) -> RootGuard needs { std.sys.Fs } fails { ToolError } {
+    let .Some(raw) = root_opt else {
+        return RootGuard.unrestricted()
+    }
+    if raw.is_empty() {
+        fail tool_err("invalid_root", "root directory path must not be empty")
+    }
+    if has_nul_byte(raw) {
+        fail tool_err("invalid_root", "root directory path contains NUL byte")
+    }
+    let resolved = std.sys.Fs.resolve(raw) catch {
+        e => fail tool_err("invalid_root", bcore.format_io_error_with_path(e, raw)),
+    }
+    let fd = std.sys.Fs.open(resolved, .ReadNonBlock) catch {
+        e => fail tool_err("invalid_root", bcore.format_io_error_with_path(e, raw)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => fail tool_err("invalid_root", bcore.format_io_error_with_path(e, raw)),
+    }
+    if st.kind != .Dir {
+        fail tool_err("invalid_root", "root path is not a directory: ${raw}")
+    }
+    let dpath = probe_open_fd_dpath(fd) ?? resolved.clone()
+    RootGuard {
+        root: .Some(move resolved),
+        root_dpath: .Some(move dpath),
+        root_id: st.file_id(),
+    }
+}
+
+/// Returns `true` if `s` contains an embedded NUL byte.
+priv fn has_nul_byte(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the non-canonicalized path joined against `g.root` (when rooted and relative).
+pub fn RootGuard.raw_joined_path(g: RootGuard, raw_path: str) -> str {
+    if g.root is .Some(root_res) {
+        if raw_path.is_empty() {
+            root_res.clone()
+        } else if raw_path.starts_with("/") {
+            raw_path.clone()
+        } else {
+            std.path.join(root_res, raw_path)
+        }
+    } else {
+        raw_path.clone()
+    }
+}
+
+/// Resolves `raw_path` under `g`: when `--root` is active, rejects NUL bytes, `..` traversal,
+/// absolute escapes, symlink escapes, and dangling escaping symlinks with `path_outside_root`.
+pub fn RootGuard.resolve_path(g: RootGuard, raw_path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    if raw_path.is_empty() {
+        fail tool_err("invalid_argument", "path must not be empty")
+    }
+    if has_nul_byte(raw_path) {
+        fail tool_err("invalid_argument", "path contains NUL byte")
+    }
+    if g.root is .Some(root_res) {
+        let resolved = bwalk.resolve_confined(root_res, raw_path) catch {
+            e => match e {
+                .PathEscape { .. } => fail tool_err(
+                    "path_outside_root",
+                    "path_outside_root: '${raw_path}' escapes root '${root_res}'",
+                ),
+                .NotFound { msg, .. } => fail tool_err("io_not_found", msg),
+                .NotDir { msg, .. } => fail tool_err("io_not_dir", msg),
+                .Io { msg, .. } => fail tool_err("io_error", msg),
+            },
+        }
+        return resolved
+    }
+    std.sys.Fs.resolve(raw_path) catch {
+        e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, raw_path)),
+    }
+}
+
+/// Verifies an already-resolved canonical path `candidate` stays inside `g.root` (if rooted).
+pub fn RootGuard.check_canonical_inside(g: RootGuard, candidate: str) needs { std.sys.Fs } fails { ToolError } {
+    let .Some(root_res) = g.root else { return () }
+    if has_nul_byte(candidate) {
+        fail tool_err("invalid_argument", "path contains NUL byte")
+    }
+    let norm = std.sys.Fs.resolve(candidate) catch {
+        std.sys.IoError { .. } => std.path.normalize(candidate),
+    }
+    if !bwalk.is_under_root(norm, root_res) {
+        fail tool_err(
+            "path_outside_root",
+            "path_outside_root: '${candidate}' escapes root '${root_res}'",
+        )
+    }
+}
+
+/// Verifies every intermediate directory component between `root_res` and `target` is a real
+/// directory (not a symlink).
+priv fn verify_ancestors_real_dirs(root_res: str, target: str, label: str) needs { std.sys.Fs } fails { ToolError } {
+    if !bwalk.is_under_root(target, root_res) {
+        fail tool_err("path_outside_root", "path_outside_root: '${label}' escapes root '${root_res}'")
+    }
+    if target == root_res { return () }
+    let prefix = if root_res.ends_with("/") { root_res.clone() } else { "${root_res}/" }
+    let rel = target[prefix.len()..target.len()]
+    let cur = root_res.clone()
+    let pos: u64 = 0
+    while pos < rel.len() {
+        let sl = std.bytes.find_byte(rel, pos, rel.len(), '/')
+        if sl >= rel.len() { break }
+        let seg = rel[pos..sl].clone()
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail tool_err("path_outside_root", "path_outside_root: unsafe segment in '${label}'")
+        }
+        cur = std.path.join(cur, seg)
+        let st = std.sys.Fs.lstat(cur) catch {
+            e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, label)),
+        }
+        if st.kind == .Symlink {
+            fail tool_err("path_outside_root", "path_outside_root: symlinked ancestor in '${label}'")
+        }
+        if st.kind != .Dir {
+            fail tool_err("io_not_dir", "${label}: ancestor is not a directory")
+        }
+        pos = sl + 1
+    }
+}
+
+/// Verifies an ALREADY-OPEN file or directory descriptor `fd` belongs strictly inside `g.root`
+/// using Linux kernel `/proc/self/fd/<N>` `d_path` inspection, failing closed when `/proc/self/fd`
+/// is unavailable so ancestor-swap TOCTOU races can never bypass `--root` confinement.
+pub fn RootGuard.verify_open_fd_confined(
+    g: RootGuard,
+    fd: std.os.Fd,
+    expected_resolved: str,
+    label: str,
+    expect_dir: bool,
+) -> std.sys.Stat needs { std.sys.Fs } fails { ToolError } {
+    let fst = std.sys.Fs.stat_fd(fd) catch {
+        e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, label)),
+    }
+    if expect_dir {
+        if fst.kind != .Dir {
+            fail tool_err("io_not_dir", "target path is not a directory: ${label}")
+        }
+    } else {
+        if fst.kind == .Dir {
+            fail tool_err("io_is_dir", "${label}: is a directory")
+        }
+        if fst.kind != .File {
+            fail tool_err("io_invalid", "${label}: not a regular file")
+        }
+    }
+    let .Some(root_res) = g.root else {
+        return fst
+    }
+    if !expected_resolved.is_empty() && !bwalk.is_under_root(expected_resolved, root_res) {
+        fail tool_err("path_outside_root", "path_outside_root: '${label}' escapes root '${root_res}'")
+    }
+    // Verify the pinned root itself has not been replaced since RootGuard construction.
+    if g.root_id is .Some(expected_rid) {
+        let cur_root_st = std.sys.Fs.stat(root_res) catch {
+            e => fail tool_err("path_outside_root", bcore.format_io_error_with_path(e, root_res)),
+        }
+        if cur_root_st.kind != .Dir || cur_root_st.file_id() != .Some(expected_rid) {
+            fail tool_err("path_outside_root", "path_outside_root: root directory identity changed")
+        }
+    }
+    // Kernel d_path ground-truth check on the live open descriptor (fail closed if unavailable).
+    let .Some(fd_dpath) = probe_open_fd_dpath(fd) else {
+        fail tool_err(
+            "path_outside_root",
+            "cannot verify confined descriptor without /proc/self/fd: ${label}",
+        )
+    }
+    let check_root = g.root_dpath ?? root_res.clone()
+    if !fd_dpath.starts_with("/") || !bwalk.is_under_root(fd_dpath, check_root) {
+        fail tool_err(
+            "path_outside_root",
+            "path_outside_root: open descriptor for '${label}' escaped root '${root_res}'",
+        )
+    }
+    fst
+}
+
+/// Opens `raw_path` once via `O_NOFOLLOW | O_NONBLOCK`, verifies regular-file kind AND kernel
+/// descriptor confinement inside `g.root`, and returns `(resolved_path, open_fd)`.
+/// Never closes and reopens a pathname; caller must close `fd`.
+pub fn RootGuard.open_confined_regular(
+    g: RootGuard,
+    raw_path: str,
+) -> (str, std.os.Fd) needs { std.sys.Fs } fails { ToolError } {
+    let resolved = g.resolve_path(raw_path)?
+    let direct = g.raw_joined_path(raw_path)
+    let lst = std.sys.Fs.lstat(direct) catch {
+        e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, raw_path)),
+    }
+    if lst.kind == .Symlink {
+        fail tool_err("symlink_rejected", "refused symlink file (O_NOFOLLOW): ${raw_path}")
+    }
+    if lst.kind == .Dir {
+        fail tool_err("io_is_dir", "${raw_path}: is a directory")
+    }
+    if lst.kind != .File {
+        fail tool_err("io_invalid", "${raw_path}: not a regular file")
+    }
+    if g.root is .Some(root_res) {
+        verify_ancestors_real_dirs(root_res, resolved, raw_path)?
+    }
+    let fd = std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) catch {
+        e => fail map_nofollow_open_err(e, raw_path),
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let _ = g.verify_open_fd_confined(fd, resolved, raw_path, false)?
+    (resolved, move fd)
+}
+
+/// Reads a confined regular non-symlink file directly from its verified open descriptor
+/// (bounded to `max_bytes`, zero check-then-reopen TOCTOU), returning `(resolved_path, bytes)`.
+pub fn RootGuard.read_confined_bytes(
+    g: RootGuard,
+    raw_path: str,
+    max_bytes: u64,
+) -> (str, std.bytes.Bytes) needs { std.sys.Fs } fails { ToolError } {
+    let (resolved, fd) = g.open_confined_regular(raw_path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, raw_path)),
+    }
+    if st.len > max_bytes {
+        fail tool_err("io_limit", "${raw_path}: file size ${st.len} exceeds ${max_bytes} byte limit")
+    }
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, max_bytes) catch {
+        e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, raw_path)),
+    }
+    (resolved, move data)
+}
+
+/// Like `read_confined_bytes`, returning `.None` only when the confined target does not exist;
+/// still fails closed on escapes, symlinks, directories, FIFOs, and size limits.
+pub fn RootGuard.read_confined_bytes_opt(
+    g: RootGuard,
+    raw_path: str,
+    max_bytes: u64,
+) -> Option<(str, std.bytes.Bytes)> needs { std.sys.Fs } fails { ToolError } {
+    if raw_path.is_empty() {
+        fail tool_err("invalid_argument", "path must not be empty")
+    }
+    if has_nul_byte(raw_path) {
+        fail tool_err("invalid_argument", "path contains NUL byte")
+    }
+    let resolved = g.resolve_path(raw_path)?
+    let direct = g.raw_joined_path(raw_path)
+    let lst = match (try std.sys.Fs.lstat(direct)) {
+        .Ok(st) => st,
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, raw_path))
+        },
+    }
+    if lst.kind == .Symlink {
+        fail tool_err("symlink_rejected", "refused symlink file (O_NOFOLLOW): ${raw_path}")
+    }
+    if lst.kind == .Dir {
+        fail tool_err("io_is_dir", "${raw_path}: is a directory")
+    }
+    if lst.kind != .File {
+        fail tool_err("io_invalid", "${raw_path}: not a regular file")
+    }
+    if g.root is .Some(root_res) {
+        verify_ancestors_real_dirs(root_res, resolved, raw_path)?
+    }
+    let fd = std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail map_nofollow_open_err(e, raw_path)
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = g.verify_open_fd_confined(fd, resolved, raw_path, false)?
+    if st.len > max_bytes {
+        fail tool_err("io_limit", "${raw_path}: file size ${st.len} exceeds ${max_bytes} byte limit")
+    }
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, max_bytes) catch {
+        e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, raw_path)),
+    }
+    .Some((resolved, move data))
+}
+
+/// Reads a confined regular non-symlink file directly from its verified open descriptor as lossy UTF-8.
+pub fn RootGuard.read_confined_text_lossy(
+    g: RootGuard,
+    raw_path: str,
+    max_bytes: u64,
+) -> (str, str) needs { std.sys.Fs } fails { ToolError } {
+    let (resolved, raw) = g.read_confined_bytes(raw_path, max_bytes)?
+    (resolved, std.text.from_utf8_lossy(raw.view_of()))
+}
+
+/// Verifies `raw_path` is a confined directory via open descriptor + kernel `d_path` check,
+/// returning a narrowed `RootGuard` anchored to that directory.
+pub fn RootGuard.narrow_to_dir(
+    g: RootGuard,
+    raw_path: str,
+) -> RootGuard needs { std.sys.Fs } fails { ToolError } {
+    let resolved = g.resolve_path(raw_path)?
+    if g.root is .Some(root_res) {
+        verify_ancestors_real_dirs(root_res, resolved, raw_path)?
+    }
+    let fd = std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) catch {
+        e => fail map_nofollow_open_err(e, raw_path),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = g.verify_open_fd_confined(fd, resolved, raw_path, true)?
+    let dpath = probe_open_fd_dpath(fd) ?? resolved.clone()
+    RootGuard {
+        root: .Some(move resolved),
+        root_dpath: .Some(move dpath),
+        root_id: st.file_id(),
+    }
+}
+
+/// Verifies `raw_path` is a confined existing directory (open descriptor + kernel `d_path` check)
+/// and returns its canonical path.
+pub fn RootGuard.resolve_dir(g: RootGuard, raw_path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let sub = g.narrow_to_dir(raw_path)?
+    sub.root ?? ""
+}
+
+/// Lists directory `raw_path` after verifying its open descriptor stays confined under `g` and
+/// re-verifying its `FileId` across the listing.
+// blood-polyfill(0.0.26): openat_dirfd_confinement -> retire when std.sys.Fs exposes non-FFI list_fd/DirFd
+pub fn RootGuard.list_confined_dir(
+    g: RootGuard,
+    raw_path: str,
+) -> (str, Vec<std.sys.DirEntry>) needs { std.sys.Fs } fails { ToolError } {
+    let resolved = g.resolve_path(raw_path)?
+    if g.root is .Some(root_res) {
+        verify_ancestors_real_dirs(root_res, resolved, raw_path)?
+    }
+    let fd = std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) catch {
+        e => fail map_nofollow_open_err(e, raw_path),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st_before = g.verify_open_fd_confined(fd, resolved, raw_path, true)?
+    let entries = std.sys.Fs.list(resolved) catch {
+        e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, raw_path)),
+    }
+    let st_after = std.sys.Fs.lstat(resolved) catch {
+        e => fail tool_err("path_outside_root", bcore.format_io_error_with_path(e, raw_path)),
+    }
+    if st_after.kind != .Dir || st_after.file_id() != st_before.file_id() {
+        fail tool_err("path_outside_root", "path_outside_root: directory swapped during listing: ${raw_path}")
+    }
+    (resolved, move entries)
+}
+
+/// Formats a `ToolError` as compact JSON `{"error":{"code":...,"message":...}}`.
+pub fn format_tool_error_json(e: ToolError) -> str {
+    let w = bjson.PrettyJson.with_capacity(128, false)
+    w.begin_object()
+    w.key("error", true)
+    w.begin_object()
+    w.key("code", true); w.str_val(e.code)
+    w.key("message", false); w.str_val(e.message)
+    w.end_object()
+    w.end_object()
+    w.into_str()
+}

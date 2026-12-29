@@ -5,15 +5,26 @@ namespace bui_tokens
 /// Standard House motion durations in milliseconds (0 ms for typing, caret step, hover, context menu).
 pub const DURATION_INSTANT_MS: u64 = 0u64
 pub const DURATION_PRESS_MS: u64 = 80u64
+pub const DURATION_MICRO_MS: u64 = 110u64
 pub const DURATION_FINDER_MS: u64 = 160u64
+pub const DURATION_POPOVER_MS: u64 = 160u64
 pub const DURATION_SELECT_LEAD_MS: u64 = 180u64
+pub const DURATION_DROPDOWN_MS: u64 = 200u64
 pub const DURATION_INLINE_OPEN_MS: u64 = 220u64
 pub const DURATION_SELECT_TRAIL_MS: u64 = 250u64
+pub const DURATION_MODAL_MS: u64 = 280u64
 pub const DURATION_PANEL_MS: u64 = 320u64
+pub const DURATION_PAGE_MS: u64 = 400u64
 pub const DURATION_THEME_SWITCH_MS: u64 = 480u64
 pub const DURATION_RESULT_SWEEP_MS: u64 = 600u64
 pub const DURATION_HOLD_CONFIRM_MS: u64 = 900u64
 pub const DURATION_RESULT_WAVE_MS: u64 = 1500u64
+
+/// Standard stagger step between sibling items in milliseconds.
+pub const STAGGER_STEP_MS: u64 = 45u64
+
+/// Standard exit speed ratio relative to entrance duration.
+pub const EXIT_SPEED_RATIO: f32 = 0.8
 
 /// Standard button press scale factor.
 pub const PRESS_SCALE: f32 = 0.97
@@ -28,6 +39,16 @@ pub const MAX_STEP_DT_SEC: f32 = 0.1
 priv const NS_PER_MS: u64 = 1_000_000u64
 priv const NS_PER_SEC: u64 = 1_000_000_000u64
 priv const SUBSTEP_SEC: f32 = 0.004
+priv const MAX_SPRING_STIFFNESS: f32 = 1_000_000.0
+priv const MAX_SPRING_SUBSTEPS: u32 = 256u32
+
+priv fn finite_or_f32(x: f32, fallback: f32) -> f32 {
+    if x.is_nan() || !x.is_finite() {
+        fallback
+    } else {
+        x
+    }
+}
 
 /// Physical spring parameters (`c = 2 * damping_ratio * sqrt(stiffness * mass)`, 12 bytes).
 @derive(Eq, Show, Copy)
@@ -45,7 +66,7 @@ pub struct SpringState {
     pub target: f32
 }
 
-// blood-polyfill(0.0.26): pure zero-GPU Runner.next animation clock -> retire when pkg/ui.app exports a pure FrameClock helper
+// blood-polyfill(0.0.26): pure_srgb_and_frame_clock -> retire when pkg/ui.app exports a pure zero-GPU FrameClock helper
 /// Zero-frames-at-rest animation clock matching `ui.app.Runner.next` (`sh.at(...)` only while animating, 40 bytes).
 @derive(Eq, Show, Copy)
 pub struct FrameClock {
@@ -82,11 +103,49 @@ pub fn SpringSpec.liquid() -> SpringSpec {
     SpringSpec { stiffness: 300.0, damping_ratio: 0.8, mass: 1.0 }
 }
 
+/// Converts Apple SwiftUI `(duration_sec, bounce)` into mechanical `SpringSpec`.
+/// `k = (2*pi/duration)^2`, `m = 1.0`, `zeta = 1 - bounce` if `bounce >= 0` else `1 / (1 + bounce)`.
+pub fn SpringSpec.from_duration_bounce(duration_sec: f32, bounce: f32) -> SpringSpec {
+    let d = if duration_sec.is_nan() || !duration_sec.is_finite() {
+        0.42
+    } else {
+        std.f32.clamp(duration_sec, 0.01, 100.0)
+    }
+    let b = if bounce.is_nan() || !bounce.is_finite() {
+        0.0
+    } else {
+        std.f32.clamp(bounce, -0.95, 0.95)
+    }
+    let omega = std.f32.TAU / d
+    let zeta = if b >= 0.0 { 1.0 - b } else { 1.0 / (1.0 + b) }
+    SpringSpec { stiffness: omega * omega, damping_ratio: zeta, mass: 1.0 }
+}
+
+/// Snappy critically-damped preset (`duration = 0.26 s`, `bounce = 0.0`).
+pub fn SpringSpec.snappy() -> SpringSpec {
+    SpringSpec.from_duration_bounce(0.26, 0.0)
+}
+
+/// Smooth critically-damped preset (`duration = 0.42 s`, `bounce = 0.0`).
+pub fn SpringSpec.smooth() -> SpringSpec {
+    SpringSpec.from_duration_bounce(0.42, 0.0)
+}
+
+/// Bouncy underdamped preset (`duration = 0.50 s`, `bounce = 0.30`).
+pub fn SpringSpec.bouncy() -> SpringSpec {
+    SpringSpec.from_duration_bounce(0.50, 0.30)
+}
+
+/// Gentle critically-damped preset (`duration = 0.62 s`, `bounce = 0.0`).
+pub fn SpringSpec.gentle() -> SpringSpec {
+    SpringSpec.from_duration_bounce(0.62, 0.0)
+}
+
 /// Computes damping coefficient `c = 2 * damping_ratio * sqrt(stiffness * mass)`.
 pub fn SpringSpec.damping(spec: SpringSpec) -> f32 {
-    let k = std.f32.max(spec.stiffness, 0.0)
-    let m = std.f32.max(spec.mass, 0.0001)
-    let z = std.f32.max(spec.damping_ratio, 0.0)
+    let k = std.f32.clamp(finite_or_f32(spec.stiffness, 0.0), 0.0, MAX_SPRING_STIFFNESS)
+    let m = std.f32.max(finite_or_f32(spec.mass, 1.0), 0.0001)
+    let z = std.f32.max(finite_or_f32(spec.damping_ratio, 1.0), 0.0)
     2.0 * z * std.f32.sqrt(k * m)
 }
 
@@ -115,9 +174,12 @@ pub fn SpringState.is_settled(s: SpringState) -> bool {
     (s.target - s.pos).abs() <= SPRING_SETTLE_POS_PX && s.vel.abs() <= SPRING_SETTLE_VEL_PX_S
 }
 
-/// Advances `s` by `dt_sec` using fixed 4 ms semi-implicit Euler substeps.
+/// Advances `s` by `dt_sec` using fixed 4 ms semi-implicit Euler substeps (adaptively refined for stiff springs).
 /// Returns `true` while still moving and `false` once settled (zero frames at rest).
 pub fn SpringState.step(mut s: SpringState, spec: SpringSpec, dt_sec: f32, reduced_motion: bool) -> bool {
+    s.target = finite_or_f32(s.target, 0.0)
+    s.pos = finite_or_f32(s.pos, s.target)
+    s.vel = finite_or_f32(s.vel, 0.0)
     if reduced_motion {
         s.snap()
         return false
@@ -125,18 +187,32 @@ pub fn SpringState.step(mut s: SpringState, spec: SpringSpec, dt_sec: f32, reduc
     if dt_sec.is_nan() || dt_sec <= 0.0 {
         return !s.is_settled()
     }
-    let k = std.f32.max(spec.stiffness, 0.0)
-    let m = std.f32.max(spec.mass, 0.0001)
-    let c = spec.damping()
+    let k = std.f32.clamp(finite_or_f32(spec.stiffness, 0.0), 0.0, MAX_SPRING_STIFFNESS)
+    let m = std.f32.max(finite_or_f32(spec.mass, 1.0), 0.0001)
+    let z = std.f32.max(finite_or_f32(spec.damping_ratio, 1.0), 0.0)
+    if k <= 0.0 {
+        s.snap()
+        return false
+    }
+    let c = 2.0 * z * std.f32.sqrt(k * m)
+    let omega = std.f32.sqrt(k / m)
+    let max_h = if omega > 0.0001 {
+        std.f32.min(SUBSTEP_SEC, 0.5 / omega)
+    } else {
+        SUBSTEP_SEC
+    }
     let left = std.f32.min(dt_sec, MAX_STEP_DT_SEC)
-    while left > 0.0 {
-        let h = std.f32.min(left, SUBSTEP_SEC)
+    let step_h = std.f32.max(max_h, left / MAX_SPRING_SUBSTEPS.to_f32())
+    let iters: u32 = 0u32
+    while left > 0.0 && iters < MAX_SPRING_SUBSTEPS {
+        let h = std.f32.min(left, step_h)
         let accel = (k * (s.target - s.pos) - c * s.vel) / m
         s.vel += accel * h
         s.pos += s.vel * h
         left -= h
+        iters += 1u32
     }
-    if s.is_settled() {
+    if !s.pos.is_finite() || !s.vel.is_finite() || s.is_settled() {
         s.snap()
         false
     } else {
@@ -162,12 +238,14 @@ pub fn cubic_bezier_eval(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     if t >= 1.0 {
         return 1.0
     }
-    let cx1 = std.f32.clamp(x1, 0.0, 1.0)
-    let cx2 = std.f32.clamp(x2, 0.0, 1.0)
+    let cx1 = std.f32.clamp(finite_or_f32(x1, 0.0), 0.0, 1.0)
+    let cx2 = std.f32.clamp(finite_or_f32(x2, 1.0), 0.0, 1.0)
+    let cy1 = finite_or_f32(y1, 0.0)
+    let cy2 = finite_or_f32(y2, 1.0)
     let lo: f32 = 0.0
     let hi: f32 = 1.0
     let u = t
-    for _ in 0..8 {
+    for _ in 0..16 {
         let x = bezier_coord(cx1, cx2, u)
         let err = x - t
         if err.abs() < 0.00001 {
@@ -188,7 +266,7 @@ pub fn cubic_bezier_eval(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
         }
         u = 0.5 * (lo + hi)
     }
-    bezier_coord(y1, y2, u)
+    bezier_coord(cy1, cy2, u)
 }
 
 /// Standard House tween and sweep curve `cubic-bezier(0.3, 0.0, 0.2, 1.0)`.
@@ -199,6 +277,16 @@ pub fn ease_house_tween(t: f32) -> f32 {
 /// House night/day circular theme reveal curve `cubic-bezier(0.22, 1.0, 0.36, 1.0)`.
 pub fn ease_theme_reveal(t: f32) -> f32 {
     cubic_bezier_eval(0.22, 1.0, 0.36, 1.0, t)
+}
+
+/// Strong ease-out curve `cubic-bezier(0.23, 1.0, 0.32, 1.0)` for responsive entrances.
+pub fn ease_out_strong(t: f32) -> f32 {
+    cubic_bezier_eval(0.23, 1.0, 0.32, 1.0, t)
+}
+
+/// Standard material ease-in-out curve `cubic-bezier(0.4, 0.0, 0.2, 1.0)`.
+pub fn ease_in_out_std(t: f32) -> f32 {
+    cubic_bezier_eval(0.4, 0.0, 0.2, 1.0, t)
 }
 
 /// Creates a resting `FrameClock` positioned at `now_ns` with frame rate capped at `fps_cap` (clamped to `[1, 240]`).

@@ -1,0 +1,160 @@
+/// Unit and golden parity tests for `libs/bcrypto` (NIST FIPS 180-4, RFC 4231, ct_eq, PRNG).
+namespace bcrypto
+
+test "SHA-256 matches NIST FIPS 180-4 standard vectors including 56B, 64B, 112B, and 1MB" {
+    assert sha256_text("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_text("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_text("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    let block64: [u8; 64] = ['a'; 64]
+    assert sha256_hex(block64) ==
+        "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+
+    assert sha256_text("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu") ==
+        "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+
+    // 1,000,000 repetitions of 'a' streamed in 1000-byte chunks
+    let chunk: [u8; 1000] = ['a'; 1000]
+    let h = Sha256.new()
+    for _ in 0..1000u64 {
+        h.update(chunk)
+    }
+    assert Sha256.finalize_hex(move h) ==
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+}
+
+test "SHA-256 streaming chunks match one-shot across block boundaries" {
+    let payload = std.bytes.Bytes.with_capacity(320)
+    for _ in 0..20u64 {
+        payload.push_str("0123456789abcdef")
+    }
+    let raw = payload.view_of()
+    let expected = sha256_hex(raw)
+
+    let h = Sha256.new()
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let end = if pos + 7u64 > raw.len() { raw.len() } else { pos + 7u64 }
+        h.update(raw[pos..end])
+        pos = end
+    }
+    assert Sha256.finalize_hex(move h) == expected
+
+    // 55-byte boundary (padding fits in same block) vs 56-byte boundary (forces extra block)
+    let b55: [u8; 55] = ['x'; 55]
+    let h55 = Sha256.new()
+    h55.update(b55[0..20])
+    h55.update(b55[20..55])
+    assert Sha256.finalize_hex(move h55) == sha256_hex(b55)
+}
+
+test "is_valid_sha256_hex validates lowercase 64-hex digests strictly" {
+    assert is_valid_sha256_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert !is_valid_sha256_hex("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855")
+    assert !is_valid_sha256_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85")
+    assert !is_valid_sha256_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8550")
+    assert !is_valid_sha256_hex("g3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+}
+
+test "HMAC-SHA256 matches RFC 4231 test cases 1 through 7 and streaming matches one-shot" {
+    // Test Case 1
+    let k1: [u8; 20] = [0x0bu8; 20]
+    let m1: [u8] = "Hi There"
+    assert hmac_sha256_hex(k1, m1) ==
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+
+    // Test Case 2
+    let k2: [u8] = "Jefe"
+    let m2: [u8] = "what do ya want for nothing?"
+    assert hmac_sha256_hex(k2, m2) ==
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+    // Test Case 3
+    let k3: [u8; 20] = [0xaau8; 20]
+    let m3: [u8; 50] = [0xddu8; 50]
+    assert hmac_sha256_hex(k3, m3) ==
+        "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+
+    // Test Case 4
+    let k4: [u8; 25] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8, 0x10u8,
+        0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8, 0x18u8,
+        0x19u8,
+    ]
+    let m4: [u8; 50] = [0xcdu8; 50]
+    assert hmac_sha256_hex(k4, m4) ==
+        "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+
+    // Test Case 5 (full 32-byte digest before optional 128-bit truncation)
+    let k5: [u8; 20] = [0x0cu8; 20]
+    let m5: [u8] = "Test With Truncation"
+    assert hmac_sha256_hex(k5, m5) ==
+        "a3b6167473100ee06e0c796c2955552bfa6f7c0a6a8aef8b93f860aab0cd20c5"
+
+    // Test Case 6 (key > 64 bytes)
+    let k6: [u8; 131] = [0xaau8; 131]
+    let m6: [u8] = "Test Using Larger Than Block-Size Key - Hash Key First"
+    assert hmac_sha256_hex(k6, m6) ==
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+
+    // Test Case 7 (key > 64 bytes and message > 64 bytes, verified via streaming too)
+    let m7_str = "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+    let m7: [u8] = m7_str
+    let expected7 = "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+    assert hmac_sha256_hex(k6, m7) == expected7
+
+    let st = HmacSha256.new(k6)
+    st.update(m7[0..33])
+    st.update(m7[33..97])
+    st.update(m7[97..m7.len()])
+    assert HmacSha256.finalize_hex(move st) == expected7
+}
+
+test "ct_eq handles equal, single-bit-diff, empty, and length-mismatched slices" {
+    let a: [u8] = "abcdef"
+    let b: [u8] = "abcdef"
+    let c: [u8] = "abcdeg"
+    let d: [u8] = "abcde"
+    let empty: [u8] = ""
+    assert ct_eq(a, b)
+    assert !ct_eq(a, c)
+    assert !ct_eq(a, d)
+    assert ct_eq(empty, empty)
+    assert !ct_eq(empty, d)
+
+    let t1 = hmac_sha256(a, b)
+    let t2 = hmac_sha256(a, b)
+    let t3 = hmac_sha256(a, c)
+    assert ct_eq(t1, t2)
+    assert !ct_eq(t1, t3)
+}
+
+test "SplitMix64 and Xoshiro256StarStar match Rust rsi-core golden sequences bit-for-bit" {
+    let sm0 = SplitMix64.new(0u64)
+    assert sm0.next_u64() == 0xe220a8397b1dcdafu64
+    assert sm0.next_u64() == 0x6e789e6aa1b965f4u64
+    assert sm0.next_u64() == 0x06c45d188009454fu64
+    assert sm0.next_u64() == 0xf88bb8a8724c81ecu64
+
+    let sm42 = SplitMix64.new(42u64)
+    assert sm42.next_u64() == 0xbdd732262feb6e95u64
+    assert sm42.next_u64() == 0x28efe333b266f103u64
+    assert sm42.next_u64() == 0x47526757130f9f52u64
+    assert sm42.next_u64() == 0x581ce1ff0e4ae394u64
+
+    let xo77 = Xoshiro256StarStar.from_seed(77u64)
+    assert xo77.next_u64() == 0x7075f9263cea6413u64
+    assert xo77.next_u64() == 0x3a18ddc129890628u64
+    assert xo77.next_u64() == 0x94ce2caa75f79b2eu64
+    assert xo77.next_u64() == 0xf5a78dd5e5d6f62du64
+
+    let xo12345 = Xoshiro256StarStar.from_seed(12345u64)
+    let expected: [u64; 10] = [4u64, 5u64, 0u64, 0u64, 2u64, 2u64, 6u64, 1u64, 0u64, 4u64]
+    for i in 0..10u64 {
+        assert xo12345.next_u64_below(7u64) == expected[i]
+    }
+    assert xo12345.next_u64_below(0u64) == 0u64
+    assert xo12345.next_u64_below(1u64) == 0u64
+}

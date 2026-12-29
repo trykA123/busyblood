@@ -1,0 +1,417 @@
+/// Non-blocking Poll + Waker + TimerHeap event-loop Reactor with non-wrapping ABA-safe handles.
+// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+namespace basync
+
+/// Reserved poll token identifying cross-thread `ReactorWaker` wakeups (`gen` starts at 1, so never collides).
+priv const WAKER_TOKEN_RAW: u64 = 0u64
+
+/// Maximum non-wrapping generation representable in the upper 32 bits of a 64-bit `std.sys.Token`.
+/// Once a descriptor slot reaches `FD_MAX_GEN`, deregistering retires the slot permanently instead of wrapping.
+priv const FD_MAX_GEN: u64 = 0xFFFF_FFFFu64
+
+/// Poll wait slice cap (2ms) when `run_loop_cancel` watches a detached `CancelSource` token.
+priv const REACTOR_DETACHED_CANCEL_SLICE_NS: u64 = 2_000_000u64
+
+/// Generation-checked handle to a registered descriptor (`16 B`), immune to ABA slot reuse.
+@derive(Eq, Show, Copy)
+pub struct FdHandle {
+    pub slot: u32,
+    pub gen: u64,
+}
+
+/// Event produced by `Reactor.poll_once`.
+@derive(Eq, Show, Copy)
+pub enum ReactorEvent {
+    /// Registered descriptor reported readiness or hangup/error state.
+    FdReady {
+        handle: FdHandle,
+        readable: bool,
+        writable: bool,
+        hangup: bool,
+        error: bool,
+    },
+    /// Armed one-shot timer reached its deadline.
+    TimerFired {
+        handle: TimerHandle,
+    },
+    /// Cross-thread `ReactorWaker.wake()` woke the reactor.
+    Woken,
+}
+
+/// Internal per-slot registration metadata (`16 B`).
+@derive(Copy)
+priv struct FdSlot {
+    raw_fd: i32,
+    gen: u64,
+    live: bool,
+    retired: bool,
+}
+
+/// Cross-thread shareable wake handle for a `Reactor` (linear-enforced via inner `std.sys.Waker`).
+pub struct ReactorWaker {
+    priv inner: std.sys.Waker,
+}
+
+/// Non-blocking event-loop reactor combining `std.sys.Poller`, `std.sys.Waker`, and `ReactorTimers`.
+///
+/// Requires zero `.Clock`, `.Net`, `.Process`, or FFI: callers pass `now_ns: u64` explicitly to
+/// timer and poll APIs (from `Clock.now()` or deterministic test clocks).
+pub linear struct Reactor {
+    priv poller: std.sys.Poller,
+    priv timers: ReactorTimers,
+    priv fd_slots: Vec<FdSlot>,
+    priv fd_free: Vec<u32>,
+    priv fd_count: u64,
+    priv raw_events: Vec<std.sys.PollEvent>,
+    priv due_timers: Vec<TimerHandle>,
+    priv event_cap_hint: u64,
+}
+
+/// Encodes `(slot, gen)` (`1 <= gen <= FD_MAX_GEN`) into a non-zero `std.sys.Token`.
+priv fn encode_fd_token(slot: u32, gen: u64) -> std.sys.Token {
+    let raw = (gen << 32u64) | slot.to_u64()
+    std.sys.Token { raw: raw }
+}
+
+/// Wakes a thread blocked inside `Reactor.poll_once` (thread-safe, coalesced, lock-free no-op after close).
+pub fn ReactorWaker.wake(w: ReactorWaker) {
+    w.inner.wake()
+}
+
+/// Clones this wake handle by incrementing its atomic reference count.
+pub fn ReactorWaker.share(w: ReactorWaker) -> ReactorWaker {
+    ReactorWaker { inner: w.inner.share() }
+}
+
+/// Releases this wake handle.
+pub fn ReactorWaker.release(move w: ReactorWaker) {
+    let ReactorWaker { inner } = move w
+    std.sys.Waker.release(move inner)
+}
+
+/// Returns `true` once the owning `Reactor` has closed.
+pub fn ReactorWaker.is_closed(w: ReactorWaker) -> bool {
+    w.inner.is_closed()
+}
+
+/// Returns the cumulative number of wake signals delivered through this waker.
+pub fn ReactorWaker.signal_count(w: ReactorWaker) -> u64 {
+    w.inner.signal_count()
+}
+
+/// Opens a new `Reactor` with initial event scratch buffer capacity `max_events` (clamped to `>= 1`).
+/// `poll_once` translates all events returned by `Poll.wait` without dropping excess events.
+pub fn Reactor.open(max_events: u64) -> Reactor needs { std.sys.Poll } fails { std.sys.IoError } {
+    let cap = if max_events == 0u64 { 64u64 } else { max_events }
+    let poller = std.sys.Poll.open()?
+    Reactor {
+        poller: move poller,
+        timers: ReactorTimers.new(),
+        fd_slots: Vec.new(),
+        fd_free: Vec.new(),
+        fd_count: 0u64,
+        raw_events: Vec.with_capacity(cap),
+        due_timers: Vec.with_capacity(32u64),
+        event_cap_hint: cap,
+    }
+}
+
+/// Closes the reactor and its underlying poller cleanly. Registered FDs are not closed.
+pub fn Reactor.close(move r: Reactor) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let Reactor {
+        poller,
+        timers: _,
+        fd_slots: _,
+        fd_free: _,
+        fd_count: _,
+        raw_events: _,
+        due_timers: _,
+        event_cap_hint: _,
+    } = move r
+    let p = poller
+    std.sys.Poll.close(mut p)?
+}
+
+/// Returns a cross-thread `ReactorWaker` bound to this reactor's reserved wake token.
+pub fn Reactor.waker(mut r: Reactor) -> ReactorWaker fails { std.sys.IoError } {
+    let w = r.poller.waker(std.sys.Token { raw: WAKER_TOKEN_RAW })?
+    ReactorWaker { inner: move w }
+}
+
+/// Registers borrowed descriptor `fd` for `interest` and returns a generation-checked `FdHandle`.
+pub fn Reactor.register_fd(
+    mut r: Reactor,
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+) -> FdHandle needs { std.sys.Poll } fails { std.sys.IoError } {
+    r.register_raw_fd(fd.raw_fd(), interest)?
+}
+
+/// Registers raw descriptor `raw_fd` for `interest` (useful with `std.sys.Poll.Test` mock descriptors).
+pub fn Reactor.register_raw_fd(
+    mut r: Reactor,
+    raw_fd: i32,
+    interest: std.sys.Interest,
+) -> FdHandle needs { std.sys.Poll } fails { std.sys.IoError } {
+    let reused = !r.fd_free.is_empty()
+    let (slot_u32, gen_u64): (u32, u64) = if reused {
+        let s = r.fd_free.pop() catch { std.NotFound { .. } => 0u32 }
+        (s, r.fd_slots[s.to_u64()].gen)
+    } else {
+        let next_idx = r.fd_slots.len()
+        if next_idx > std.u32.MAX_U64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "fd slot table exhausted")
+        }
+        (next_idx.to_u32(), 1u64)
+    }
+    let tok = encode_fd_token(slot_u32, gen_u64)
+    let reg_res = try std.sys.Poll.register(mut r.poller, raw_fd, tok, interest)
+    if reg_res is .Err(err) {
+        if reused {
+            r.fd_free.push(slot_u32)
+        }
+        fail err
+    }
+    if reused {
+        r.fd_slots[slot_u32.to_u64()] = FdSlot { raw_fd: raw_fd, gen: gen_u64, live: true, retired: false }
+    } else {
+        r.fd_slots.push(FdSlot { raw_fd: raw_fd, gen: gen_u64, live: true, retired: false })
+    }
+    r.fd_count += 1u64
+    FdHandle { slot: slot_u32, gen: gen_u64 }
+}
+
+/// Updates the `interest` watched for `handle`; fails `NotFound` if `handle` is stale or deregistered.
+pub fn Reactor.modify_fd(
+    mut r: Reactor,
+    handle: FdHandle,
+    interest: std.sys.Interest,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let idx = handle.slot.to_u64()
+    if idx >= r.fd_slots.len() {
+        fail std.sys.io(std.sys.IoKind.NotFound, "unknown fd handle")
+    }
+    let entry = r.fd_slots[idx]
+    if !entry.live || entry.retired || entry.gen != handle.gen {
+        fail std.sys.io(std.sys.IoKind.NotFound, "stale fd handle")
+    }
+    let tok = encode_fd_token(handle.slot, handle.gen)
+    std.sys.Poll.modify(mut r.poller, entry.raw_fd, tok, interest)?
+}
+
+/// Deregisters `handle`, advancing its non-wrapping generation (or retiring the slot at `FD_MAX_GEN`).
+/// Returns `true` if `handle` was live and deregistered, or `false` if already stale/deregistered.
+pub fn Reactor.deregister_fd(
+    mut r: Reactor,
+    handle: FdHandle,
+) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let idx = handle.slot.to_u64()
+    if idx >= r.fd_slots.len() { return false }
+    let entry = r.fd_slots[idx]
+    if !entry.live || entry.retired || entry.gen != handle.gen { return false }
+    std.sys.Poll.deregister(mut r.poller, entry.raw_fd)?
+    match next_gen_or_retire(entry.gen, FD_MAX_GEN) {
+        .Some(next_gen) => {
+            r.fd_slots[idx] = FdSlot { raw_fd: -1i32, gen: next_gen, live: false, retired: false }
+            r.fd_free.push(handle.slot)
+        },
+        .None => {
+            r.fd_slots[idx] = FdSlot { raw_fd: -1i32, gen: 0u64, live: false, retired: true }
+        },
+    }
+    if r.fd_count > 0u64 {
+        r.fd_count -= 1u64
+    }
+    true
+}
+
+/// Returns `true` if `handle` currently matches a live descriptor slot.
+pub fn Reactor.is_fd_live(r: Reactor, handle: FdHandle) -> bool {
+    let idx = handle.slot.to_u64()
+    if idx >= r.fd_slots.len() { return false }
+    let entry = r.fd_slots[idx]
+    entry.live && !entry.retired && entry.gen == handle.gen
+}
+
+/// Returns the number of live registered descriptors.
+pub fn Reactor.fd_count(r: Reactor) -> u64 {
+    r.fd_count
+}
+
+/// Returns the number of currently armed timers.
+pub fn Reactor.timer_count(r: Reactor) -> u64 {
+    r.timers.len()
+}
+
+/// Schedules a one-shot timer firing at `deadline_ns`.
+pub fn Reactor.schedule_at(mut r: Reactor, deadline_ns: u64) -> TimerHandle {
+    r.timers.schedule_at(deadline_ns)
+}
+
+/// Schedules a one-shot timer firing `delay_ns` after `now_ns`.
+pub fn Reactor.schedule_after(mut r: Reactor, now_ns: u64, delay_ns: u64) -> TimerHandle {
+    r.timers.schedule_after(now_ns, delay_ns)
+}
+
+/// Cancels an armed timer by generation-checked handle, returning `true` if cancelled.
+pub fn Reactor.cancel_timer(mut r: Reactor, handle: TimerHandle) -> bool {
+    r.timers.cancel(handle)
+}
+
+/// Returns the earliest armed timer deadline in nanoseconds, or `.None` if no timers are armed.
+pub fn Reactor.next_deadline_ns(r: Reactor) -> Option<u64> {
+    r.timers.next_deadline_ns()
+}
+
+/// Marks a registered descriptor ready under `std.sys.Poll.Test`; fails `Invalid` on `Poll.Live`.
+pub fn Reactor.mark_test_ready(
+    mut r: Reactor,
+    handle: FdHandle,
+    ready: std.sys.ReadySet,
+) fails { std.sys.IoError } {
+    let idx = handle.slot.to_u64()
+    if idx >= r.fd_slots.len() {
+        fail std.sys.io(std.sys.IoKind.NotFound, "unknown fd handle")
+    }
+    let entry = r.fd_slots[idx]
+    if !entry.live || entry.retired || entry.gen != handle.gen {
+        fail std.sys.io(std.sys.IoKind.NotFound, "stale fd handle")
+    }
+    std.sys.test_poll_ready(mut r.poller, entry.raw_fd, ready)?
+}
+
+/// Computes the effective poll timeout clamped by the nearest armed timer deadline.
+priv fn clamp_poll_wait(now_ns: u64, max_wait_ns: Option<u64>, next_dl: Option<u64>, has_due: bool) -> Option<u64> {
+    if has_due {
+        return .Some(0u64)
+    }
+    match next_dl {
+        .None => max_wait_ns,
+        .Some(dl) => {
+            let until = if dl > now_ns { dl - now_ns } else { 0u64 }
+            match max_wait_ns {
+                .Some(mw) => .Some(if until < mw { until } else { mw }),
+                .None => .Some(until),
+            }
+        },
+    }
+}
+
+/// Translates one raw `PollEvent` into a `ReactorEvent`, dropping stale-generation or retired tokens.
+priv fn translate_poll_event(r: Reactor, ev: std.sys.PollEvent) -> Option<ReactorEvent> {
+    if ev.token.raw == WAKER_TOKEN_RAW {
+        return .Some(.Woken)
+    }
+    let slot_u32 = (ev.token.raw & 0xFFFF_FFFFu64).to_u32()
+    let gen_u64 = ev.token.raw >> 32u64
+    let idx = slot_u32.to_u64()
+    if idx >= r.fd_slots.len() { return .None }
+    let entry = r.fd_slots[idx]
+    if !entry.live || entry.retired || entry.gen != gen_u64 { return .None }
+    .Some(ReactorEvent.FdReady {
+        handle: FdHandle { slot: slot_u32, gen: gen_u64 },
+        readable: ev.readable,
+        writable: ev.writable,
+        hangup: ev.hangup,
+        error: ev.error,
+    })
+}
+
+/// Runs one non-blocking reactor tick: clamps poll wait to the nearest timer deadline, polls
+/// ready FDs/wakers FIRST (preserving all due timers intact if `Poll.wait` fails), then drains
+/// due timers (`<= now_ns`) and translates ALL returned poll events without dropping excess events.
+pub fn Reactor.poll_once(
+    mut r: Reactor,
+    now_ns: u64,
+    max_wait_ns: Option<u64>,
+    mut out: Vec<ReactorEvent>,
+) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
+    let next_dl = r.timers.next_deadline_ns()
+    let has_due = match next_dl {
+        .Some(dl) => dl <= now_ns,
+        .None => false,
+    }
+    let wait_ns = clamp_poll_wait(now_ns, max_wait_ns, next_dl, has_due)
+    // Poll BEFORE draining timers so an IoError from Poll.wait never discards due timers.
+    let poll_n = std.sys.Poll.wait(mut r.poller, mut r.raw_events, wait_ns)?
+    out.clear()
+    r.due_timers.clear()
+    let due_n = r.timers.drain_due(now_ns, mut r.due_timers)
+    for i in 0u64..due_n {
+        out.push(ReactorEvent.TimerFired { handle: r.due_timers[i] })
+    }
+    for i in 0u64..poll_n {
+        if translate_poll_event(r, r.raw_events[i]) is .Some(rev) {
+            out.push(rev)
+        }
+    }
+    out.len()
+}
+
+/// Drives the reactor until `should_stop()` returns `true`, `on_event` returns `false`, or
+/// `max_ticks` (`0` = unbounded) ticks complete. Returns the number of ticks executed.
+pub fn Reactor.run_loop(
+    mut r: Reactor,
+    max_ticks: u64,
+    max_wait_ns: Option<u64>,
+    now_fn: || -> u64 from { now_fn },
+    should_stop: || -> bool from { should_stop },
+    on_event: |ReactorEvent| -> bool from { on_event },
+) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<ReactorEvent> = Vec.with_capacity(r.event_cap_hint)
+    let ticks: u64 = 0u64
+    loop {
+        if should_stop() { break }
+        if max_ticks > 0u64 && ticks >= max_ticks { break }
+        let now_ns = now_fn()
+        let count = r.poll_once(now_ns, max_wait_ns, mut events)?
+        ticks += 1u64
+        let keep_going = for i in 0u64..count {
+            if !on_event(events[i]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !keep_going { break }
+    }
+    ticks
+}
+
+/// Drives the reactor until `tok` is cancelled, `on_event` returns `false`, or `max_ticks`
+/// (`0` = unbounded) ticks complete. Returns the number of ticks executed.
+pub fn Reactor.run_loop_cancel(
+    mut r: Reactor,
+    tok: std.tasks.CancelToken,
+    max_ticks: u64,
+    max_wait_ns: Option<u64>,
+    now_fn: || -> u64 from { now_fn },
+    on_event: |ReactorEvent| -> bool from { on_event },
+) -> u64 needs { std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let events: Vec<ReactorEvent> = Vec.with_capacity(r.event_cap_hint)
+    let eff_wait: Option<u64> = if std.tasks.scope_watches(tok) {
+        max_wait_ns
+    } else {
+        match max_wait_ns {
+            .Some(mw) => .Some(if mw < REACTOR_DETACHED_CANCEL_SLICE_NS { mw } else { REACTOR_DETACHED_CANCEL_SLICE_NS }),
+            .None => .Some(REACTOR_DETACHED_CANCEL_SLICE_NS),
+        }
+    }
+    let ticks: u64 = 0u64
+    loop {
+        if tok.is_cancelled() || std.tasks.scope_cancelled() { break }
+        if max_ticks > 0u64 && ticks >= max_ticks { break }
+        let now_ns = now_fn()
+        let count = r.poll_once(now_ns, eff_wait, mut events)?
+        ticks += 1u64
+        let keep_going = for i in 0u64..count {
+            if !on_event(events[i]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !keep_going { break }
+    }
+    ticks
+}

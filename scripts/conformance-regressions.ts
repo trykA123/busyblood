@@ -260,7 +260,7 @@ export function runAstraR1Regressions(ctx: ConformanceCtx): void {
     check(rBdiffP.rc === 0 && rBdiffP.out.trim().split("\t").length === 5, "bdiff_porcelain", rBdiffP.out);
     check(rBdiffS.rc === 0 && rBdiffS.out.trim().split("\t").length === 5, "bdiff_stat_tsv", rBdiffS.out);
 
-    // busyblood cheatsheet, list, for, and capability inventory sync (22 binaries)
+    // busyblood cheatsheet, list, for, and capability inventory sync (24 binaries)
     const rBbC = run("busyblood", ["--cheatsheet"]);
     const rBbL = run("busyblood", ["--list", "--json"]);
     const jBbL = jsonOf(rBbL, "bb_list");
@@ -268,9 +268,12 @@ export function runAstraR1Regressions(ctx: ConformanceCtx): void {
     const toolsList: any[] = jBbL?.tools ?? [];
     const byName = (nm: string) => toolsList.find((x: any) => x.name === nm);
     check(rBbC.rc === 0 && rBbC.out.includes("bjsonl") && rBbC.out.includes("bpty") && rBbC.out.includes("bdeps") && rBbC.out.includes("bwatch") && rBbC.out.includes("bslot")
-      && rBbL.rc === 0 && toolsList.length === 22
+      && rBbC.out.includes("bpoly") && rBbC.out.includes("bmcp")
+      && rBbL.rc === 0 && toolsList.length === 24
       && byName("bsql")?.caps?.includes("Random") && byName("barc")?.caps?.includes("Random")
       && byName("bpty")?.caps?.includes("Process") && byName("bslot")?.caps?.includes("Process")
+      && byName("bpoly")?.caps?.includes("Scheduler") && !byName("bpoly")?.caps?.includes("Clock")
+      && byName("bmcp")?.caps?.includes("Clock") && byName("bmcp")?.caps?.includes("Random") && byName("bmcp")?.caps?.includes("Scheduler")
       && !toolsList.some((x: any) => x.caps?.includes("Net"))
       && toolsList.filter((x: any) => x.caps?.includes("Process")).length === 2
       && rBbF.rc === 0 && jsonOf(rBbF, "bb_for")?.tool === "byq", "busyblood_caps_and_router", rBbL.out);
@@ -279,6 +282,8 @@ export function runAstraR1Regressions(ctx: ConformanceCtx): void {
     check(jsonOf(run("busyblood", ["for", "pty", "--json"]), "bb_for_pty")?.tool === "bpty", "bb_for_pty");
     check(jsonOf(run("busyblood", ["for", "watch", "--json"]), "bb_for_watch")?.tool === "bwatch", "bb_for_watch");
     check(jsonOf(run("busyblood", ["for", "slot", "--json"]), "bb_for_slot")?.tool === "bslot", "bb_for_slot");
+    check(jsonOf(run("busyblood", ["for", "polyfill", "--json"]), "bb_for_bpoly")?.tool === "bpoly", "bb_for_bpoly");
+    check(jsonOf(run("busyblood", ["for", "mcp", "--json"]), "bb_for_bmcp")?.tool === "bmcp", "bb_for_bmcp");
   }
 
   // F. Phase 1b v0.2.0 expansion conformance: bjsonl, bpty, bdeps (+ bmermaid check), bwatch
@@ -365,5 +370,63 @@ export function runAstraR1Regressions(ctx: ConformanceCtx): void {
     check(run("bslot", ["run", "--bucket", "bogus", "--json", "--", "/bin/true"]).rc === 2, "bslot_bad_bucket");
     const rSlotMiss = run("bslot", ["run", "--no-cgroup", "--json", "--", "no_such_bslot_bin_99182"]);
     check(rSlotMiss.rc === 127 && jsonOf(rSlotMiss, "bslot_missing_bin")?.code === "io_not_found", "bslot_missing_bin", rSlotMiss.out);
+  }
+
+  // G. v0.3.0 conformance: bpoly (scan, parity, caps, --help, invalid flag) and bmcp (--help, --list-tools, stdio JSON-RPC, confinement)
+  {
+    // bpoly: help, scan --json, --strict on untagged, caps --json, invalid flag rc=2
+    const rPolyHelp = run("bpoly", ["--help"]);
+    check(rPolyHelp.rc === 0 && rPolyHelp.out.includes("scan") && rPolyHelp.out.includes("parity") && rPolyHelp.out.includes("caps"), "bpoly_help", rPolyHelp.out);
+    check(run("bpoly", ["scan", "--bogus-flag", "--json"]).rc === 2, "bpoly_invalid_flag");
+
+    const polyWs = join(tmp, "poly_ws");
+    mkdirSync(join(polyWs, "libs", "demo"), { recursive: true });
+    writeFileSync(join(polyWs, "workspace.blood"), 'Workspace {\n    toolchain: "0.0.26"\n    members: ["libs/*"]\n    grants: []\n}\n');
+    writeFileSync(join(polyWs, "libs", "demo", "package.blood"), 'Package {\n    name: "demo"\n    src: "."\n    caps: []\n}\n');
+    writeFileSync(join(polyWs, "libs", "demo", "lib.blood"), '/// demo\nnamespace demo\n// blood-polyfill(0.0.26): sample_shim -> retire when std lands\npub fn x() -> u64 { 1 }\n');
+    writeFileSync(join(polyWs, "libs", "POLYFILLS.md"), '| Marker Tag |\n| :--- |\n| `// blood-polyfill(0.0.26): sample_shim` |\n');
+
+    const rPolyScan = run("bpoly", ["scan", polyWs, "--strict", "--json"]);
+    const jPolyScan = jsonOf(rPolyScan, "bpoly_scan_clean");
+    check(rPolyScan.rc === 0 && jPolyScan?.schema_version === "bpoly.scan.v1" && jPolyScan?.ok === true && jPolyScan?.summary?.current === 1, "bpoly_scan_clean", rPolyScan.out);
+
+    const rPolyCaps = run("bpoly", ["caps", polyWs, "--strict", "--json"]);
+    const jPolyCaps = jsonOf(rPolyCaps, "bpoly_caps_clean");
+    check(rPolyCaps.rc === 0 && jPolyCaps?.schema_version === "bpoly.caps.v1" && jPolyCaps?.ok === true, "bpoly_caps_clean", rPolyCaps.out);
+
+    writeFileSync(join(polyWs, "libs", "demo", "untagged.blood"), '/// bad\nnamespace demo\n// TODO(blood 0.0.26): untagged\npub fn y() -> u64 { 2 }\n');
+    const rPolyStrict = run("bpoly", ["scan", polyWs, "--strict", "--json"]);
+    check(rPolyStrict.rc === 1 && (jsonOf(rPolyStrict, "bpoly_scan_untagged")?.untagged?.length ?? 0) >= 1, "bpoly_scan_untagged", rPolyStrict.out);
+
+    // bmcp: help, --list-tools --json, invalid flag rc=2, JSON-RPC initialize + tools/list + confined tools/call + escape reject
+    const rMcpHelp = run("bmcp", ["--help"]);
+    check(rMcpHelp.rc === 0 && rMcpHelp.out.includes("--list-tools") && rMcpHelp.out.includes("--root"), "bmcp_help", rMcpHelp.out);
+    check(run("bmcp", ["--bogus-flag", "--json"]).rc === 2, "bmcp_invalid_flag");
+    check(run("bmcp", ["--max-bytes", "0", "--json"]).rc === 2, "bmcp_max_bytes_zero");
+
+    const rMcpList = run("bmcp", ["--list-tools", "--json"]);
+    const jMcpList = jsonOf(rMcpList, "bmcp_list_tools");
+    check(rMcpList.rc === 0 && Array.isArray(jMcpList?.tools) && jMcpList.tools.length === 7, "bmcp_list_tools", rMcpList.out);
+
+    const mcpRoot = join(tmp, "mcp_root");
+    mkdirSync(mcpRoot, { recursive: true });
+    writeFileSync(join(mcpRoot, "notes.md"), "# Heading\n\nHello MCP.\n");
+    const rpcReq = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "conf", version: "1" } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "bdoc_slice", arguments: { path: "notes.md" } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "bdoc_slice", arguments: { path: "../doc.md" } } }),
+    ].join("\n") + "\n";
+    const rMcpRpc = run("bmcp", ["--root", mcpRoot], undefined, Buffer.from(rpcReq, "utf8"));
+    const rpcLines = rMcpRpc.out.trim().split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } });
+    check(
+      rMcpRpc.rc === 0 && rpcLines.length === 4
+      && rpcLines[0]?.result?.serverInfo?.name === "bmcp"
+      && rpcLines[1]?.result?.tools?.length === 7
+      && rpcLines[2]?.result?.isError !== true && String(rpcLines[2]?.result?.content?.[0]?.text ?? "").includes("Heading")
+      && rpcLines[3]?.result?.isError === true,
+      "bmcp_stdio_rpc_and_confinement",
+      rMcpRpc.out,
+    );
   }
 }

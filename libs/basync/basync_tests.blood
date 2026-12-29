@@ -1,0 +1,459 @@
+/// Unit and multi-threaded PoolTasks tests for Notify, Oneshot, Watch, and Broadcast.
+namespace basync
+
+/// Parks briefly via WaitFlag without calling `std.tasks.sleep` while waiting for an atomic/queue condition.
+priv fn wait_until(cond: || -> bool from { cond }) {
+    let wf = std.sync.WaitFlag.new()
+    while !cond() {
+        let _ = wf.wait_timeout(200_000u64)
+    }
+    std.sync.WaitFlag.close(move wf)
+}
+
+test "Notify stored permit, coalescing, and notify_waiters non-storing semantics" {
+    let n = Notify.new()
+    defer Notify.close(move n)
+
+    assert !n.has_permit()
+    assert !n.try_consume()
+    assert !n.wait_timeout(0u64)
+
+    // notify_waiters with no parked waiters must NOT store a permit.
+    n.notify_waiters()
+    assert !n.has_permit()
+    assert !n.wait_timeout(0u64)
+
+    // notify_one stores at most 1 permit; multiple calls coalesce.
+    n.notify_one()
+    n.notify_one()
+    assert n.has_permit()
+    n.wait()
+    assert !n.has_permit()
+    assert !n.wait_timeout(0u64)
+
+    // try_consume consumes stored permit non-blockingly.
+    n.notify_one()
+    assert n.try_consume()
+    assert !n.try_consume()
+}
+
+test "Notify multi-threaded notify_waiters, FIFO notify_one, timeout, and cancel" {
+    provide { std.tasks.PoolTasks } {
+        let n = Notify.new()
+        defer Notify.close(move n)
+        let n_shared = n.share()
+        defer Notify.close(move n_shared)
+        let woken = std.sync.Atomic.new(0u64)
+
+        scope {
+            let t1 = fork {
+                n.wait()
+                let _ = woken.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            let t2 = fork {
+                n_shared.wait()
+                let _ = woken.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            let t3 = fork {
+                n.wait()
+                let _ = woken.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            wait_until() { n.waiter_count() == 3u64 }
+            n.notify_waiters()
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+        }
+        assert woken.load(std.sync.Ordering.Acquire) == 3u64
+        assert !n.has_permit()
+        assert n.waiter_count() == 0u64
+
+        // One-by-one notify_one wakes parked waiters cleanly.
+        let one_count = std.sync.Atomic.new(0u64)
+        scope {
+            let w1 = fork {
+                n.wait()
+                let _ = one_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            let w2 = fork {
+                n.wait()
+                let _ = one_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            wait_until() { n.waiter_count() == 2u64 }
+            n.notify_one()
+            wait_until() { one_count.load(std.sync.Ordering.Acquire) == 1u64 }
+            assert n.waiter_count() == 1u64
+            n.notify_one()
+            w1.join_ok()
+            w2.join_ok()
+        }
+        assert one_count.load(std.sync.Ordering.Acquire) == 2u64
+
+        // Timeout unlinks waiter cleanly.
+        assert !n.wait_timeout(2_000_000u64)
+        assert n.waiter_count() == 0u64
+
+        // CancelSource cancels wait_cancel mid-wait without leaving stale waiter.
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        scope {
+            let bg = fork {
+                wait_until() { n.waiter_count() == 1u64 }
+                cs.cancel()
+            }
+            let tok = cs.token()
+            let st = n.wait_cancel(tok, .Some(2_000_000_000u64))
+            assert st == WaitStatus.Cancelled
+            bg.join_ok()
+        }
+        assert n.waiter_count() == 0u64
+
+        // Pre-cancelled token does not steal a stored permit.
+        n.notify_one()
+        let tok2 = cs.token()
+        assert n.wait_cancel(tok2, .Some(50_000_000u64)) == WaitStatus.Cancelled
+        assert n.has_permit()
+        assert n.try_consume()
+    }
+}
+
+test "Oneshot single value, receiver-closed backpressure, sender-close wakeup, and cancel" {
+    let (tx1, rx1) = oneshot<u64>()
+    assert !tx1.is_closed()
+    assert rx1.try_recv() == .Err(.Empty)
+    assert tx1.send(42u64) == .Ok(())
+    assert rx1.is_closed()
+    assert rx1.try_recv() == .Ok(42u64)
+    assert rx1.try_recv() == .Err(.Closed)
+    OneshotRx.close(move rx1)
+
+    let (tx2, rx2) = oneshot<u64>()
+    OneshotRx.close(move rx2)
+    assert tx2.is_closed()
+    assert tx2.send(99u64) == .Err(99u64)
+
+    provide { std.tasks.PoolTasks } {
+        let (tx3, rx3) = oneshot<str>()
+        defer OneshotRx.close(move rx3)
+        let tx3_ch = std.sync.Channel.new<OneshotTx<str>>(1u64)
+        let s3 = tx3_ch.try_send(move tx3)
+        match move s3 {
+            .Ok(_) => (),
+            .Err(.Full { item }) => OneshotTx.close(move item),
+            .Err(.Closed { item }) => OneshotTx.close(move item),
+        }
+        scope {
+            let f = fork {
+                wait_until() { rx3.has_waiter() }
+                let got = try tx3_ch.recv()
+                match move got {
+                    .Ok(tx_in) => {
+                        let _ = tx_in.send("hello-reply")
+                    },
+                    .Err(_) => (),
+                }
+            }
+            assert rx3.recv() == .Ok("hello-reply")
+            f.join_ok()
+        }
+        std.sync.Channel.close_drain(move tx3_ch) { move tx_rem => OneshotTx.close(move tx_rem) }
+
+        let (tx4, rx4) = oneshot<u64>()
+        defer OneshotRx.close(move rx4)
+        let tx4_ch = std.sync.Channel.new<OneshotTx<u64>>(1u64)
+        let s4 = tx4_ch.try_send(move tx4)
+        match move s4 {
+            .Ok(_) => (),
+            .Err(.Full { item }) => OneshotTx.close(move item),
+            .Err(.Closed { item }) => OneshotTx.close(move item),
+        }
+        scope {
+            let f = fork {
+                wait_until() { rx4.has_waiter() }
+                let got = try tx4_ch.recv()
+                match move got {
+                    .Ok(tx_in) => OneshotTx.close(move tx_in),
+                    .Err(_) => (),
+                }
+            }
+            assert rx4.recv() == .Err(.Closed)
+            f.join_ok()
+        }
+        std.sync.Channel.close_drain(move tx4_ch) { move tx_rem => OneshotTx.close(move tx_rem) }
+
+        let (tx5, rx5) = oneshot<u64>()
+        defer OneshotTx.close(move tx5)
+        defer OneshotRx.close(move rx5)
+        assert rx5.recv_timeout(2_000_000u64) == .Err(.Timeout)
+
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        scope {
+            let f = fork {
+                wait_until() { rx5.has_waiter() }
+                cs.cancel()
+            }
+            let tok = cs.token()
+            assert rx5.recv_cancel(tok, .Some(2_000_000_000u64)) == .Err(.Cancelled)
+            f.join_ok()
+        }
+    }
+}
+
+test "Oneshot regression: try_recv never reports Closed on queued reply and concurrent waiters all wake" {
+    provide { std.tasks.PoolTasks } {
+        // 1. High-iteration concurrent send vs try_recv race: queued reply must never appear as Closed.
+        for iter in 0u64..64u64 {
+            let (tx, rx) = oneshot<u64>()
+            defer OneshotRx.close(move rx)
+            let tx_ch = std.sync.Channel.new<OneshotTx<u64>>(1u64)
+            let sr = tx_ch.try_send(move tx)
+            match move sr {
+                .Ok(_) => (),
+                .Err(.Full { item }) => OneshotTx.close(move item),
+                .Err(.Closed { item }) => OneshotTx.close(move item),
+            }
+            let ready = std.sync.Barrier.new(2u64)
+            scope {
+                let sender = fork {
+                    let _ = ready.wait()
+                    let got = try tx_ch.recv()
+                    match move got {
+                        .Ok(t) => {
+                            let _ = t.send(iter + 100u64)
+                        },
+                        .Err(_) => (),
+                    }
+                }
+                let _ = ready.wait()
+                let received: Option<u64> = loop {
+                    match rx.try_recv() {
+                        .Ok(v) => break .Some(v),
+                        .Err(.Empty) => (),
+                        .Err(.Closed) => break .None,
+                        .Err(_) => break .None,
+                    }
+                }
+                sender.join_ok()
+                assert received == .Some(iter + 100u64)
+            }
+            std.sync.Channel.close_drain(move tx_ch) { move rem => OneshotTx.close(move rem) }
+        }
+
+        // 2. Two concurrent waiters borrowing OneshotRx both wake cleanly (1 Ok, 1 Closed, 0 hangs).
+        let (tx_m, rx_m) = oneshot<u64>()
+        defer OneshotRx.close(move rx_m)
+        scope {
+            let w1 = fork { rx_m.recv_timeout(2_000_000_000u64) }
+            let w2 = fork { rx_m.recv_timeout(2_000_000_000u64) }
+            wait_until() { rx_m.waiter_count() == 2u64 }
+            assert tx_m.send(555u64) == .Ok(())
+            let r1 = w1.join_ok()
+            let r2 = w2.join_ok()
+            let ok_n = (if r1 == .Ok(555u64) { 1u64 } else { 0u64 }) + (if r2 == .Ok(555u64) { 1u64 } else { 0u64 })
+            let closed_n = (if r1 == .Err(.Closed) { 1u64 } else { 0u64 }) + (if r2 == .Err(.Closed) { 1u64 } else { 0u64 })
+            assert ok_n == 1u64
+            assert closed_n == 1u64
+        }
+        assert rx_m.waiter_count() == 0u64
+    }
+}
+
+test "Watch monotonic version, send_replace, multi-subscriber fan-out, and sender close" {
+    let (tx, rx) = watch<u64>(10u64)
+    assert tx.version() == 0u64
+    assert rx.version() == 0u64
+    assert rx.seen_version() == 0u64
+    assert !rx.has_changed()
+    assert rx.borrow_clone() == 10u64
+
+    assert tx.send(20u64) == 1u64
+    assert rx.has_changed()
+    assert rx.borrow_clone() == 20u64
+    rx.mark_unchanged()
+    assert !rx.has_changed()
+    assert rx.seen_version() == 1u64
+
+    let prev = tx.send_replace(30u64)
+    assert prev == 20u64
+    assert tx.version() == 2u64
+    assert rx.borrow_and_update() == 30u64
+    assert !rx.has_changed()
+
+    let rx_late = tx.subscribe()
+    assert tx.receiver_count() == 2u64
+    assert !rx_late.has_changed()
+    assert rx_late.borrow_clone() == 30u64
+
+    provide { std.tasks.PoolTasks } {
+        let rx_a = rx.subscribe()
+        let rx_b = tx.subscribe()
+        defer WatchRx.close(move rx_a)
+        defer WatchRx.close(move rx_b)
+        assert tx.receiver_count() == 4u64
+        let saw_v3 = std.sync.Latch.new(2u64)
+        scope {
+            let f1 = fork {
+                let v = rx_a.changed_timeout(2_000_000_000u64)
+                assert v == .Ok(3u64)
+                assert rx_a.borrow_clone() == 77u64
+                saw_v3.count_down()
+                assert rx_a.changed_timeout(2_000_000_000u64) == .Err(.Closed)
+            }
+            let f2 = fork {
+                let v = rx_b.changed_timeout(2_000_000_000u64)
+                assert v == .Ok(3u64)
+                assert rx_b.borrow_clone() == 77u64
+                saw_v3.count_down()
+                assert rx_b.changed_timeout(2_000_000_000u64) == .Err(.Closed)
+            }
+            wait_until() { tx.waiter_count() == 2u64 }
+            assert tx.send(77u64) == 3u64
+            saw_v3.wait()
+            wait_until() { tx.waiter_count() == 2u64 }
+            WatchTx.close(move tx)
+            f1.join_ok()
+            f2.join_ok()
+        }
+    }
+    assert rx.is_closed()
+    assert rx.changed_timeout(50_000_000u64) == .Ok(3u64)
+    assert rx.changed_timeout(50_000_000u64) == .Err(.Closed)
+    WatchRx.close(move rx_late)
+    WatchRx.close(move rx)
+}
+
+test "Watch changed_cancel and multi-sender WatchTx.share close semantics" {
+    provide { std.tasks.PoolTasks } {
+        let (tx, rx) = watch<u64>(1u64)
+        let tx2 = tx.share()
+        defer WatchRx.close(move rx)
+        assert rx.changed_timeout(2_000_000u64) == .Err(.Timeout)
+
+        // Closing one of two shared senders leaves the channel open.
+        WatchTx.close(move tx2)
+        assert !rx.is_closed()
+
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        scope {
+            let f = fork {
+                wait_until() { tx.waiter_count() == 1u64 }
+                cs.cancel()
+            }
+            let tok = cs.token()
+            assert rx.changed_cancel(tok, .Some(2_000_000_000u64)) == .Err(.Cancelled)
+            f.join_ok()
+        }
+        WatchTx.close(move tx)
+        assert rx.is_closed()
+    }
+}
+
+test "Broadcast fan-out, ring overflow Lagged(n), close, timeout, and cancel" {
+    let (tx, rx_fast) = broadcast<u64>(3u64)
+    let rx_slow = tx.subscribe()
+    assert tx.capacity() == 3u64
+    assert tx.receiver_count() == 2u64
+
+    for i in 0u64..6u64 {
+        let _ = tx.send(i)
+        assert rx_fast.try_recv() == .Ok(i)
+    }
+    assert rx_fast.try_recv() == .Err(.Empty)
+    assert tx.len_sent() == 6u64
+
+    assert rx_slow.try_recv() == .Err(BroadcastError.Lagged { skipped: 3u64 })
+    assert rx_slow.try_recv() == .Ok(3u64)
+    assert rx_slow.try_recv() == .Ok(4u64)
+    assert rx_slow.try_recv() == .Ok(5u64)
+    assert rx_slow.try_recv() == .Err(.Empty)
+
+    let rx_re = rx_slow.resubscribe()
+    assert tx.send(99u64) == 3u64
+    assert rx_re.try_recv() == .Ok(99u64)
+
+    BroadcastRx.close(move rx_re)
+    BroadcastRx.close(move rx_slow)
+    BroadcastRx.close(move rx_fast)
+    BroadcastTx.close(move tx)
+
+    // Capacity 0 clamps safely to 1, and shared senders close only when final sender closes.
+    let b0 = BroadcastTx.new<u64>(0u64)
+    assert b0.capacity() == 1u64
+    let b0_share = b0.share()
+    let b0_rx = b0.subscribe()
+    BroadcastTx.close(move b0_share)
+    let _ = b0.send(7u64)
+    assert b0_rx.try_recv() == .Ok(7u64)
+    BroadcastTx.close(move b0)
+    assert b0_rx.try_recv() == .Err(.Closed)
+    BroadcastRx.close(move b0_rx)
+
+    provide { std.tasks.PoolTasks } {
+        let (btx, brx0) = broadcast<u64>(32u64)
+        let brx1 = btx.subscribe()
+        let brx2 = btx.subscribe()
+        defer BroadcastRx.close(move brx0)
+        defer BroadcastRx.close(move brx1)
+        defer BroadcastRx.close(move brx2)
+        scope {
+            let w0 = fork {
+                let sum: u64 = 0u64
+                loop {
+                    match brx0.recv_timeout(2_000_000_000u64) {
+                        .Ok(v) => sum += v,
+                        .Err(.Closed) => break,
+                        .Err(_) => assert false,
+                    }
+                }
+                sum
+            }
+            let w1 = fork {
+                let sum: u64 = 0u64
+                loop {
+                    match brx1.recv_timeout(2_000_000_000u64) {
+                        .Ok(v) => sum += v,
+                        .Err(.Closed) => break,
+                        .Err(_) => assert false,
+                    }
+                }
+                sum
+            }
+            let w2 = fork {
+                let sum: u64 = 0u64
+                loop {
+                    match brx2.recv() {
+                        .Ok(v) => sum += v,
+                        .Err(.Closed) => break,
+                        .Err(_) => assert false,
+                    }
+                }
+                sum
+            }
+            for k in 1u64..=10u64 {
+                let _ = btx.send(k)
+            }
+            BroadcastTx.close(move btx)
+            assert w0.join_ok() == 55u64
+            assert w1.join_ok() == 55u64
+            assert w2.join_ok() == 55u64
+        }
+
+        let (ctx, crx) = broadcast<u64>(4u64)
+        defer BroadcastTx.close(move ctx)
+        defer BroadcastRx.close(move crx)
+        assert crx.recv_timeout(2_000_000u64) == .Err(.Timeout)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        scope {
+            let f = fork {
+                wait_until() { ctx.waiter_count() == 1u64 }
+                cs.cancel()
+            }
+            let tok = cs.token()
+            assert crx.recv_cancel(tok, .Some(2_000_000_000u64)) == .Err(.Cancelled)
+            f.join_ok()
+        }
+    }
+}

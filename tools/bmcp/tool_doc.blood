@@ -1,0 +1,308 @@
+/// `bdoc_slice` MCP tool handler: GFM Markdown TOC and byte-faithful section slicer via `pkg/md`.
+namespace bmcp
+
+priv const MAX_DOC_BYTES: u64 = 16_777_216u64
+
+priv struct DocHeading {
+    priv level: u64
+    priv title: str
+    priv slug: str
+    priv start_line: u64
+    priv end_line: u64
+    priv start_byte: u64
+    priv end_byte: u64
+}
+
+priv struct DocSlugCounter {
+    priv key: str
+    priv next: u64
+}
+
+priv struct DocParseCtx {
+    priv src_len: u64
+    priv line_starts: Vec<u64>
+    priv headings: Vec<DocHeading>
+    priv seen_slugs: Vec<DocSlugCounter>
+    priv quote_depth: u64
+    priv list_depth: u64
+}
+
+priv fn doc_line_starts(bytes: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let nl = std.bytes.find_byte(bytes, pos, bytes.len(), '\n')
+        if nl >= bytes.len() { break }
+        starts.push(nl + 1)
+        pos = nl + 1
+    }
+    starts
+}
+
+priv fn doc_line_of_byte(starts: [u64], off: u64) -> u64 {
+    if starts.is_empty() { return 1 }
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= off { lo = mid } else { hi = mid }
+    }
+    lo + 1
+}
+
+priv fn doc_count_lines(bytes: [u8]) -> u64 {
+    if bytes.is_empty() { return 0 }
+    let lines: u64 = 0
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        lines += 1
+        let nl = std.bytes.find_byte(bytes, pos, bytes.len(), '\n')
+        if nl >= bytes.len() { break }
+        pos = nl + 1
+    }
+    lines
+}
+
+priv fn doc_slugify(title: str) -> str {
+    let bs: [u8] = title
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if std.text.is_ascii_alnum(b) {
+            out.push_byte(std.text.ascii_lower(b))
+            dash = false
+        } else if b == '_' || b >= 0x80u8 {
+            out.push_byte(b)
+            dash = false
+        } else if (b == ' ' || b == '-' || b == '\t' || b == '\n') && out.len() > 0 && !dash {
+            out.push_byte('-')
+            dash = true
+        }
+    }
+    let s = out.into_str_lossy()
+    if s.ends_with("-") { s[0..s.len() - 1].clone() } else { s }
+}
+
+priv fn doc_unique_slug(base: str, mut seen: Vec<DocSlugCounter>) -> str {
+    let key = if base.is_empty() { "section" } else { base.clone() }
+    let found: Option<u64> = .None
+    for i in 0..seen.len() {
+        if seen[i].key == key {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .None {
+        seen.push(DocSlugCounter { key: key.clone(), next: 1 })
+        return key
+    }
+    let idx = found ?? 0u64
+    let n = seen[idx].next
+    loop {
+        let cand = "${key}-${n}"
+        let exists = for item in seen.view_of() {
+            if item.key == cand { break true }
+        } else { false }
+        if !exists {
+            seen[idx].next = n + 1
+            seen.push(DocSlugCounter { key: cand.clone(), next: 1 })
+            return cand
+        }
+        n += 1
+    }
+}
+
+priv fn doc_inline_text(bytes: [u8], mut inlines: md.Inlines) -> str {
+    let buf = std.bytes.Bytes.new()
+    inlines.parse(bytes) { ev =>
+        match ev {
+            .Text { text } => buf.push_bytes(text),
+            .Code { text } => buf.push_bytes(text),
+            .Autolink { text, .. } => buf.push_bytes(text),
+            .Break { .. } => buf.push_byte(' '),
+            _ => (),
+        }
+    }
+    buf.into_str_lossy()
+}
+
+priv fn parse_doc_headings(src: str) -> (Vec<DocHeading>, u64) {
+    let src_bytes: [u8] = src
+    let total_lines = doc_count_lines(src_bytes)
+    let ctx = DocParseCtx {
+        src_len: src_bytes.len(),
+        line_starts: doc_line_starts(src_bytes),
+        headings: [],
+        seen_slugs: [],
+        quote_depth: 0,
+        list_depth: 0,
+    }
+    md.parse_events(src, .Gfm) { batch, mut inlines =>
+        let evs = batch.events
+        let ls = ctx.line_starts.view_of()
+        for i in 0..evs.len() {
+            let src_sp = batch.sources[i]
+            match evs[i] {
+                .Quote { count } => { ctx.quote_depth += count },
+                .EndQuote { count } => {
+                    ctx.quote_depth = if ctx.quote_depth >= count { ctx.quote_depth - count } else { 0 }
+                },
+                .Item { position, .. } => {
+                    if position is .First { .. } { ctx.list_depth += 1 }
+                },
+                .EndList { count, .. } => {
+                    ctx.list_depth = if ctx.list_depth >= count { ctx.list_depth - count } else { 0 }
+                },
+                .Heading { level, text } => {
+                    let title = doc_inline_text(text.slice(batch.text), mut inlines)
+                    if ctx.quote_depth == 0 && ctx.list_depth == 0 {
+                        let start_byte = src_sp.start
+                        let start_line = doc_line_of_byte(ls, start_byte)
+                        let slug = doc_unique_slug(doc_slugify(title), mut ctx.seen_slugs)
+                        ctx.headings.push(DocHeading {
+                            level,
+                            title: move title,
+                            slug: move slug,
+                            start_line,
+                            end_line: start_line,
+                            start_byte,
+                            end_byte: ctx.src_len,
+                        })
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    let ls = ctx.line_starts.view_of()
+    let n = ctx.headings.len()
+    for k in 0..n {
+        let sub_end = ctx.src_len
+        let lvl = ctx.headings[k].level
+        for j in (k + 1)..n {
+            if ctx.headings[j].level <= lvl {
+                sub_end = ctx.headings[j].start_byte
+                break
+            }
+        }
+        ctx.headings[k].end_byte = sub_end
+        ctx.headings[k].end_line = if sub_end > ctx.headings[k].start_byte {
+            doc_line_of_byte(ls, sub_end - 1)
+        } else {
+            ctx.headings[k].start_line
+        }
+    }
+    (move ctx.headings, total_lines)
+}
+
+priv fn match_heading_index(headings: [DocHeading], query: str) -> Result<u64, ToolError> {
+    let q_trim = query.trim()
+    if q_trim.is_empty() {
+        return .Err(tool_err("invalid_argument", "heading query must not be empty"))
+    }
+    let q_slug_cand = if q_trim.starts_with("#") { q_trim[1..q_trim.len()].trim() } else { q_trim.clone() }
+    let q_low = blex.ascii_lower(q_trim)
+    let q_slug_low = blex.ascii_lower(q_slug_cand)
+
+    for i in 0..headings.len() {
+        if blex.ascii_lower(headings[i].slug) == q_slug_low { return .Ok(i) }
+    }
+    for i in 0..headings.len() {
+        if blex.ascii_lower(headings[i].title.trim()) == q_low { return .Ok(i) }
+    }
+    let q_norm = doc_slugify(q_slug_cand)
+    if !q_norm.is_empty() {
+        for i in 0..headings.len() {
+            if headings[i].slug == q_norm { return .Ok(i) }
+        }
+    }
+    let matches: Vec<str> = []
+    let last_idx: u64 = 0
+    for i in 0..headings.len() {
+        if blex.ascii_lower(headings[i].title).contains(q_low)
+            || blex.ascii_lower(headings[i].slug).contains(q_slug_low)
+        {
+            last_idx = i
+            matches.push(headings[i].slug.clone())
+        }
+    }
+    if matches.len() == 1 {
+        return .Ok(last_idx)
+    }
+    if matches.len() > 1 {
+        return .Err(tool_err(
+            "section_ambiguous",
+            "heading '${q_trim}' matched ${matches.len()} sections: ${std.text.join(matches, ", ")}",
+        ))
+    }
+    .Err(tool_err("section_not_found", "heading not found: '${q_trim}'"))
+}
+
+/// Runs `bdoc_slice` on `{ path, heading?, max_bytes? }` and returns compact JSON.
+pub fn run_bdoc_slice(args: bjson.JValue, guard: RootGuard) -> str needs { std.sys.Fs } fails { ToolError } {
+    let raw_path = jobj_req_str(args, "path")?
+    let heading_opt = jobj_opt_str(args, "heading")?
+    let max_bytes = jobj_opt_u64(args, "max_bytes", 0u64, HARD_MAX_OUTPUT_BYTES)?
+    let (resolved, raw) = guard.read_confined_bytes(raw_path, MAX_DOC_BYTES)?
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let (headings, total_lines) = parse_doc_headings(text)
+
+    let want_heading: Option<str> = match heading_opt {
+        .Some(h) if !h.trim().is_empty() => .Some(h),
+        _ => .None,
+    }
+    if want_heading is .None {
+        let w = bjson.PrettyJson.with_capacity(512, false)
+        w.begin_object()
+        w.key("path", true); w.str_val(resolved)
+        w.key("mode", false); w.str_val("toc")
+        w.key("total_lines", false); w.u64_val(total_lines)
+        w.key("total_bytes", false); w.u64_val(text.len())
+        w.key("heading_count", false); w.u64_val(headings.len())
+        w.key("toc", false)
+        w.begin_array()
+        for i in 0..headings.len() {
+            let h = headings[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("level", true); w.u64_val(h.level)
+            w.key("title", false); w.str_val(h.title)
+            w.key("slug", false); w.str_val(h.slug)
+            w.key("start_line", false); w.u64_val(h.start_line)
+            w.key("end_line", false); w.u64_val(h.end_line)
+            w.key("bytes", false); w.u64_val(h.end_byte - h.start_byte)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return w.into_str()
+    }
+
+    let q = want_heading ?? ""
+    let idx = match match_heading_index(headings.view_of(), q) {
+        .Ok(i) => i,
+        .Err(e) => fail e,
+    }
+    let h = headings[idx]
+    let full_slice = text[h.start_byte..h.end_byte].clone()
+    let (content, truncated) = if max_bytes > 0 {
+        bcore.apply_text_budget(full_slice, 0, max_bytes)
+    } else {
+        (full_slice.clone(), false)
+    }
+    let w = bjson.PrettyJson.with_capacity(content.len() + 256, false)
+    w.begin_object()
+    w.key("path", true); w.str_val(resolved)
+    w.key("mode", false); w.str_val("slice")
+    w.key("heading", false); w.str_val(h.title)
+    w.key("slug", false); w.str_val(h.slug)
+    w.key("level", false); w.u64_val(h.level)
+    w.key("start_line", false); w.u64_val(h.start_line)
+    w.key("end_line", false); w.u64_val(h.end_line)
+    w.key("total_bytes", false); w.u64_val(full_slice.len())
+    w.key("truncated", false); w.bool_val(truncated)
+    w.key("content", false); w.str_val(content)
+    w.end_object()
+    w.into_str()
+}

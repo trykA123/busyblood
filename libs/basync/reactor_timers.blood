@@ -1,0 +1,146 @@
+/// Generation-checked timer heap backing `basync.Reactor` with non-wrapping `u64` generations.
+// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+namespace basync
+
+/// Generation-checked handle to an armed reactor timer (`16 B`), immune to ABA slot reuse.
+@derive(Eq, Show, Copy)
+pub struct TimerHandle {
+    pub slot: u32,
+    pub gen: u64,
+}
+
+/// Internal per-slot non-wrapping generation and active state (`16 B`).
+@derive(Copy)
+priv struct TimerSlot {
+    gen: u64,
+    active: bool,
+    retired: bool,
+}
+
+/// Dense indexed timer table backed by `std.sys.TimerHeap` with non-wrapping ABA-safe handles.
+pub struct ReactorTimers {
+    priv heap: std.sys.TimerHeap,
+    priv slots: Vec<TimerSlot>,
+    priv free: Vec<u32>,
+    priv active_count: u64,
+}
+
+/// Advances a non-wrapping generation counter; returns `.None` at `max_gen` so the slot retires
+/// permanently rather than wrapping back to `1` and risking ABA reuse.
+priv fn next_gen_or_retire(gen: u64, max_gen: u64) -> Option<u64> {
+    if gen >= max_gen { .None } else { .Some(gen + 1u64) }
+}
+
+/// Marks a timer slot inactive, advancing its generation or permanently retiring it at `u64.MAX`.
+priv fn deactivate_timer_slot(mut t: ReactorTimers, slot_u32: u32, prev_gen: u64) {
+    let idx = slot_u32.to_u64()
+    match next_gen_or_retire(prev_gen, std.u64.MAX) {
+        .Some(next_gen) => {
+            t.slots[idx] = TimerSlot { gen: next_gen, active: false, retired: false }
+            t.free.push(slot_u32)
+        },
+        .None => {
+            t.slots[idx] = TimerSlot { gen: 0u64, active: false, retired: true }
+        },
+    }
+    if t.active_count > 0u64 {
+        t.active_count -= 1u64
+    }
+}
+
+/// Creates an empty `ReactorTimers` table.
+pub fn ReactorTimers.new() -> ReactorTimers {
+    ReactorTimers {
+        heap: std.sys.TimerHeap.new(),
+        slots: Vec.new(),
+        free: Vec.new(),
+        active_count: 0u64,
+    }
+}
+
+/// Returns the number of currently armed timers.
+pub fn ReactorTimers.len(t: ReactorTimers) -> u64 {
+    t.active_count
+}
+
+/// Returns `true` when no timers are armed.
+pub fn ReactorTimers.is_empty(t: ReactorTimers) -> bool {
+    t.active_count == 0u64
+}
+
+/// Returns `true` if `handle` refers to a live, uncancelled, unfired timer.
+pub fn ReactorTimers.is_active(t: ReactorTimers, handle: TimerHandle) -> bool {
+    let idx = handle.slot.to_u64()
+    if idx >= t.slots.len() { return false }
+    let entry = t.slots[idx]
+    entry.active && !entry.retired && entry.gen == handle.gen
+}
+
+/// Schedules a one-shot timer firing at or after `deadline_ns`.
+pub fn ReactorTimers.schedule_at(mut t: ReactorTimers, deadline_ns: u64) -> TimerHandle {
+    let slot_u32 = if !t.free.is_empty() {
+        let reused = t.free.pop() catch { std.NotFound { .. } => 0u32 }
+        let idx = reused.to_u64()
+        let cur = t.slots[idx]
+        t.slots[idx] = TimerSlot { gen: cur.gen, active: true, retired: false }
+        reused
+    } else {
+        let idx = t.slots.len()
+        let slot_id = idx.to_u32()
+        t.slots.push(TimerSlot { gen: 1u64, active: true, retired: false })
+        slot_id
+    }
+    let idx = slot_u32.to_u64()
+    let gen = t.slots[idx].gen
+    if idx < std.sys.TIMER_SLOTS {
+        t.heap.set(idx, .Some(deadline_ns))
+    }
+    t.active_count += 1u64
+    TimerHandle { slot: slot_u32, gen: gen }
+}
+
+/// Schedules a one-shot timer firing `delay_ns` after `now_ns` (saturating at `u64.MAX`).
+pub fn ReactorTimers.schedule_after(mut t: ReactorTimers, now_ns: u64, delay_ns: u64) -> TimerHandle {
+    let deadline = std.u64.saturating_add(now_ns, delay_ns)
+    t.schedule_at(deadline)
+}
+
+/// Cancels an armed timer by generation-checked handle.
+/// Returns `true` if cancelled, or `false` if already fired, cancelled, or stale.
+pub fn ReactorTimers.cancel(mut t: ReactorTimers, handle: TimerHandle) -> bool {
+    let idx = handle.slot.to_u64()
+    if idx >= t.slots.len() { return false }
+    let entry = t.slots[idx]
+    if !entry.active || entry.retired || entry.gen != handle.gen { return false }
+    if idx < std.sys.TIMER_SLOTS {
+        t.heap.set(idx, .None)
+    }
+    deactivate_timer_slot(mut t, handle.slot, entry.gen)
+    true
+}
+
+/// Returns the earliest armed timer deadline in nanoseconds, or `.None` if empty.
+pub fn ReactorTimers.next_deadline_ns(t: ReactorTimers) -> Option<u64> {
+    t.heap.next()
+}
+
+/// Drains all timers with `deadline <= now_ns` in earliest-deadline order into `out`.
+/// Returns the number of fired timers appended to `out`.
+pub fn ReactorTimers.drain_due(mut t: ReactorTimers, now_ns: u64, mut out: Vec<TimerHandle>) -> u64 {
+    let fired: u64 = 0u64
+    loop {
+        let next_slot = t.heap.pop_due(now_ns)
+        let .Some(idx) = next_slot else { break }
+        let _ = t.heap.take_fired(idx)
+        if idx < t.slots.len() {
+            let entry = t.slots[idx]
+            if entry.active && !entry.retired {
+                let handle = TimerHandle { slot: idx.to_u32(), gen: entry.gen }
+                deactivate_timer_slot(mut t, idx.to_u32(), entry.gen)
+                out.push(handle)
+                fired += 1u64
+            }
+        }
+    }
+    fired
+}

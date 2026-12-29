@@ -1,0 +1,412 @@
+/// Deterministic Poll.Test, ABA stale-token, and Poll.Live cross-thread tests for basync.Reactor.
+namespace basync
+
+/// Custom Poll layer that injects a stale-generation token `(slot=0, gen=1)` alongside live events
+/// to prove end-to-end ABA rejection inside `Reactor.poll_once`.
+priv layer StaleInjectPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        std.sys.test_poller()
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } {
+            std.sys.Poll.register(mut p, fd, token, interest)?
+        }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } {
+            std.sys.Poll.modify(mut p, fd, token, interest)?
+        }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } {
+            std.sys.Poll.deregister(mut p, fd)?
+        }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let n = provide { std.sys.Poll.Test } {
+            std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        }
+        // Inject stale event for (slot=0, gen=1) and unknown slot (slot=99, gen=1).
+        let stale_tok = std.sys.Token { raw: (1u64 << 32u64) | 0u64 }
+        let bogus_tok = std.sys.Token { raw: (1u64 << 32u64) | 99u64 }
+        out.push(std.sys.PollEvent { token: stale_tok, readable: true, writable: false, hangup: false, error: false })
+        out.push(std.sys.PollEvent { token: bogus_tok, readable: true, writable: false, hangup: false, error: false })
+        n + 2u64
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } {
+            std.sys.Poll.close(mut p)?
+        }
+    }
+}
+
+/// Custom Poll layer that fails the very first `wait` call with an IoError and succeeds afterwards,
+/// used to prove `Reactor.poll_once` never discards due timers on a failed `Poll.wait`.
+priv layer FailFirstWaitPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        std.sys.test_poller()
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } {
+            std.sys.Poll.register(mut p, fd, token, interest)?
+        }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } {
+            std.sys.Poll.modify(mut p, fd, token, interest)?
+        }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } {
+            std.sys.Poll.deregister(mut p, fd)?
+        }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let already_failed = std.sys.test_poll_tag(p) == .Some(1u64)
+        if !already_failed {
+            std.sys.test_poll_set_tag(mut p, 1u64)?
+            fail std.sys.io(std.sys.IoKind.Other { code: 4i32 }, "injected poll wait failure")
+        }
+        provide { std.sys.Poll.Test } {
+            std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        }
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } {
+            std.sys.Poll.close(mut p)?
+        }
+    }
+}
+
+test "Reactor Poll.Test timers: ordering, cancel, and ABA timer handle rejection" {
+    provide { std.sys.Poll.Test } {
+        let r = Reactor.open(32u64)?
+        defer { let _ = try Reactor.close(move r) }
+
+        let t_late = r.schedule_at(300u64)
+        let t_early = r.schedule_at(100u64)
+        let t_mid = r.schedule_after(100u64, 100u64)
+        let t_cancelled = r.schedule_at(150u64)
+
+        assert r.timer_count() == 4u64
+        assert r.next_deadline_ns() == .Some(100u64)
+        assert r.cancel_timer(t_cancelled)
+        assert !r.cancel_timer(t_cancelled)
+        assert r.timer_count() == 3u64
+
+        // Reusing freed timer slot bumps generation so old cancelled handle cannot cancel the new one.
+        let t_reused = r.schedule_at(250u64)
+        assert t_reused.slot == t_cancelled.slot
+        assert t_reused.gen != t_cancelled.gen
+        assert !r.cancel_timer(t_cancelled)
+        assert r.timer_count() == 4u64
+
+        let out: Vec<ReactorEvent> = Vec.new()
+        assert r.poll_once(50u64, .Some(10u64), mut out)? == 0u64
+
+        // At t=250, t_early(100), t_mid(200), t_reused(250) fire strictly in deadline order.
+        let fired = r.poll_once(250u64, .Some(10u64), mut out)?
+        assert fired == 3u64
+        assert out[0] == ReactorEvent.TimerFired { handle: t_early }
+        assert out[1] == ReactorEvent.TimerFired { handle: t_mid }
+        assert out[2] == ReactorEvent.TimerFired { handle: t_reused }
+        assert r.next_deadline_ns() == .Some(300u64)
+
+        // At t=300, t_late fires and timer heap becomes empty.
+        assert r.poll_once(300u64, .Some(10u64), mut out)? == 1u64
+        assert out[0] == ReactorEvent.TimerFired { handle: t_late }
+        assert r.next_deadline_ns() == .None
+        assert r.timer_count() == 0u64
+    }
+}
+
+test "Reactor Poll.Test FD register, modify, deregister, readiness, and waker" {
+    provide { std.sys.Poll.Test } {
+        let r = Reactor.open(16u64)?
+        defer { let _ = try Reactor.close(move r) }
+        let w = r.waker()?
+        defer ReactorWaker.release(move w)
+
+        let h1 = r.register_raw_fd(10i32, std.sys.Interest.of(.Readable))?
+        assert r.is_fd_live(h1)
+        assert r.fd_count() == 1u64
+
+        r.modify_fd(h1, std.sys.Interest.of(.Readable).with(.Writable))?
+        r.mark_test_ready(h1, std.sys.ReadySet.of(.Readable).with(.Writable))?
+        w.wake()
+
+        let out: Vec<ReactorEvent> = Vec.new()
+        let n = r.poll_once(0u64, .Some(0u64), mut out)?
+        assert n == 2u64
+        let saw_fd = false
+        let saw_woken = false
+        for i in 0u64..n {
+            match out[i] {
+                .FdReady { handle, readable, writable, hangup, error } => {
+                    assert handle == h1
+                    assert readable && writable && !hangup && !error
+                    saw_fd = true
+                },
+                .Woken => saw_woken = true,
+                .TimerFired { .. } => assert false,
+            }
+        }
+        assert saw_fd && saw_woken
+
+        assert r.deregister_fd(h1)?
+        assert !r.is_fd_live(h1)
+        assert !r.deregister_fd(h1)?
+        assert r.fd_count() == 0u64
+    }
+}
+
+test "Reactor ABA stale-generation FD handle and stale PollEvent rejection" {
+    provide { StaleInjectPoll } {
+        let r = Reactor.open(16u64)?
+        defer { let _ = try Reactor.close(move r) }
+
+        let h1 = r.register_raw_fd(10i32, std.sys.Interest.of(.Readable))?
+        assert h1 == FdHandle { slot: 0u32, gen: 1u64 }
+        assert r.deregister_fd(h1)?
+
+        // Reusing slot 0 allocates gen 2.
+        let h2 = r.register_raw_fd(11i32, std.sys.Interest.of(.Readable))?
+        assert h2.slot == 0u32
+        assert h2.gen == 2u64
+
+        // Stale h1 cannot modify or deregister h2.
+        let mod_stale = try r.modify_fd(h1, std.sys.Interest.of(.Writable))
+        assert mod_stale is .Err(_)
+        assert !r.deregister_fd(h1)?
+        assert r.is_fd_live(h2)
+
+        // Mark h2 ready; StaleInjectPoll ALSO injects stale (slot=0, gen=1) and bogus (slot=99, gen=1).
+        r.mark_test_ready(h2, std.sys.ReadySet.of(.Readable))?
+        let out: Vec<ReactorEvent> = Vec.new()
+        let n = r.poll_once(0u64, .Some(0u64), mut out)?
+        assert n == 1u64
+        assert out[0] == ReactorEvent.FdReady {
+            handle: h2,
+            readable: true,
+            writable: false,
+            hangup: false,
+            error: false,
+        }
+    }
+}
+
+test "Reactor Poll.Test run_loop stop-predicate, max_ticks, and run_loop_cancel" {
+    provide { std.sys.Poll.Test, std.tasks.PoolTasks } {
+        let r = Reactor.open(16u64)?
+        defer { let _ = try Reactor.close(move r) }
+
+        let t1 = r.schedule_at(100u64)
+        let t2 = r.schedule_at(200u64)
+        let clock_ns = std.sync.Atomic.new(0u64)
+        let fired_count = std.sync.Atomic.new(0u64)
+
+        let ticks = r.run_loop(
+            10u64,
+            .Some(0u64),
+            { => clock_ns.fetch_add(100u64, std.sync.Ordering.AcqRel) + 100u64 },
+            { => fired_count.load(std.sync.Ordering.Acquire) >= 2u64 },
+            { ev =>
+                if ev is .TimerFired { handle } {
+                    if handle == t1 || handle == t2 {
+                        let _ = fired_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    }
+                }
+                true
+            },
+        )?
+        assert fired_count.load(std.sync.Ordering.Acquire) == 2u64
+        assert ticks == 2u64
+
+        // run_loop_cancel stops immediately when token is already cancelled.
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        cs.cancel()
+        let tok = cs.token()
+        let c_ticks = r.run_loop_cancel(tok, 10u64, .Some(0u64), { => 500u64 }, { _ => true })?
+        assert c_ticks == 0u64
+    }
+}
+
+test "Reactor Poll.Live cross-thread ReactorWaker wakes blocked poll_once and real timer fires" {
+    provide { std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let w_out: Option<ReactorWaker> = {
+            let r = Reactor.open(32u64)?
+            defer { let _ = try Reactor.close(move r) }
+            let w = r.waker()?
+            errdefer ReactorWaker.release(move w)
+
+            // 1. Cross-thread ReactorWaker.wake() wakes a blocked 5-second poll_once promptly.
+            let w_shared = w.share()
+            defer ReactorWaker.release(move w_shared)
+            let woken_ok = false
+            let poll_enter = std.sync.Latch.new(1u64)
+            scope {
+                let f = fork {
+                    poll_enter.wait()
+                    let pause = std.sync.WaitFlag.new()
+                    let _ = pause.wait_timeout(5_000_000u64)
+                    std.sync.WaitFlag.close(move pause)
+                    w_shared.wake()
+                }
+                let out: Vec<ReactorEvent> = Vec.new()
+                let now0 = std.sync.wait_clock_ns()
+                poll_enter.count_down()
+                let poll_res = try r.poll_once(now0, .Some(5_000_000_000u64), mut out)
+                f.join_ok()
+                let n = poll_res?
+                for i in 0u64..n {
+                    if out[i] == ReactorEvent.Woken {
+                        woken_ok = true
+                    }
+                }
+            }
+            assert woken_ok
+
+            // 2. Real timer expiry under Poll.Live clamps kernel wait and fires TimerFired.
+            let start = std.sync.wait_clock_ns()
+            let th = r.schedule_after(start, 15_000_000u64)
+            let fired = std.sync.Atomic.new(false)
+            let ticks = r.run_loop(
+                32u64,
+                .Some(2_000_000_000u64),
+                { => std.sync.wait_clock_ns() },
+                { => fired.load(std.sync.Ordering.Acquire) },
+                { ev =>
+                    if ev == (ReactorEvent.TimerFired { handle: th }) {
+                        fired.store(true, std.sync.Ordering.Release)
+                        return false
+                    }
+                    true
+                },
+            )?
+            assert fired.load(std.sync.Ordering.Acquire)
+            assert ticks >= 1u64
+            .Some(move w)
+        }
+        match move w_out {
+            .Some(w) => {
+                assert w.is_closed()
+                ReactorWaker.release(move w)
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "Reactor Poll.Live run_loop_cancel wakes on CancelSource and schedule_after saturates" {
+    provide { std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let r = Reactor.open(0u64)?
+        defer { let _ = try Reactor.close(move r) }
+
+        // Saturating schedule_after does not overflow u64.MAX.
+        let t_sat = r.schedule_after(std.u64.MAX - 10u64, 100u64)
+        assert r.next_deadline_ns() == .Some(std.u64.MAX)
+        assert r.cancel_timer(t_sat)
+        assert r.next_deadline_ns() == .None
+
+        // Cross-thread CancelSource stops a live run_loop_cancel cleanly.
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let entered = std.sync.Latch.new(1u64)
+        scope {
+            let stopper = fork {
+                entered.wait()
+                let pause = std.sync.WaitFlag.new()
+                let _ = pause.wait_timeout(5_000_000u64)
+                std.sync.WaitFlag.close(move pause)
+                cs.cancel()
+            }
+            let tok = cs.token()
+            entered.count_down()
+            let loop_res = try r.run_loop_cancel(
+                tok,
+                0u64,
+                .Some(1_000_000_000u64),
+                { => std.sync.wait_clock_ns() },
+                { _ => true },
+            )
+            stopper.join_ok()
+            let ticks = loop_res?
+            assert ticks >= 1u64
+        }
+    }
+}
+
+test "Reactor regression: zero drops beyond max_events, due timers survive Poll.wait error, non-wrapping gen retirement" {
+    // 1. Events beyond max_events hint are never dropped.
+    provide { std.sys.Poll.Test } {
+        let r = Reactor.open(1u64)?
+        defer { let _ = try Reactor.close(move r) }
+        let w = r.waker()?
+        defer ReactorWaker.release(move w)
+
+        let h0 = r.register_raw_fd(20i32, std.sys.Interest.of(.Readable))?
+        let h1 = r.register_raw_fd(21i32, std.sys.Interest.of(.Readable))?
+        let h2 = r.register_raw_fd(22i32, std.sys.Interest.of(.Readable))?
+        r.mark_test_ready(h0, std.sys.ReadySet.of(.Readable))?
+        r.mark_test_ready(h1, std.sys.ReadySet.of(.Readable))?
+        r.mark_test_ready(h2, std.sys.ReadySet.of(.Readable))?
+        w.wake()
+
+        let out: Vec<ReactorEvent> = Vec.new()
+        let n = r.poll_once(0u64, .Some(0u64), mut out)?
+        assert n == 4u64
+    }
+
+    // 2. Poll.wait failure preserves due timers intact so the next poll_once still fires them.
+    provide { FailFirstWaitPoll } {
+        let r = Reactor.open(8u64)?
+        defer { let _ = try Reactor.close(move r) }
+        let th = r.schedule_at(100u64)
+        let out: Vec<ReactorEvent> = Vec.new()
+
+        let first = try r.poll_once(100u64, .Some(50u64), mut out)
+        assert first is .Err(_)
+        assert r.timer_count() == 1u64
+        assert r.next_deadline_ns() == .Some(100u64)
+
+        let second = r.poll_once(100u64, .Some(50u64), mut out)?
+        assert second == 1u64
+        assert out[0] == ReactorEvent.TimerFired { handle: th }
+        assert r.timer_count() == 0u64
+    }
+
+    // 3. Non-wrapping generation counter retires slots at cap instead of wrapping to 1.
+    assert next_gen_or_retire(1u64, FD_MAX_GEN) == .Some(2u64)
+    assert next_gen_or_retire(FD_MAX_GEN, FD_MAX_GEN) == .None
+    assert next_gen_or_retire(std.u64.MAX, std.u64.MAX) == .None
+
+    // Verify timer slot retirement at u64.MAX allocates a fresh slot rather than reusing slot 0.
+    let tm = ReactorTimers.new()
+    let t0 = tm.schedule_at(10u64)
+    assert t0 == TimerHandle { slot: 0u32, gen: 1u64 }
+    tm.slots[0] = TimerSlot { gen: std.u64.MAX, active: true, retired: false }
+    let t0_max = TimerHandle { slot: 0u32, gen: std.u64.MAX }
+    assert tm.cancel(t0_max)
+    assert !tm.is_active(t0)
+    assert !tm.is_active(t0_max)
+    let t1 = tm.schedule_at(20u64)
+    assert t1.slot == 1u32
+    assert t1.gen == 1u64
+
+    // Verify FD slot retirement at FD_MAX_GEN allocates a fresh slot rather than reusing slot 0.
+    provide { std.sys.Poll.Test } {
+        let r = Reactor.open(8u64)?
+        defer { let _ = try Reactor.close(move r) }
+        let f0 = r.register_raw_fd(30i32, std.sys.Interest.of(.Readable))?
+        assert f0 == FdHandle { slot: 0u32, gen: 1u64 }
+        r.fd_slots[0] = FdSlot { raw_fd: 30i32, gen: FD_MAX_GEN, live: true, retired: false }
+        let f0_max = FdHandle { slot: 0u32, gen: FD_MAX_GEN }
+        assert r.deregister_fd(f0_max)?
+        assert !r.is_fd_live(f0)
+        assert !r.is_fd_live(f0_max)
+        let f1 = r.register_raw_fd(31i32, std.sys.Interest.of(.Readable))?
+        assert f1.slot == 1u32
+        assert f1.gen == 1u64
+    }
+}

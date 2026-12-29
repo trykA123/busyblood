@@ -1,0 +1,204 @@
+/// Shared wait-queue and cancellation helpers for basync coordination primitives (`caps: []`).
+// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+namespace basync
+
+/// Outcome of a cancellable or timed wait on a coordination primitive.
+@derive(Eq, Show, Copy)
+pub enum WaitStatus {
+    /// Condition became ready or notification arrived.
+    Ready,
+    /// Wait deadline elapsed before the condition became ready.
+    Timeout,
+    /// Supplied cancellation token or enclosing task scope was cancelled.
+    Cancelled,
+}
+
+/// Linear waiter queue entry pairing a unique waiter ID with a shared WaitFlag.
+priv linear struct WaiterEntry {
+    id: u64,
+    flag: Shared<std.sync.WaitFlag>,
+}
+
+/// Linear poll-or-arm result ensuring every WaitFlag is consumed on exactly one branch.
+priv linear enum PollOrArm<T> {
+    Done { res: T },
+    Wait { id: u64, flag: Shared<std.sync.WaitFlag> },
+}
+
+/// Maximum single park duration (60s) used in unbounded wait loops.
+priv const UNBOUNDED_PARK_SLICE_NS: u64 = 60_000_000_000u64
+
+/// Poll slice duration (2ms) used when waiting on a detached CancelSource token.
+priv const DETACHED_CANCEL_SLICE_NS: u64 = 2_000_000u64
+
+/// Creates a fresh heap-shared WaitFlag for parking one waiter.
+priv fn new_wait_flag() -> Shared<std.sync.WaitFlag> {
+    Shared.new(std.sync.WaitFlag.new())
+}
+
+/// Releases one handle to a shared WaitFlag.
+priv fn release_wait_flag(move wf: Shared<std.sync.WaitFlag>) {
+    Shared.release(move wf)
+}
+
+/// Releases an optional shared WaitFlag cleanly.
+priv fn release_flag_opt(move opt: Option<Shared<std.sync.WaitFlag>>) {
+    match move opt {
+        .Some(wf) => release_wait_flag(move wf),
+        .None => (),
+    }
+}
+
+/// Notifies a shared WaitFlag and releases the caller's handle outside any lock.
+priv fn wake_and_release_flag(move wf: Shared<std.sync.WaitFlag>) {
+    wf.with { f => f.notify_all() }
+    Shared.release(move wf)
+}
+
+/// Wakes and releases an optional shared WaitFlag outside any lock.
+priv fn wake_flag_opt(move opt: Option<Shared<std.sync.WaitFlag>>) {
+    match move opt {
+        .Some(wf) => wake_and_release_flag(move wf),
+        .None => (),
+    }
+}
+
+/// Releases a single WaiterEntry without waking it (used during cleanup or drop).
+priv fn release_waiter(move entry: WaiterEntry) {
+    let WaiterEntry { id: _, flag } = move entry
+    Shared.release(move flag)
+}
+
+/// Releases an optional WaiterEntry cleanly without waking it.
+priv fn release_waiter_opt(move opt: Option<WaiterEntry>) {
+    match move opt {
+        .Some(entry) => release_waiter(move entry),
+        .None => (),
+    }
+}
+
+/// Wakes a single WaiterEntry and releases its WaitFlag handle.
+priv fn wake_and_release_waiter(move entry: WaiterEntry) {
+    let WaiterEntry { id: _, flag } = move entry
+    wake_and_release_flag(move flag)
+}
+
+/// Wakes and releases an optional WaiterEntry outside any lock.
+priv fn wake_waiter_opt(move opt: Option<WaiterEntry>) {
+    match move opt {
+        .Some(entry) => wake_and_release_waiter(move entry),
+        .None => (),
+    }
+}
+
+/// Moves all entries out of a linear waiter Vec in O(1), leaving it empty.
+priv fn take_all_waiters(mut waiters: Vec<WaiterEntry>) -> Vec<WaiterEntry> {
+    let empty: Vec<WaiterEntry> = Vec.new_linear()
+    std.mem.replace(mut waiters, move empty)
+}
+
+/// Pops the oldest (FIFO) waiter from a linear waiter Vec, if any.
+priv fn pop_front_waiter(mut waiters: Vec<WaiterEntry>) -> Option<WaiterEntry> {
+    if Vec.is_empty_linear(waiters) {
+        return .None
+    }
+    let item = Vec.remove(mut waiters, 0u64) catch { std.NotFound { .. } => return .None }
+    .Some(move item)
+}
+
+/// Removes and returns the waiter with matching `id`, if still queued.
+priv fn remove_waiter_by_id(mut waiters: Vec<WaiterEntry>, id: u64) -> Option<WaiterEntry> {
+    let n = Vec.len_linear(waiters)
+    let found: Option<u64> = .None
+    let xs = Vec.view_linear(waiters)
+    for i in 0u64..n {
+        if xs[i].id == id {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        let item = Vec.remove(mut waiters, idx) catch { std.NotFound { .. } => return .None }
+        return .Some(move item)
+    }
+    .None
+}
+
+/// Wakes and releases every waiter in `waiters` outside any mutex.
+priv fn wake_and_release_waiters(move waiters: Vec<WaiterEntry>) {
+    Vec.drain_with(move waiters) { move entry =>
+        wake_and_release_waiter(move entry)
+    }
+}
+
+/// Releases every waiter in `waiters` without waking them (for drop paths).
+priv fn drop_waiters(move waiters: Vec<WaiterEntry>) {
+    Vec.drain_with(move waiters) { move entry =>
+        release_waiter(move entry)
+    }
+}
+
+/// Returns whether a shared WaitFlag has already been notified.
+priv fn wait_flag_is_set(wf: Shared<std.sync.WaitFlag>) -> bool {
+    wf.with { f => f.is_set() }
+}
+
+/// Monotonic elapsed nanoseconds clamped against backward clock steps.
+priv fn elapsed_since_ns(start_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+}
+
+/// Computes remaining timeout nanoseconds given start timestamp, total budget, and parked floor.
+priv fn remaining_timeout_ns(start_ns: u64, total_ns: u64, spent_floor_ns: u64) -> u64 {
+    let clk = elapsed_since_ns(start_ns, std.sync.wait_clock_ns())
+    let used = if clk > spent_floor_ns { clk } else { spent_floor_ns }
+    if used >= total_ns { 0u64 } else { total_ns - used }
+}
+
+/// Parks indefinitely without spinning until `wf` is notified.
+priv fn wait_flag_forever(wf: Shared<std.sync.WaitFlag>) {
+    loop {
+        let woke = wf.with { f => f.wait_timeout(UNBOUNDED_PARK_SLICE_NS) }
+        if woke { return }
+    }
+}
+
+/// Parks up to `timeout_ns` nanoseconds until `wf` is notified.
+priv fn wait_flag_timeout(wf: Shared<std.sync.WaitFlag>, timeout_ns: u64) -> bool {
+    wf.with { f => f.wait_timeout(timeout_ns) }
+}
+
+/// Parks until `wf` is notified, `tok` (or enclosing scope) is cancelled, or `timeout_ns` elapses.
+priv fn wait_flag_cancel(
+    wf: Shared<std.sync.WaitFlag>,
+    tok: std.tasks.CancelToken,
+    timeout_ns: Option<u64>,
+) -> WaitStatus needs { std.tasks.Tasks } {
+    if wait_flag_is_set(wf) { return .Ready }
+    if tok.is_cancelled() || std.tasks.scope_cancelled() { return .Cancelled }
+    if timeout_ns is .Some(0u64) { return .Timeout }
+    if std.tasks.scope_watches(tok) {
+        let woke = wf.with { f => f.wait_cancel(timeout_ns) }
+        if woke { return .Ready }
+        if tok.is_cancelled() || std.tasks.scope_cancelled() { return .Cancelled }
+        return .Timeout
+    }
+    let start_ns = std.sync.wait_clock_ns()
+    let spent_ns: u64 = 0u64
+    loop {
+        if wait_flag_is_set(wf) { return .Ready }
+        if tok.is_cancelled() || std.tasks.scope_cancelled() { return .Cancelled }
+        let slice_ns = match timeout_ns {
+            .Some(total) => {
+                let rem = remaining_timeout_ns(start_ns, total, spent_ns)
+                if rem == 0u64 { return .Timeout }
+                if rem < DETACHED_CANCEL_SLICE_NS { rem } else { DETACHED_CANCEL_SLICE_NS }
+            },
+            .None => DETACHED_CANCEL_SLICE_NS,
+        }
+        let woke = wf.with { f => f.wait_cancel(.Some(slice_ns)) }
+        if woke { return .Ready }
+        if tok.is_cancelled() || std.tasks.scope_cancelled() { return .Cancelled }
+        spent_ns = std.u64.saturating_add(spent_ns, slice_ns)
+    }
+}

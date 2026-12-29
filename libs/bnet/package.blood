@@ -1,0 +1,7 @@
+/// bnet: pure Blood SSRF host/IPv4/IPv6 guards, raster image magic validator, and bounded HTML head icon extractor.
+Package {
+    name: "bnet"
+    src: "."
+    caps: []
+    test_caps: []
+}

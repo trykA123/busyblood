@@ -1,5 +1,12 @@
-/// Transcript JSONL telemetry classifier for `bjsonl audit` (AGY, Claude, and Codex formats).
+/// Transcript JSONL telemetry accumulator and directory discovery for `bjsonl audit`
+/// (AGY, Claude, Codex, and flat JSONL formats).
 namespace bjsonl
+
+/// Threshold (bytes) above which a standalone `rg`/`grep` tool result is promoted to high-ROI fallback.
+pub const LARGE_SEARCH_OUTPUT_BYTES: u64 = 8_192
+
+/// Default number of most-recent transcripts scanned when `--dir` is provided without `--recent`.
+pub const DEFAULT_AUDIT_RECENT: u64 = 25
 
 /// One tool or fallback count row in sorted histogram output.
 @derive(Eq, Show)
@@ -11,38 +18,68 @@ pub struct CountEntry {
 /// Summary produced by `bjsonl audit`.
 @derive(Eq, Show)
 pub struct AuditReport {
+    pub files_scanned: u64,
     pub lines_total: u64,
     pub valid_lines: u64,
     pub malformed_lines: u64,
     pub busyblood_total: u64,
     pub fallback_total: u64,
     pub adoption_pct: f64,
+    pub high_roi_busyblood: u64,
+    pub high_roi_fallbacks: u64,
+    pub high_roi_adoption_pct: f64,
+    pub neutral_search_total: u64,
+    pub est_fallback_stdout_bytes: u64,
+    pub est_fallback_tokens: u64,
     pub top_tools: Vec<CountEntry>,
     pub top_fallbacks: Vec<CountEntry>,
     pub truncated: bool,
 }
 
+priv struct PendingCall {
+    high_roi_count: u64,
+    neutral_search_only: bool,
+    neutral_name: str,
+    fallback_est_bytes: u64,
+    call_id: str,
+    matched: bool,
+}
+
 /// Mutable streaming accumulator for `bjsonl audit`.
 pub struct AuditAcc {
+    pub files_scanned: u64,
     pub lines_total: u64,
     pub valid_lines: u64,
     pub malformed_lines: u64,
     pub busyblood_total: u64,
     pub fallback_total: u64,
+    pub high_roi_busyblood: u64,
+    pub high_roi_fallbacks: u64,
+    pub neutral_search_total: u64,
+    pub est_fallback_stdout_bytes: u64,
     priv tools: std.SecureMap<str, u64>,
     priv fallbacks: std.SecureMap<str, u64>,
+    priv pending: Vec<PendingCall>,
+    priv pending_head: u64,
 }
 
 /// Creates a new `AuditAcc` backed by OS-seeded (or test-injected) `std.SecureMap` tables.
 pub fn AuditAcc.new(sip_key: std.crypto.SipKey) -> AuditAcc {
     AuditAcc {
+        files_scanned: 0,
         lines_total: 0,
         valid_lines: 0,
         malformed_lines: 0,
         busyblood_total: 0,
         fallback_total: 0,
+        high_roi_busyblood: 0,
+        high_roi_fallbacks: 0,
+        neutral_search_total: 0,
+        est_fallback_stdout_bytes: 0,
         tools: std.SecureMap.with_key_and_capacity(sip_key, 32),
         fallbacks: std.SecureMap.with_key_and_capacity(sip_key, 32),
+        pending: [],
+        pending_head: 0,
     }
 }
 
@@ -54,241 +91,285 @@ priv fn inc_map(mut m: std.SecureMap<str, u64>, key: str, cap: u64) {
     }
 }
 
-/// Returns `true` when `cmd` is a `busyblood` or `blood-cli` binary name.
-pub fn is_busyblood_cmd(cmd: str) -> bool {
-    cmd == "blog" || cmd == "bmap" || cmd == "byq" || cmd == "bgit"
-        || cmd == "bpdf" || cmd == "bgguf" || cmd == "bxml" || cmd == "bparq"
-        || cmd == "bmermaid" || cmd == "bimg" || cmd == "bdiff" || cmd == "bsql"
-        || cmd == "bbin" || cmd == "benv" || cmd == "bdoc" || cmd == "barc"
-        || cmd == "busyblood" || cmd == "bjsonl" || cmd == "bpty" || cmd == "bdeps"
-        || cmd == "bwatch" || cmd == "bgrep" || cmd == "bjq" || cmd == "btoml"
-        || cmd == "bcsv" || cmd == "bawk2" || cmd == "blood-loc" || cmd == "blood-sd"
-        || cmd == "bfd" || cmd == "bdu"
-}
-
-/// Returns `true` when `cmd` is a tracked raw shell fallback command.
-pub fn is_fallback_cmd(cmd: str) -> bool {
-    cmd == "cat" || cmd == "grep" || cmd == "rg" || cmd == "jq"
-        || cmd == "yq" || cmd == "xq" || cmd == "sqlite3" || cmd == "find"
-        || cmd == "sed" || cmd == "awk" || cmd == "readelf" || cmd == "objdump"
-        || cmd == "identify"
-}
-
-priv fn strip_quotes(tok: str) -> str {
-    let n = tok.len()
-    if n >= 2 {
-        let a = tok.byte(0)
-        let b = tok.byte(n - 1)
-        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
-            return tok[1..n - 1].clone()
+/// Flushes unmatched pending calls using conservative per-fallback byte estimates and clears queue.
+pub fn AuditAcc.flush_pending(mut acc: AuditAcc) {
+    for i in acc.pending_head..acc.pending.len() {
+        let p = acc.pending[i]
+        if !p.matched && p.high_roi_count > 0 {
+            acc.est_fallback_stdout_bytes += p.fallback_est_bytes
         }
     }
-    tok.clone()
+    acc.pending.clear()
+    acc.pending_head = 0
 }
 
-priv fn basename_of(tok: str) -> str {
-    let clean = strip_quotes(tok)
-    let last_slash: u64 = 0
-    let has_slash = false
-    for i in 0..clean.len() {
-        if clean.byte(i) == '/' {
-            last_slash = i + 1
-            has_slash = true
+/// Marks the start of a new file stream in multi-file audit mode.
+pub fn AuditAcc.begin_file(mut acc: AuditAcc) {
+    acc.flush_pending()
+    acc.files_scanned += 1
+}
+
+/// Marks the end of a file stream, flushing any unmatched command calls.
+pub fn AuditAcc.end_file(mut acc: AuditAcc) {
+    acc.flush_pending()
+}
+
+priv fn AuditAcc.apply_segments(
+    mut acc: AuditAcc,
+    cmd: str,
+    depth: u64,
+    mut hr_count: u64,
+    mut est_bytes: u64,
+    mut neutral_count: u64,
+    mut neutral_name: str,
+    mut other_or_bb: u64,
+) {
+    let segs = split_shell_segments(cmd)
+    let pipe_data = false
+    for s_idx in 0..segs.len() {
+        let seg = segs[s_idx]
+        if !seg.piped_from_prev {
+            pipe_data = false
         }
-    }
-    if has_slash && last_slash < clean.len() {
-        clean[last_slash..clean.len()].clone()
-    } else {
-        clean
-    }
-}
-
-priv fn is_env_assign(tok: str) -> bool {
-    if tok.is_empty() { return false }
-    let first = tok.byte(0)
-    if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_') {
-        return false
-    }
-    for i in 1..tok.len() {
-        let b = tok.byte(i)
-        if b == '=' { return true }
-        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
-            return false
-        }
-    }
-    false
-}
-
-priv fn is_shell_sep(b: u8) -> bool {
-    b == '|' || b == ';' || b == '\n' || b == '&'
-}
-
-/// Splits a shell command string into simple commands (splitting on `|`, `&&`, `||`, `;`, `\n`)
-/// while honoring single and double quotes, and classifies each command's binary name.
-pub fn AuditAcc.classify_shell_command(mut acc: AuditAcc, cmd: str) {
-    let n = cmd.len()
-    let i: u64 = 0
-    while i < n {
-        // Extract tokens for one simple command up to separator
-        let toks: Vec<str> = []
-        let in_sq = false
-        let in_dq = false
-        while i < n {
-            let b = cmd.byte(i)
-            if !in_sq && !in_dq && is_shell_sep(b) {
-                i += 1
-                if i < n && ((b == '&' && cmd.byte(i) == '&') || (b == '|' && cmd.byte(i) == '|')) {
-                    i += 1
-                }
-                break
-            }
-            if b == ' ' || b == '\t' || b == '\r' {
-                i += 1
+        if depth < 2 {
+            if extract_subshell_script(seg.tokens.view_of()) is .Some(inner) {
+                acc.apply_segments(
+                    inner, depth + 1, mut hr_count, mut est_bytes,
+                    mut neutral_count, mut neutral_name, mut other_or_bb,
+                )
                 continue
             }
-            let start = i
-            while i < n {
-                let c = cmd.byte(i)
-                if in_sq {
-                    if c == '\'' { in_sq = false }
-                    i += 1
-                } else if in_dq {
-                    if c == '\\' && i + 1 < n {
-                        i += 2
-                    } else {
-                        if c == '"' { in_dq = false }
-                        i += 1
-                    }
-                } else {
-                    if c == '\'' { in_sq = true; i += 1 }
-                    else if c == '"' { in_dq = true; i += 1 }
-                    else if c == '\\' && i + 1 < n { i += 2 }
-                    else if c == ' ' || c == '\t' || c == '\r' || is_shell_sep(c) { break }
-                    else { i += 1 }
-                }
-            }
-            if i > start {
-                toks.push(cmd[start..i].clone())
-            }
         }
-        acc.classify_simple_tokens(toks.view_of())
+        let seg_has_data = tokens_reference_data_target(seg.tokens.view_of())
+        match classify_simple_tokens(seg.tokens.view_of(), pipe_data) {
+            .Busyblood { name } => {
+                acc.busyblood_total += 1
+                acc.high_roi_busyblood += 1
+                inc_map(mut acc.tools, name, 256)
+                other_or_bb += 1
+            },
+            .HighRoiFallback { name, est_bytes: eb } => {
+                acc.fallback_total += 1
+                acc.high_roi_fallbacks += 1
+                inc_map(mut acc.fallbacks, name, 256)
+                hr_count += 1
+                est_bytes += eb
+            },
+            .NeutralSearch { name } => {
+                acc.fallback_total += 1
+                acc.neutral_search_total += 1
+                neutral_count += 1
+                neutral_name = name
+            },
+            .Other => {
+                other_or_bb += 1
+            },
+        }
+        if seg_has_data {
+            pipe_data = true
+        }
     }
 }
 
-priv fn AuditAcc.classify_simple_tokens(mut acc: AuditAcc, toks: [str]) {
-    let idx: u64 = 0
-    while idx < toks.len() {
-        let t = toks[idx]
-        if is_env_assign(t) {
-            idx += 1
-            continue
+/// Classifies one shell command string (unwrapping AGY double-JSON-encoded strings first)
+/// and pushes a pending correlation entry for subsequent tool-result byte measurement.
+pub fn AuditAcc.classify_shell_command(mut acc: AuditAcc, raw_cmd: str) {
+    acc.classify_shell_command_with_id(raw_cmd, "")
+}
+
+priv fn AuditAcc.classify_shell_command_with_id(mut acc: AuditAcc, raw_cmd: str, call_id: str) {
+    let cmd = unwrap_agy_command(raw_cmd)
+    let hr_count: u64 = 0
+    let est_bytes: u64 = 0
+    let neutral_count: u64 = 0
+    let neutral_name = ""
+    let other_or_bb: u64 = 0
+    acc.apply_segments(
+        cmd, 0, mut hr_count, mut est_bytes, mut neutral_count, mut neutral_name, mut other_or_bb,
+    )
+    if acc.pending.len() >= 1024 {
+        acc.flush_pending()
+    }
+    let neutral_only = hr_count == 0 && other_or_bb == 0 && neutral_count == 1
+    acc.pending.push(PendingCall {
+        high_roi_count: hr_count,
+        neutral_search_only: neutral_only,
+        neutral_name,
+        fallback_est_bytes: est_bytes,
+        call_id: call_id.clone(),
+        matched: false,
+    })
+}
+
+priv fn AuditAcc.classify_cmd_array(mut acc: AuditAcc, arr: std.json.Cursor, call_id: str) fails { std.json.Bad } {
+    let toks: Vec<str> = []
+    let cur = arr
+    while cur.next_elem()? is .Some(el) {
+        if el.kind()? == .Str {
+            toks.push(el.as_str()?)
         }
-        let base = basename_of(t)
-        if base == "command" || base == "env" || base == "time" || base == "exec" || base == "sudo" {
-            idx += 1
-            while idx < toks.len() && toks[idx].starts_with("-") {
-                idx += 1
-            }
-            continue
-        }
-        if base == "nice" || base == "ionice" {
-            idx += 1
-            while idx < toks.len() && toks[idx].starts_with("-") {
-                let f = toks[idx]
-                idx += 1
-                if (f == "-n" || f == "-c") && idx < toks.len() {
-                    idx += 1
-                }
-            }
-            continue
-        }
-        if base == "timeout" {
-            idx += 1
-            while idx < toks.len() && toks[idx].starts_with("-") {
-                idx += 1
-            }
-            if idx < toks.len() { idx += 1 } // duration
-            continue
-        }
-        if base == "python3" || base == "python" {
-            let has_c = for j in (idx + 1)..toks.len() {
-                if toks[j] == "-c" {
-                    break true
-                }
-            } else {
-                false
-            }
-            if has_c {
-                acc.fallback_total += 1
-                inc_map(mut acc.fallbacks, "python3 -c", 256)
-            }
-            return ()
-        }
-        if is_busyblood_cmd(base) {
-            acc.busyblood_total += 1
-            inc_map(mut acc.tools, base, 256)
-        } else if is_fallback_cmd(base) {
-            acc.fallback_total += 1
-            inc_map(mut acc.fallbacks, base, 256)
-        }
+    }
+    if toks.is_empty() {
         return ()
+    }
+    if extract_subshell_script(toks.view_of()) is .Some(inner) {
+        acc.classify_shell_command_with_id(inner, call_id)
+        return ()
+    }
+    let hr_count: u64 = 0
+    let est_bytes: u64 = 0
+    let neutral_count: u64 = 0
+    let neutral_name = ""
+    let other_or_bb: u64 = 0
+    match classify_simple_tokens(toks.view_of(), false) {
+        .Busyblood { name } => {
+            acc.busyblood_total += 1
+            acc.high_roi_busyblood += 1
+            inc_map(mut acc.tools, name, 256)
+            other_or_bb += 1
+        },
+        .HighRoiFallback { name, est_bytes: eb } => {
+            acc.fallback_total += 1
+            acc.high_roi_fallbacks += 1
+            inc_map(mut acc.fallbacks, name, 256)
+            hr_count += 1
+            est_bytes += eb
+        },
+        .NeutralSearch { name } => {
+            acc.fallback_total += 1
+            acc.neutral_search_total += 1
+            neutral_count += 1
+            neutral_name = name
+        },
+        .Other => {
+            other_or_bb += 1
+        },
+    }
+    let neutral_only = hr_count == 0 && other_or_bb == 0 && neutral_count == 1
+    acc.pending.push(PendingCall {
+        high_roi_count: hr_count,
+        neutral_search_only: neutral_only,
+        neutral_name,
+        fallback_est_bytes: est_bytes,
+        call_id: call_id.clone(),
+        matched: false,
+    })
+}
+
+priv fn AuditAcc.correlate_result(mut acc: AuditAcc, call_id: str, output_bytes: u64) {
+    let found_idx: Option<u64> = .None
+    if !call_id.is_empty() {
+        for i in acc.pending_head..acc.pending.len() {
+            if !acc.pending[i].matched && acc.pending[i].call_id == call_id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if found_idx is .None {
+        while acc.pending_head < acc.pending.len() && acc.pending[acc.pending_head].matched {
+            acc.pending_head += 1
+        }
+        if acc.pending_head < acc.pending.len() {
+            found_idx = .Some(acc.pending_head)
+        }
+    }
+    let .Some(idx) = found_idx else { return () }
+    let p = acc.pending[idx].clone()
+    acc.pending[idx].matched = true
+    if idx == acc.pending_head {
+        acc.pending_head += 1
+    }
+    if p.high_roi_count > 0 {
+        acc.est_fallback_stdout_bytes += output_bytes
+    } else if p.neutral_search_only && output_bytes > LARGE_SEARCH_OUTPUT_BYTES {
+        if acc.neutral_search_total > 0 {
+            acc.neutral_search_total -= 1
+        }
+        acc.high_roi_fallbacks += 1
+        inc_map(mut acc.fallbacks, p.neutral_name, 256)
+        acc.est_fallback_stdout_bytes += output_bytes
     }
 }
 
 priv fn is_cmd_key(f: std.json.Field) -> bool {
-    f.key_eq("CommandLine") || f.key_eq("command") || f.key_eq("cmd")
-        || f.key_eq("command_line") || f.key_eq("shell_command")
+    f.key_eq("CommandLine") || f.key_eq("commandLine") || f.key_eq("command")
+        || f.key_eq("cmd") || f.key_eq("command_line") || f.key_eq("shell_command")
 }
 
 priv fn is_args_json_key(f: std.json.Field) -> bool {
-    f.key_eq("arguments") || f.key_eq("args") || f.key_eq("tool_input")
+    f.key_eq("arguments") || f.key_eq("args") || f.key_eq("tool_input") || f.key_eq("input")
 }
 
-/// Recursively extracts shell commands from AGY, Claude, and Codex transcript JSON objects.
-priv fn AuditAcc.walk_cursor(mut acc: AuditAcc, c: std.json.Cursor, depth: u64) fails { std.json.Bad } {
+priv fn AuditAcc.walk_cursor(mut acc: AuditAcc, c: std.json.Cursor, depth: u64, ctx_id: str) fails { std.json.Bad } {
     if depth > 8 {
         return ()
     }
     match c.kind()? {
         .Object => {
+            let local_id = ctx_id.clone()
+            if c.opt_str("call_id")? is .Some(cid) {
+                local_id = cid
+            } else if c.opt_str("id")? is .Some(cid) {
+                local_id = cid
+            }
             let obj = c
             while obj.next_field()? is .Some(f) {
                 if is_cmd_key(f) {
-                    if f.value.kind()? == .Str {
-                        let s = f.value.as_str()?
-                        acc.classify_shell_command(s)
+                    let k = f.value.kind()?
+                    if k == .Str {
+                        acc.classify_shell_command_with_id(f.value.as_str()?, local_id)
+                        continue
+                    } else if k == .Array {
+                        acc.classify_cmd_array(f.value, local_id)?
                         continue
                     }
                 }
                 if is_args_json_key(f) {
                     if f.value.kind()? == .Str {
-                        let raw_args = f.value.as_str()?
+                        let raw_args = f.value.as_str()?.trim()
                         if raw_args.starts_with("{") {
                             let inner = std.json.Cursor.new(raw_args)
-                            let inner_ok = try {
-                                acc.walk_cursor(inner, depth + 1)?
+                            let _ = try {
+                                acc.walk_cursor(inner, depth + 1, local_id)?
                                 true
                             } catch {
                                 std.json.Bad { .. } => false,
-                            }
-                            if !inner_ok {
-                                continue
                             }
                         }
                         continue
                     }
                 }
-                acc.walk_cursor(f.value, depth + 1)?
+                acc.walk_cursor(f.value, depth + 1, local_id)?
             }
         },
         .Array => {
             let arr = c
             while arr.next_elem()? is .Some(el) {
-                acc.walk_cursor(el, depth + 1)?
+                acc.walk_cursor(el, depth + 1, ctx_id)?
             }
         },
         .Null | .Bool | .Number | .Str => (),
     }
+}
+
+priv fn AuditAcc.try_handle_tool_result(mut acc: AuditAcc, root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if root.kind()? != .Object {
+        return false
+    }
+    let typ = root.opt_str("type")? ?? ""
+    let role = root.opt_str("role")? ?? ""
+    let has_exit_code = root.opt_field("exit_code")?.is_some()
+    let is_agy_rc_res = typ == "GENERIC" && has_exit_code
+    let is_tool_res = is_agy_rc_res || role == "tool" || typ == "tool_result" || typ == "function_call_output"
+    if !is_tool_res {
+        return false
+    }
+    let call_id = root.opt_str("tool_call_id")? ?? (root.opt_str("call_id")? ?? "")
+    let content = root.opt_str("content")? ?? (root.opt_str("output")? ?? "")
+    let out_bytes = measure_result_output_bytes(content)
+    acc.correlate_result(call_id, out_bytes)
+    true
 }
 
 /// Feeds one raw JSONL line into `AuditAcc`.
@@ -314,7 +395,9 @@ pub fn AuditAcc.feed_line(mut acc: AuditAcc, line_no: u64, raw: [u8], strict: bo
     }
     let cur = std.json.Cursor.new(trimmed)
     let walked = try {
-        acc.walk_cursor(cur, 0)?
+        if !acc.try_handle_tool_result(cur)? {
+            acc.walk_cursor(cur, 0, "")?
+        }
         true
     } catch {
         std.json.Bad { .. } => false,
@@ -359,23 +442,36 @@ priv fn map_to_sorted_entries(m: std.SecureMap<str, u64>, limit: u64) -> (Vec<Co
     }
 }
 
-/// Finalizes `AuditAcc` into an `AuditReport` capped at `top_n` entries per table (`0` = unlimited).
-pub fn AuditAcc.finish(acc: AuditAcc, top_n: u64) -> AuditReport {
-    let (top_tools, t_trunc) = map_to_sorted_entries(acc.tools, top_n)
-    let (top_fallbacks, f_trunc) = map_to_sorted_entries(acc.fallbacks, top_n)
-    let denom = acc.busyblood_total + acc.fallback_total
-    let pct = if denom == 0 {
+priv fn pct_ratio(num: u64, other: u64) -> f64 {
+    let denom = num + other
+    if denom == 0 {
         0.0
     } else {
-        (acc.busyblood_total.to_f64() * 100.0) / denom.to_f64()
+        (num.to_f64() * 100.0) / denom.to_f64()
     }
+}
+
+/// Finalizes `AuditAcc` into an `AuditReport` capped at `top_n` entries per table (`0` = unlimited).
+pub fn AuditAcc.finish(mut acc: AuditAcc, top_n: u64) -> AuditReport {
+    acc.flush_pending()
+    let (top_tools, t_trunc) = map_to_sorted_entries(acc.tools, top_n)
+    let (top_fallbacks, f_trunc) = map_to_sorted_entries(acc.fallbacks, top_n)
+    let files = if acc.files_scanned == 0 && acc.lines_total > 0 { 1 } else { acc.files_scanned }
+    let est_tokens = (acc.est_fallback_stdout_bytes + 3) / 4
     AuditReport {
+        files_scanned: files,
         lines_total: acc.lines_total,
         valid_lines: acc.valid_lines,
         malformed_lines: acc.malformed_lines,
         busyblood_total: acc.busyblood_total,
         fallback_total: acc.fallback_total,
-        adoption_pct: pct,
+        adoption_pct: pct_ratio(acc.busyblood_total, acc.fallback_total),
+        high_roi_busyblood: acc.high_roi_busyblood,
+        high_roi_fallbacks: acc.high_roi_fallbacks,
+        high_roi_adoption_pct: pct_ratio(acc.high_roi_busyblood, acc.high_roi_fallbacks),
+        neutral_search_total: acc.neutral_search_total,
+        est_fallback_stdout_bytes: acc.est_fallback_stdout_bytes,
+        est_fallback_tokens: est_tokens,
         top_tools,
         top_fallbacks,
         truncated: t_trunc || f_trunc,

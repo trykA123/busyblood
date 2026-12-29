@@ -1,0 +1,314 @@
+/// `bpoly_caps` MCP tool handler: parallel pure-Blood workspace capability and zero-FFI auditor.
+namespace bmcp
+
+priv const POLY_MAX_FILE_BYTES: u64 = 16_777_216u64
+
+priv struct PolyViolation {
+    priv code: str
+    priv file: str
+    priv line: u64
+    priv pkg: str
+    priv detail: str
+}
+
+priv struct PolyProbeJob {
+    priv abs_path: str
+    priv rel_path: str
+}
+
+@derive(Copy)
+priv struct PolyChunk {
+    priv lo: u64
+    priv hi: u64
+}
+
+priv fn poly_skip_dir(name: str) -> bool {
+    bwalk.is_default_skip_dir(name) || name == ".blood" || name == ".crew" || name == ".rsi-scratch"
+}
+
+priv fn poly_is_rel_parent(p: str) -> bool {
+    p == ".." || p.starts_with("../") || p.contains("/../") || p.ends_with("/..")
+}
+
+priv fn poly_push_v(mut out: Vec<PolyViolation>, pm: PolyPkg, code: str, detail: str) {
+    let pn = if pm.name.is_empty() { pm.rel_path.clone() } else { pm.name.clone() }
+    out.push(PolyViolation { code: code.clone(), file: pm.rel_path.clone(), line: 1, pkg: move pn, detail: detail.clone() })
+}
+
+priv fn poly_audit_pkg(
+    pm: PolyPkg,
+    ws_caps: Map<str, Vec<str>>,
+    lock_caps: Map<str, Vec<str>>,
+    mut out: Vec<PolyViolation>,
+) {
+    if pm.parse_error is .Some(err) {
+        poly_push_v(mut out, pm, "manifest_syntax", err)
+        return ()
+    }
+    if !pm.has_caps {
+        poly_push_v(mut out, pm, "manifest_missing_caps", "omits explicit package-level caps: [...]")
+    } else if pm.caps_count > 1 {
+        poly_push_v(mut out, pm, "manifest_duplicate_caps", "declares caps: [...] ${pm.caps_count} times")
+    }
+    if pm.test_caps_count > 1 {
+        poly_push_v(mut out, pm, "manifest_duplicate_test_caps", "declares test_caps: [...] ${pm.test_caps_count} times")
+    }
+    if pm.deps_count > 1 {
+        poly_push_v(mut out, pm, "manifest_duplicate_deps", "declares deps: [...] ${pm.deps_count} times")
+    }
+    if bwalk.str_in_slice("Net", pm.caps.view_of()) {
+        let code = if pm.is_lib { "lib_banned_cap" } else { "manifest_banned_net" }
+        poly_push_v(mut out, pm, code, "declares banned capability .Net")
+    }
+    if pm.is_lib && bwalk.str_in_slice("Process", pm.caps.view_of()) {
+        poly_push_v(mut out, pm, "lib_banned_cap", "library declares forbidden capability .Process")
+    }
+    if pm.has_ffi {
+        if pm.is_lib {
+            poly_push_v(mut out, pm, "lib_ffi_block", "library declares ffi: block")
+        } else if pm.ffi_nonempty {
+            poly_push_v(mut out, pm, "manifest_ffi_nonempty", "declares non-empty ffi: Ffi { ... } block")
+        }
+    }
+    for d in pm.deps {
+        let dn = if d.name.is_empty() { "<unnamed>" } else { d.name.clone() }
+        if !d.has_caps { poly_push_v(mut out, pm, "dep_missing_caps", "Dep ${dn} omits explicit caps: [...]") }
+        else if d.caps_count > 1 { poly_push_v(mut out, pm, "dep_duplicate_caps", "Dep ${dn} declares duplicate caps") }
+        if bwalk.str_in_slice("Net", d.caps.view_of()) {
+            poly_push_v(mut out, pm, if pm.is_lib { "lib_banned_cap" } else { "dep_banned_net" }, "Dep ${dn} grants .Net")
+        }
+        if bwalk.str_in_slice("Process", d.caps.view_of()) {
+            poly_push_v(mut out, pm, if pm.is_lib { "lib_banned_cap" } else { "dep_banned_process" }, "Dep ${dn} grants .Process")
+        }
+        if pm.is_lib && d.allow_ffi {
+            poly_push_v(mut out, pm, "lib_dep_allow_ffi", "library Dep ${dn} sets allow_ffi: true")
+        }
+        if pm.is_lib && d.source_kind == "Path" && poly_is_rel_parent(d.path) {
+            poly_push_v(mut out, pm, "lib_relative_path_dep", "library Dep ${dn} uses relative .Path '${d.path}'")
+        }
+        let ceil_opt: Option<Vec<str>> = match ws_caps.lookup(dn) {
+            .Some(wc) => .Some(move wc),
+            .None => lock_caps.lookup(dn),
+        }
+        if ceil_opt is .Some(ceil) {
+            for dc in d.caps {
+                if !bwalk.str_in_slice(dc, ceil.view_of()) {
+                    poly_push_v(mut out, pm, "dep_caps_exceed_ceiling", "Dep ${dn} grants .${dc} beyond ceiling")
+                }
+            }
+        }
+    }
+    if pm.is_lib {
+        for td in pm.test_deps {
+            let dn = if td.name.is_empty() { "<unnamed>" } else { td.name.clone() }
+            if td.source_kind == "Path" && poly_is_rel_parent(td.path) {
+                poly_push_v(mut out, pm, "lib_relative_path_dep", "library test_dep ${dn} uses relative .Path '${td.path}'")
+            }
+            if td.allow_ffi {
+                poly_push_v(mut out, pm, "lib_dep_allow_ffi", "library test_dep ${dn} sets allow_ffi: true")
+            }
+        }
+    }
+}
+
+priv fn poly_walk_files(ws_guard: RootGuard, root_res: str) -> (Vec<str>, Vec<PolyViolation>) needs { std.sys.Fs } fails { ToolError } {
+    let files: Vec<str> = []
+    let errs: Vec<PolyViolation> = []
+    let stack: Vec<str> = [root_res.clone()]
+    while !stack.is_empty() {
+        let dir = stack.pop() catch { std.NotFound { .. } => break }
+        let entries = match (try ws_guard.list_confined_dir(dir)) {
+            .Ok((_, ents)) => ents,
+            .Err(e) => {
+                if e.code == "path_outside_root" { fail e }
+                errs.push(PolyViolation {
+                    code: "unreadable_dir",
+                    file: bwalk.rel_display(dir, root_res),
+                    line: 1,
+                    pkg: "",
+                    detail: e.message,
+                })
+                continue
+            },
+        }
+        let names: Vec<str> = Vec.with_capacity(entries.len())
+        for ent in entries { names.push(ent.name.clone()) }
+        names.sort_by { a, b => std.text.cmp(a, b) }
+        let subdirs: Vec<str> = []
+        for nm in names {
+            let child = std.path.join(dir, nm)
+            let lst = std.sys.Fs.lstat(child) catch { std.sys.IoError { .. } => continue }
+            if lst.kind == .Symlink { continue }
+            if lst.kind == .Dir {
+                if !poly_skip_dir(nm) { subdirs.push(move child) }
+            } else if lst.kind == .File && bwalk.is_under_root(child, root_res) {
+                files.push(move child)
+            }
+        }
+        let k = subdirs.len()
+        while k > 0 { k -= 1; stack.push(subdirs[k].clone()) }
+    }
+    files.sort_by { a, b => std.text.cmp(bwalk.rel_display(a, root_res), bwalk.rel_display(b, root_res)) }
+    (move files, move errs)
+}
+
+/// Runs `bpoly_caps` on `{ path }` and returns compact JSON.
+pub fn run_bpoly_caps(
+    args: bjson.JValue,
+    guard: RootGuard,
+) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { ToolError } {
+    let raw_path = jobj_req_str(args, "path")?
+    let ws_guard = guard.narrow_to_dir(raw_path)?
+    let ws_res = ws_guard.root ?? ""
+    let (files, violations) = poly_walk_files(ws_guard, ws_res)?
+
+    let workspaces: Vec<PolyWs> = []
+    let packages: Vec<PolyPkg> = []
+    let probe_jobs: Vec<PolyProbeJob> = []
+    for abs_p in files {
+        let rel = bwalk.rel_display(abs_p, ws_res)
+        if rel == "workspace.blood" || rel.ends_with("/workspace.blood") {
+            let txt = match (try ws_guard.read_confined_text_lossy(abs_p, POLY_MAX_FILE_BYTES)) {
+                .Ok((_, t)) => t,
+                .Err(e) => {
+                    if e.code == "path_outside_root" { fail e }
+                    violations.push(PolyViolation { code: "unreadable_file", file: rel, line: 1, pkg: "", detail: e.message })
+                    continue
+                },
+            }
+            workspaces.push(poly_parse_ws(rel, txt))
+        } else if rel == "package.blood" || rel.ends_with("/package.blood") {
+            let txt = match (try ws_guard.read_confined_text_lossy(abs_p, POLY_MAX_FILE_BYTES)) {
+                .Ok((_, t)) => t,
+                .Err(e) => {
+                    if e.code == "path_outside_root" { fail e }
+                    violations.push(PolyViolation { code: "unreadable_file", file: rel, line: 1, pkg: "", detail: e.message })
+                    continue
+                },
+            }
+            packages.push(poly_parse_pkg(rel, txt))
+        } else if rel.ends_with(".blood") && poly_is_lib_path(rel) {
+            probe_jobs.push(PolyProbeJob { abs_path: abs_p.clone(), rel_path: move rel })
+        }
+    }
+
+    let lock_caps: Map<str, Vec<str>> = Map.new()
+    let lock_path = std.path.join(ws_res, "package.lock")
+    if (try ws_guard.read_confined_bytes_opt(lock_path, POLY_MAX_FILE_BYTES)) is .Ok(.Some((_, lbytes))) {
+        lock_caps = poly_parse_lock(std.text.from_utf8_lossy(lbytes.view_of()))
+    }
+
+    let ws_caps: Map<str, Vec<str>> = Map.new()
+    let lib_packages_count: u64 = 0
+    for pm in packages {
+        if !pm.name.is_empty() && pm.has_caps { ws_caps.insert(pm.name.clone(), pm.caps.clone()) }
+        if pm.is_lib { lib_packages_count += 1 }
+    }
+    for ws in workspaces {
+        if ws.parse_error is .Some(err) {
+            violations.push(PolyViolation { code: "workspace_syntax", file: ws.rel_path.clone(), line: 1, pkg: "", detail: err.clone() })
+        } else if !ws.grants.is_empty() {
+            violations.push(PolyViolation {
+                code: "workspace_nonzero_grants",
+                file: ws.rel_path.clone(),
+                line: 1,
+                pkg: "",
+                detail: "workspace declares non-empty grants: [.${std.text.join(ws.grants, ", .")}]",
+            })
+        }
+    }
+    for pm in packages { poly_audit_pkg(pm, ws_caps, lock_caps, mut violations) }
+
+    // Parallel ambient OS probe scan over all library `.blood` files.
+    let n_jobs = probe_jobs.len()
+    if n_jobs > 0 {
+        let workers = if n_jobs < 4 { n_jobs } else { 4u64 }
+        let chunks: Vec<PolyChunk> = Vec.with_capacity(workers)
+        let base = n_jobs / workers
+        let rem = n_jobs % workers
+        let cur: u64 = 0
+        for c in 0..workers {
+            let len = base + if c < rem { 1 } else { 0 }
+            if len > 0 { chunks.push(PolyChunk { lo: cur, hi: cur + len }); cur += len }
+        }
+        let chunk_res: Vec<(Vec<PolyViolation>, Option<ToolError>)> = std.tasks.par_map(chunks.view_of(), { ch =>
+            let local: Vec<PolyViolation> = []
+            let escape_err: Option<ToolError> = .None
+            for i in ch.lo..ch.hi {
+                let jb = probe_jobs[i]
+                match (try ws_guard.read_confined_text_lossy(jb.abs_path, POLY_MAX_FILE_BYTES)) {
+                    .Ok((_, src)) => {
+                        for h in poly_scan_ambient_probes(src) {
+                            local.push(PolyViolation {
+                                code: "lib_ambient_os_probe",
+                                file: jb.rel_path.clone(),
+                                line: h.0,
+                                pkg: "",
+                                detail: "ambient OS probe '${h.1}' in library source breaks .Git service_wiring",
+                            })
+                        }
+                    },
+                    .Err(e) => {
+                        if e.code == "path_outside_root" && escape_err is .None {
+                            escape_err = .Some(move e)
+                            break
+                        }
+                    },
+                }
+            }
+            (move local, move escape_err)
+        })
+        for pair in chunk_res {
+            if pair.1 is .Some(err) { fail err.clone() }
+            for v in pair.0 { violations.push(v.clone()) }
+        }
+    }
+
+    violations.sort_by { a, b =>
+        let c1 = std.text.cmp(a.file, b.file)
+        if !(c1 is .Equal) { return c1 }
+        if a.line < b.line { return .Less }
+        if a.line > b.line { return .Greater }
+        std.text.cmp(a.code, b.code)
+    }
+
+    let w = bjson.PrettyJson.with_capacity(1024, false)
+    w.begin_object()
+    w.key("ok", true); w.bool_val(violations.is_empty())
+    w.key("workspace_root", false); w.str_val(ws_res)
+    w.key("workspaces_count", false); w.u64_val(workspaces.len())
+    w.key("packages_count", false); w.u64_val(packages.len())
+    w.key("lib_packages_count", false); w.u64_val(lib_packages_count)
+    w.key("lib_files_scanned", false); w.u64_val(probe_jobs.len())
+    w.key("violation_count", false); w.u64_val(violations.len())
+    w.key("packages", false)
+    w.begin_array()
+    for i in 0..packages.len() {
+        let p = packages[i]
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("name", true); w.str_val(p.name)
+        w.key("rel_path", false); w.str_val(p.rel_path)
+        w.key("is_lib", false); w.bool_val(p.is_lib)
+        w.key("caps", false); push_str_arr(mut w, p.caps.view_of())
+        w.key("has_ffi", false); w.bool_val(p.has_ffi)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("violations", false)
+    w.begin_array()
+    for i in 0..violations.len() {
+        let v = violations[i]
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("code", true); w.str_val(v.code)
+        w.key("file", false); w.str_val(v.file)
+        w.key("line", false); w.u64_val(v.line)
+        w.key("package", false); w.str_val(v.pkg)
+        w.key("detail", false); w.str_val(v.detail)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.into_str()
+}

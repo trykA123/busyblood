@@ -1,0 +1,394 @@
+/// Pure Blood bounded HTML `<head>` scanner extracting safe `<link rel="icon">` hrefs (`caps: []`).
+namespace bnet
+
+/// Maximum number of leading HTML bytes scanned for `<head>` icon links (16 KiB).
+pub const HEAD_ICON_SCAN_LIMIT: u64 = 16384
+
+/// Maximum accepted `href` byte length.
+pub const MAX_HREF_BYTES: u64 = 2048
+
+priv fn is_html_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C
+}
+
+priv fn ends_ci_range(bytes: [u8], start: u64, end: u64, lit: str) -> bool {
+    let plen = lit.len()
+    if end - start < plen {
+        return false
+    }
+    eq_ci_range(bytes, end - plen, end, lit)
+}
+
+priv fn contains_ci_range(bytes: [u8], start: u64, end: u64, lit: str) -> bool {
+    let plen = lit.len()
+    if plen == 0 || end - start < plen {
+        return false
+    }
+    let i = start
+    while i + plen <= end {
+        if eq_ci_range(bytes, i, i + plen, lit) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn rel_tier(bytes: [u8], start: u64, end: u64) -> u64 {
+    let has_icon = false
+    let has_apple = false
+    let i = start
+    while i < end {
+        while i < end && is_html_space(bytes[i]) {
+            i += 1
+        }
+        let ts = i
+        while i < end && !is_html_space(bytes[i]) {
+            i += 1
+        }
+        if i > ts {
+            if eq_ci_range(bytes, ts, i, "mask-icon") {
+                return 0
+            }
+            if eq_ci_range(bytes, ts, i, "icon") {
+                has_icon = true
+            } else if eq_ci_range(bytes, ts, i, "apple-touch-icon") ||
+                eq_ci_range(bytes, ts, i, "apple-touch-icon-precomposed") {
+                has_apple = true
+            }
+        }
+    }
+    if has_icon { 2 } else if has_apple { 1 } else { 0 }
+}
+
+priv fn is_valid_utf8_bytes(bytes: [u8]) -> bool {
+    try {
+        std.bytes.validate_utf8(bytes)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+/// Strict fail-closed href validator applied both before and after entity unescaping.
+/// Enforces length bounds, strict RFC 3629 UTF-8, zero control chars or edge whitespace,
+/// rejection of leading `&` entity smuggling, and an explicit scheme allowlist
+/// (`https://`, `http://`, protocol-relative `//`, or relative path with no `:` before `/`, `?`, `#`).
+priv fn is_valid_href_bytes(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n == 0 || n > MAX_HREF_BYTES {
+        return false
+    }
+    if is_html_space(bytes[0]) || is_html_space(bytes[n - 1]) {
+        return false
+    }
+    for i in 0..n {
+        if bytes[i] < 32 || bytes[i] == 127 {
+            return false
+        }
+    }
+    if !is_valid_utf8_bytes(bytes) {
+        return false
+    }
+    // Reject entity-prefixed smuggling (e.g. &#106;avascript:, &#x6a;avascript:, &amp;#106;avascript:).
+    if bytes[0] == '&' {
+        return false
+    }
+    if starts_ci_range(bytes, 0, n, "https://") {
+        return n > 8 && !is_html_space(bytes[8]) && bytes[8] != '/'
+    }
+    if starts_ci_range(bytes, 0, n, "http://") {
+        return n > 7 && !is_html_space(bytes[7]) && bytes[7] != '/'
+    }
+    if n >= 2 && bytes[0] == '/' && bytes[1] == '/' {
+        return n > 2 && !is_html_space(bytes[2]) && bytes[2] != '/'
+    }
+    for i in 0..n {
+        let b = bytes[i]
+        if b == '/' || b == '?' || b == '#' {
+            return true
+        }
+        if b == ':' || b == '&' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn href_is_svg(bytes: [u8], href_s: u64, href_e: u64, type_s: u64, type_e: u64) -> bool {
+    if type_e > type_s && contains_ci_range(bytes, type_s, type_e, "svg") {
+        return true
+    }
+    let path_end = href_e
+    for i in href_s..href_e {
+        if bytes[i] == '?' || bytes[i] == '#' {
+            path_end = i
+            break
+        }
+    }
+    ends_ci_range(bytes, href_s, path_end, ".svg")
+}
+
+priv fn find_tag_end(html: [u8], start: u64, limit: u64) -> u64 {
+    let i = start
+    let quote: u8 = 0
+    while i < limit {
+        let b = html[i]
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return i
+        }
+        i += 1
+    }
+    limit
+}
+
+priv fn find_comment_end(html: [u8], start: u64, limit: u64) -> u64 {
+    let i = start
+    while i + 2 < limit {
+        if html[i] == '-' && html[i + 1] == '-' && html[i + 2] == '>' {
+            return i + 3
+        }
+        i += 1
+    }
+    limit
+}
+
+priv fn find_rawtext_end(html: [u8], start: u64, limit: u64, close_tag: str) -> u64 {
+    let tlen = close_tag.len()
+    let i = start
+    while i + tlen < limit {
+        if html[i] == '<' &&
+            eq_ci_range(html, i, i + tlen, close_tag) &&
+            (html[i + tlen] == '>' || is_html_space(html[i + tlen])) {
+            let te = find_tag_end(html, i + tlen, limit)
+            return if te < limit { te + 1 } else { limit }
+        }
+        i += 1
+    }
+    limit
+}
+
+@derive(Copy)
+priv struct HrefSpan {
+    start: u64
+    end: u64
+    found: bool
+}
+
+priv fn find_best_head_icon_span(html: [u8]) -> HrefSpan {
+    let limit = std.num.min(html.len(), HEAD_ICON_SCAN_LIMIT)
+    let i: u64 = 0
+    let best_score: u64 = 0
+    let best_s: u64 = 0
+    let best_e: u64 = 0
+
+    while i < limit {
+        if html[i] != '<' {
+            i += 1
+            continue
+        }
+        if i + 3 < limit && html[i + 1] == '!' && html[i + 2] == '-' && html[i + 3] == '-' {
+            i = find_comment_end(html, i + 4, limit)
+            continue
+        }
+        if i + 6 < limit && eq_ci_range(html, i, i + 6, "</head") &&
+            (html[i + 6] == '>' || is_html_space(html[i + 6])) {
+            break
+        }
+        if i + 5 < limit && eq_ci_range(html, i, i + 5, "<body") &&
+            (html[i + 5] == '>' || html[i + 5] == '/' || is_html_space(html[i + 5])) {
+            break
+        }
+        if i + 7 < limit && eq_ci_range(html, i, i + 7, "<script") &&
+            (html[i + 7] == '>' || html[i + 7] == '/' || is_html_space(html[i + 7])) {
+            let te = find_tag_end(html, i + 7, limit)
+            let body_start = if te < limit { te + 1 } else { limit }
+            i = find_rawtext_end(html, body_start, limit, "</script")
+            continue
+        }
+        if i + 6 < limit && eq_ci_range(html, i, i + 6, "<style") &&
+            (html[i + 6] == '>' || html[i + 6] == '/' || is_html_space(html[i + 6])) {
+            let te = find_tag_end(html, i + 6, limit)
+            let body_start = if te < limit { te + 1 } else { limit }
+            i = find_rawtext_end(html, body_start, limit, "</style")
+            continue
+        }
+        if i + 5 < limit && eq_ci_range(html, i, i + 5, "<link") && is_html_space(html[i + 5]) {
+            let tag_end = find_tag_end(html, i + 5, limit)
+            let p = i + 5
+            let rel_s: u64 = 0
+            let rel_e: u64 = 0
+            let href_s: u64 = 0
+            let href_e: u64 = 0
+            let type_s: u64 = 0
+            let type_e: u64 = 0
+
+            while p < tag_end {
+                while p < tag_end && (is_html_space(html[p]) || html[p] == '/') {
+                    p += 1
+                }
+                let ns = p
+                while p < tag_end && !is_html_space(html[p]) && html[p] != '=' && html[p] != '/' {
+                    p += 1
+                }
+                let ne = p
+                while p < tag_end && is_html_space(html[p]) {
+                    p += 1
+                }
+                let vs: u64 = 0
+                let ve: u64 = 0
+                if p < tag_end && html[p] == '=' {
+                    p += 1
+                    while p < tag_end && is_html_space(html[p]) {
+                        p += 1
+                    }
+                    if p < tag_end && (html[p] == '"' || html[p] == '\'') {
+                        let q = html[p]
+                        p += 1
+                        vs = p
+                        while p < tag_end && html[p] != q {
+                            p += 1
+                        }
+                        ve = p
+                        if p < tag_end && html[p] == q {
+                            p += 1
+                        }
+                    } else {
+                        vs = p
+                        while p < tag_end && !is_html_space(html[p]) {
+                            p += 1
+                        }
+                        ve = p
+                        if ve > vs && html[ve - 1] == '/' {
+                            ve -= 1
+                        }
+                    }
+                }
+                if ne > ns {
+                    if eq_ci_range(html, ns, ne, "rel") {
+                        rel_s = vs
+                        rel_e = ve
+                    } else if eq_ci_range(html, ns, ne, "href") {
+                        href_s = vs
+                        href_e = ve
+                    } else if eq_ci_range(html, ns, ne, "type") {
+                        type_s = vs
+                        type_e = ve
+                    }
+                }
+            }
+            while href_s < href_e && is_html_space(html[href_s]) {
+                href_s += 1
+            }
+            while href_e > href_s && is_html_space(html[href_e - 1]) {
+                href_e -= 1
+            }
+            let tier = rel_tier(html, rel_s, rel_e)
+            if tier > 0 && href_e > href_s && is_valid_href_bytes(html[href_s..href_e]) {
+                let is_svg = href_is_svg(html, href_s, href_e, type_s, type_e)
+                let score: u64 = if tier == 2 && !is_svg {
+                    4
+                } else if tier == 1 && !is_svg {
+                    3
+                } else if tier == 2 {
+                    2
+                } else {
+                    1
+                }
+                if score > best_score {
+                    best_score = score
+                    best_s = href_s
+                    best_e = href_e
+                    if best_score == 4 {
+                        break
+                    }
+                }
+            }
+            i = if tag_end < limit { tag_end + 1 } else { limit }
+            continue
+        }
+        i += 1
+    }
+    if best_score == 0 || best_e <= best_s {
+        HrefSpan { start: 0, end: 0, found: false }
+    } else {
+        HrefSpan { start: best_s, end: best_e, found: true }
+    }
+}
+
+priv fn zero_slice(mut out: [u8], len: u64) {
+    for i in 0..len {
+        out[i] = 0u8
+    }
+}
+
+priv fn write_unescaped_href_into(html: [u8], start: u64, end: u64, mut out: [u8]) -> u64 {
+    let i = start
+    let w: u64 = 0
+    while i < end {
+        if w >= out.len() {
+            zero_slice(mut out, w)
+            return 0
+        }
+        if html[i] == '&' && i + 4 < end && eq_ci_range(html, i, i + 5, "&amp;") {
+            out[w] = '&'
+            i += 5
+        } else {
+            out[w] = html[i]
+            i += 1
+        }
+        w += 1
+    }
+    if !is_valid_href_bytes(out[0..w]) {
+        zero_slice(mut out, w)
+        return 0
+    }
+    w
+}
+
+/// Scans at most `HEAD_ICON_SCAN_LIMIT` (16 KiB) of `html` before `</head>` / `<body>`,
+/// unescapes `&amp;` into `out`, and revalidates the unescaped output for valid UTF-8,
+/// zero control chars/edge whitespace, no leading `&` entity smuggling, and an allowed scheme
+/// (`https://`, `http://`, `//`, or safe relative path).
+/// Returns the number of bytes written, or `0` if no safe icon link was found or `out` is too small.
+pub fn extract_head_icon_href_into(html: [u8], mut out: [u8]) -> u64 {
+    let span = find_best_head_icon_span(html)
+    if !span.found {
+        return 0
+    }
+    write_unescaped_href_into(html, span.start, span.end, mut out)
+}
+
+/// Scans at most `HEAD_ICON_SCAN_LIMIT` (16 KiB) of `html` before `</head>` / `<body>`,
+/// unescapes `&amp;`, and revalidates the unescaped output for strict UTF-8, zero control chars,
+/// no leading `&` entity smuggling, and an allowed scheme (`https://`, `http://`, `//`, or safe
+/// relative path with no `:` before the first `/`, `?`, or `#`).
+pub fn extract_head_icon_href(html: [u8]) -> Option<str> {
+    let span = find_best_head_icon_span(html)
+    if !span.found {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(span.end - span.start)
+    let i = span.start
+    while i < span.end {
+        if html[i] == '&' && i + 4 < span.end && eq_ci_range(html, i, i + 5, "&amp;") {
+            out.push_byte('&')
+            i += 5
+        } else {
+            out.push_byte(html[i])
+            i += 1
+        }
+    }
+    let view = out.view_of()
+    if !is_valid_href_bytes(view) {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(view) catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}

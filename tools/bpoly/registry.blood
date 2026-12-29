@@ -1,0 +1,156 @@
+/// Parser and matcher for `POLYFILLS.md` tag + location registry entries (`caps: []`).
+namespace bpoly
+
+/// One documented row parsed from `POLYFILLS.md` (marker tag plus repo-relative locations).
+@derive(Eq, Show)
+pub struct RegistryEntry {
+    pub tag: str
+    pub locations: Vec<str>
+}
+
+priv fn strip_line_suffix(raw: str) -> str {
+    let b: [u8] = raw
+    let colon_idx = raw.len()
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        let c = b[i]
+        if c == ':' {
+            colon_idx = i
+            break
+        }
+        if !(c >= '0' && c <= '9') {
+            return raw.clone()
+        }
+    }
+    if colon_idx < raw.len() && colon_idx + 1 < raw.len() {
+        return raw[0..colon_idx].clone()
+    }
+    raw.clone()
+}
+
+priv fn expand_brace_path(raw: str) -> Vec<str> {
+    let open = raw.find("{") catch { std.NotFound { .. } => return [raw.clone()] }
+    let close = raw.find_from("}", open + 1) catch { std.NotFound { .. } => return [raw.clone()] }
+    let prefix = raw[0..open].clone()
+    let inner = raw[(open + 1)..close].clone()
+    let suffix = raw[(close + 1)..raw.len()].clone()
+    let out: Vec<str> = []
+    for part in inner.split(",") {
+        let p = part.trim()
+        if !p.is_empty() {
+            out.push("${prefix}${p}${suffix}")
+        }
+    }
+    if out.is_empty() {
+        return [raw.clone()]
+    }
+    out
+}
+
+priv fn extract_location_paths(cell: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = cell
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        if b[i] == '`' {
+            let j = i + 1
+            while j < n && b[j] != '`' {
+                j += 1
+            }
+            if j < n && j > i + 1 {
+                let tok = cell[(i + 1)..j].trim()
+                let clean = strip_line_suffix(tok)
+                if clean.ends_with(".blood") || clean.contains("/") {
+                    for expanded in expand_brace_path(clean) {
+                        if expanded.ends_with(".blood") {
+                            out.push(expanded.clone())
+                        }
+                    }
+                }
+            }
+            i = if j < n { j + 1 } else { n }
+            continue
+        }
+        i += 1
+    }
+    sort_unique_strs(mut out)
+    out
+}
+
+priv fn extract_second_table_cell(line: str) -> Option<str> {
+    if !line.starts_with("|") {
+        return .None
+    }
+    let p1 = line.find_from("|", 1) catch { std.NotFound { .. } => return .None }
+    let p2 = line.find_from("|", p1 + 1) catch { std.NotFound { .. } => line.len() }
+    if p2 <= p1 + 1 {
+        return .None
+    }
+    .Some(line[(p1 + 1)..p2].trim())
+}
+
+/// Parses documented polyfill entries (marker tag + Location paths) from a `POLYFILLS.md` file.
+pub fn parse_polyfills_registry_entries(md_text: str) -> Vec<RegistryEntry> {
+    let by_tag: Map<str, Vec<str>> = Map.new()
+    let needle = "// blood-polyfill("
+    for raw_line in md_text.lines() {
+        let line = raw_line.trim()
+        let start = line.find(needle) catch { std.NotFound { .. } => continue }
+        let after = line[(start + needle.len())..line.len()].clone()
+        let close_idx = after.find(")") catch { std.NotFound { .. } => continue }
+        let ver = after[0..close_idx].trim()
+        if ver.is_empty() || ver.contains("<") || ver.contains(">") {
+            continue
+        }
+        let after_close = after[(close_idx + 1)..after.len()].trim()
+        if !after_close.starts_with(":") {
+            continue
+        }
+        let rest = after_close[1..after_close.len()].clone()
+        let end_idx = rest.len()
+        let tick = rest.find("`") catch { std.NotFound { .. } => end_idx }
+        if tick < end_idx { end_idx = tick }
+        let pipe = rest.find("|") catch { std.NotFound { .. } => end_idx }
+        if pipe < end_idx { end_idx = pipe }
+        let arrow = rest.find("->") catch { std.NotFound { .. } => end_idx }
+        if arrow < end_idx { end_idx = arrow }
+        let tag = rest[0..end_idx].trim()
+        if tag.is_empty() || tag.contains("<") || tag.contains(">") {
+            continue
+        }
+        let locs: Vec<str> = match extract_second_table_cell(line) {
+            .Some(cell) => extract_location_paths(cell),
+            .None => [],
+        }
+        let merged = by_tag.lookup(tag) ?? []
+        for lp in locs {
+            merged.push(lp.clone())
+        }
+        sort_unique_strs(mut merged)
+        by_tag.insert(move tag, move merged)
+    }
+
+    let keys: Vec<str> = []
+    for k in by_tag.keys_view() {
+        keys.push(k.clone())
+    }
+    sort_unique_strs(mut keys)
+    let out: Vec<RegistryEntry> = Vec.with_capacity(keys.len())
+    for k in keys {
+        let locs = by_tag.lookup(k) ?? []
+        out.push(RegistryEntry { tag: k.clone(), locations: move locs })
+    }
+    out
+}
+
+/// Returns the matching registered tag name if `marker.tag` exactly equals a registered tag.
+pub fn find_matching_registry_tag(marker: PolyMarker, entries: [RegistryEntry]) -> Option<str> {
+    for e in entries {
+        if e.tag == marker.tag {
+            return .Some(e.tag.clone())
+        }
+    }
+    .None
+}

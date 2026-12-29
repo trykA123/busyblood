@@ -1,0 +1,371 @@
+/// Blood manifest parser (`workspace.blood`, `package.blood`, `package.lock`) and ambient OS probe scanner for `bpoly_caps`.
+namespace bmcp
+
+/// Parsed dependency entry inside `deps` or `test_deps`.
+pub struct PolyDep {
+    pub name: str
+    pub source_kind: str
+    pub path: str
+    pub caps: Vec<str>
+    pub has_caps: bool
+    pub caps_count: u64
+    pub allow_ffi: bool
+}
+
+/// Parsed `Package { ... }` manifest.
+pub struct PolyPkg {
+    pub rel_path: str
+    pub name: str
+    pub is_lib: bool
+    pub caps: Vec<str>
+    pub has_caps: bool
+    pub caps_count: u64
+    pub test_caps_count: u64
+    pub has_ffi: bool
+    pub ffi_nonempty: bool
+    pub deps_count: u64
+    pub deps: Vec<PolyDep>
+    pub test_deps: Vec<PolyDep>
+    pub parse_error: Option<str>
+}
+
+/// Parsed `Workspace { ... }` manifest.
+pub struct PolyWs {
+    pub rel_path: str
+    pub grants: Vec<str>
+    pub parse_error: Option<str>
+}
+
+priv fn poly_skip_ws(b: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') { i += 1 }
+    i
+}
+
+priv fn poly_skip_str(b: [u8], q: u64) -> u64 {
+    let i = q + 1
+    while i < b.len() {
+        if b[i] == '\\' { i = std.num.min(b.len(), i + 2); continue }
+        if b[i] == '"' { return i + 1 }
+        i += 1
+    }
+    b.len()
+}
+
+priv fn poly_extract_bal(b: [u8], open_idx: u64, o: u8, c: u8) -> Option<(u64, u64)> {
+    if open_idx >= b.len() || b[open_idx] != o { return .None }
+    let depth: u64 = 0
+    let i = open_idx
+    while i < b.len() {
+        let ch = b[i]
+        if ch == '"' { i = poly_skip_str(b, i); continue }
+        if ch == o { depth += 1 }
+        else if ch == c {
+            depth -= 1
+            if depth == 0 { return .Some((open_idx + 1, i)) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn poly_eq_at(b: [u8], start: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    start + nb.len() <= b.len() && std.bytes.eq(b[start..(start + nb.len())], nb)
+}
+
+priv fn poly_named_blocks(src: str, head: str) -> Vec<Option<str>> {
+    let b: [u8] = src
+    let out: Vec<Option<str>> = []
+    let brace: u64 = 0
+    let bracket: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let ch = b[i]
+        if ch == '"' { i = poly_skip_str(b, i); continue }
+        if brace == 0 && bracket == 0 && (i == 0 || !blex.is_ident_b(b[i - 1])) && poly_eq_at(b, i, head) {
+            let after = i + head.len()
+            if after < b.len() && !blex.is_ident_b(b[after]) {
+                let op = poly_skip_ws(b, after)
+                if op < b.len() && b[op] == '{' {
+                    match poly_extract_bal(b, op, '{', '}') {
+                        .Some((lo, hi)) => { out.push(.Some(src[lo..hi].clone())); i = hi + 1; continue },
+                        .None => { out.push(.None); return out },
+                    }
+                }
+            }
+        }
+        if ch == '{' { brace += 1 } else if ch == '}' && brace > 0 { brace -= 1 }
+        else if ch == '[' { bracket += 1 } else if ch == ']' && bracket > 0 { bracket -= 1 }
+        i += 1
+    }
+    out
+}
+
+priv fn poly_fields(block: str, name: str) -> Vec<u64> {
+    let b: [u8] = block
+    let out: Vec<u64> = []
+    let brace: u64 = 0
+    let bracket: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let ch = b[i]
+        if ch == '"' { i = poly_skip_str(b, i); continue }
+        if brace == 0 && bracket == 0 && (i == 0 || !blex.is_ident_b(b[i - 1])) && poly_eq_at(b, i, name) {
+            let after = i + name.len()
+            if after < b.len() && !blex.is_ident_b(b[after]) {
+                let col = poly_skip_ws(b, after)
+                if col < b.len() && b[col] == ':' {
+                    out.push(poly_skip_ws(b, col + 1))
+                    i = col + 1
+                    continue
+                }
+            }
+        }
+        if ch == '{' { brace += 1 } else if ch == '}' && brace > 0 { brace -= 1 }
+        else if ch == '[' { bracket += 1 } else if ch == ']' && bracket > 0 { bracket -= 1 }
+        i += 1
+    }
+    out
+}
+
+priv fn poly_read_str(block: str, field: str) -> Option<str> {
+    let ps = poly_fields(block, field)
+    if ps.is_empty() { return .None }
+    let b: [u8] = block
+    let p = poly_skip_ws(b, ps[0])
+    if p >= b.len() || b[p] != '"' { return .None }
+    let buf = std.bytes.Bytes.new()
+    let i = p + 1
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() { buf.push_byte(b[i + 1]); i += 2; continue }
+        if c == '"' { return .Some(buf.into_str_lossy()) }
+        buf.push_byte(c)
+        i += 1
+    }
+    .None
+}
+
+priv fn poly_read_bool(block: str, field: str) -> bool {
+    let b: [u8] = block
+    for p in poly_fields(block, field) {
+        if poly_eq_at(b, p, "true") && (p + 4 >= b.len() || !blex.is_ident_b(b[p + 4])) { return true }
+    }
+    false
+}
+
+priv fn poly_read_lists(block: str, field: str) -> Vec<Option<str>> {
+    let b: [u8] = block
+    let out: Vec<Option<str>> = []
+    for p in poly_fields(block, field) {
+        if p < b.len() && b[p] == '[' {
+            match poly_extract_bal(b, p, '[', ']') {
+                .Some((lo, hi)) => out.push(.Some(block[lo..hi].clone())),
+                .None => out.push(.None),
+            }
+        }
+    }
+    out
+}
+
+priv fn poly_parse_caps(inner: str) -> Vec<str> {
+    let b: [u8] = inner
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '"' { i = poly_skip_str(b, i); continue }
+        if b[i] == '.' && i + 1 < b.len() && blex.is_ident_b(b[i + 1]) {
+            let j = i + 1
+            while j < b.len() && blex.is_ident_b(b[j]) { j += 1 }
+            let cap = inner[(i + 1)..j].clone()
+            if !bwalk.str_in_slice(cap, out.view_of()) { out.push(move cap) }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// Returns `true` if `rel` lives under `libs/` or `libs-ui/`.
+pub fn poly_is_lib_path(rel: str) -> bool {
+    rel.starts_with("libs/") || rel.starts_with("libs-ui/") || rel.contains("/libs/") || rel.contains("/libs-ui/")
+}
+
+/// Parses a `workspace.blood` manifest.
+pub fn poly_parse_ws(rel: str, src: str) -> PolyWs {
+    let cleaned = blex.strip_comments(src, "blood")
+    let blks = poly_named_blocks(cleaned, "Workspace")
+    if blks.len() != 1 {
+        return PolyWs { rel_path: rel.clone(), grants: [], parse_error: .Some("expected one top-level Workspace block") }
+    }
+    let .Some(inner) = blks[0].clone() else {
+        return PolyWs { rel_path: rel.clone(), grants: [], parse_error: .Some("unbalanced Workspace block") }
+    }
+    let gls = poly_read_lists(inner, "grants")
+    let grants = if !gls.is_empty() {
+        match gls[0].clone() { .Some(gi) => poly_parse_caps(gi), .None => [] }
+    } else { [] }
+    PolyWs { rel_path: rel.clone(), grants: move grants, parse_error: .None }
+}
+
+priv fn poly_parse_deps(inner: str) -> Vec<PolyDep> {
+    let blks = poly_named_blocks(inner, "Dep")
+    let out: Vec<PolyDep> = Vec.with_capacity(blks.len())
+    for b_opt in blks {
+        let .Some(body) = b_opt else { break }
+        let name = poly_read_str(body, "name") ?? ""
+        let src_ps = poly_fields(body, "source")
+        let src_kind = "bare"
+        let dep_path = ""
+        if !src_ps.is_empty() {
+            let bb: [u8] = body
+            let p = src_ps[0]
+            if p < bb.len() && bb[p] == '.' {
+                let j = p + 1
+                while j < bb.len() && blex.is_ident_b(bb[j]) { j += 1 }
+                src_kind = body[(p + 1)..j].clone()
+                let op = poly_skip_ws(bb, j)
+                if op < bb.len() && bb[op] == '{' {
+                    if poly_extract_bal(bb, op, '{', '}') is .Some((lo, hi)) {
+                        dep_path = poly_read_str(body[lo..hi].clone(), "path") ?? ""
+                    }
+                }
+            }
+        }
+        let cl = poly_read_lists(body, "caps")
+        let caps = if !cl.is_empty() {
+            match cl[0].clone() { .Some(ci) => poly_parse_caps(ci), .None => [] }
+        } else { [] }
+        out.push(PolyDep {
+            name,
+            source_kind: move src_kind,
+            path: move dep_path,
+            caps: move caps,
+            has_caps: !cl.is_empty(),
+            caps_count: cl.len(),
+            allow_ffi: poly_read_bool(body, "allow_ffi"),
+        })
+    }
+    out
+}
+
+/// Parses a `package.blood` manifest.
+pub fn poly_parse_pkg(rel: str, src: str) -> PolyPkg {
+    let is_lib = poly_is_lib_path(rel)
+    let cleaned = blex.strip_comments(src, "blood")
+    let blks = poly_named_blocks(cleaned, "Package")
+    if blks.len() != 1 {
+        return PolyPkg {
+            rel_path: rel.clone(), name: "", is_lib, caps: [], has_caps: false,
+            caps_count: 0, test_caps_count: 0, has_ffi: false, ffi_nonempty: false,
+            deps_count: 0, deps: [], test_deps: [],
+            parse_error: .Some("expected one top-level Package block"),
+        }
+    }
+    let .Some(inner) = blks[0].clone() else {
+        return PolyPkg {
+            rel_path: rel.clone(), name: "", is_lib, caps: [], has_caps: false,
+            caps_count: 0, test_caps_count: 0, has_ffi: false, ffi_nonempty: false,
+            deps_count: 0, deps: [], test_deps: [],
+            parse_error: .Some("unbalanced Package block"),
+        }
+    }
+    let name = poly_read_str(inner, "name") ?? ""
+    let cl = poly_read_lists(inner, "caps")
+    let caps = if !cl.is_empty() { match cl[0].clone() { .Some(ci) => poly_parse_caps(ci), .None => [] } } else { [] }
+    let tcl = poly_read_lists(inner, "test_caps")
+    let dls = poly_read_lists(inner, "deps")
+    let deps = if !dls.is_empty() { match dls[0].clone() { .Some(di) => poly_parse_deps(di), .None => [] } } else { [] }
+    let tdls = poly_read_lists(inner, "test_deps")
+    let test_deps = if !tdls.is_empty() { match tdls[0].clone() { .Some(di) => poly_parse_deps(di), .None => [] } } else { [] }
+
+    let ffi_ps = poly_fields(inner, "ffi")
+    let has_ffi = !ffi_ps.is_empty()
+    let ffi_nonempty = false
+    let ib: [u8] = inner
+    for fp in ffi_ps {
+        let j = fp
+        while j < ib.len() && blex.is_ident_b(ib[j]) { j += 1 }
+        let op = poly_skip_ws(ib, j)
+        if op < ib.len() && ib[op] == '{' {
+            match poly_extract_bal(ib, op, '{', '}') {
+                .Some((lo, hi)) => { if !inner[lo..hi].trim().is_empty() { ffi_nonempty = true } },
+                .None => { ffi_nonempty = true },
+            }
+        } else { ffi_nonempty = true }
+    }
+    PolyPkg {
+        rel_path: rel.clone(),
+        name,
+        is_lib,
+        caps: move caps,
+        has_caps: !cl.is_empty(),
+        caps_count: cl.len(),
+        test_caps_count: tcl.len(),
+        has_ffi,
+        ffi_nonempty,
+        deps_count: dls.len(),
+        deps: move deps,
+        test_deps: move test_deps,
+        parse_error: .None,
+    }
+}
+
+/// Parses `package.lock` into a map of `name -> caps`.
+pub fn poly_parse_lock(src: str) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    let cleaned = blex.strip_comments(src, "blood")
+    let blks = poly_named_blocks(cleaned, "Lock")
+    let scan_src = if !blks.is_empty() { blks[0].clone() ?? cleaned } else { cleaned }
+    let dls = poly_read_lists(scan_src, "deps")
+    let dep_in = if !dls.is_empty() { dls[0].clone() ?? scan_src } else { scan_src }
+    for b_opt in poly_named_blocks(dep_in, "LockedDep") {
+        if b_opt is .Some(body) {
+            if poly_read_str(body, "name") is .Some(nm) {
+                let cl = poly_read_lists(body, "caps")
+                let caps = if !cl.is_empty() { match cl[0].clone() { .Some(ci) => poly_parse_caps(ci), .None => [] } } else { [] }
+                out.insert(nm, move caps)
+            }
+        }
+    }
+    out
+}
+
+/// Scans Blood library source for ambient OS probes (`std.os.host_arch_raw`, `std.os.host_cpu`).
+pub fn poly_scan_ambient_probes(src: str) -> Vec<(u64, str)> {
+    let blanked = blex.blank_strings_and_comments(src, "blood")
+    let hits: Vec<(u64, str)> = []
+    let line_no: u64 = 1
+    for line in blanked.lines() {
+        if line.contains("host_arch_raw") || line.contains("host_cpu") {
+            let b: [u8] = line
+            let toks: Vec<str> = []
+            let i: u64 = 0
+            while i < b.len() {
+                if b[i] == '.' { toks.push("."); i += 1; continue }
+                if blex.is_ident_b(b[i]) {
+                    let j = i + 1
+                    while j < b.len() && blex.is_ident_b(b[j]) { j += 1 }
+                    toks.push(line[i..j].clone())
+                    i = j
+                    continue
+                }
+                if b[i] != ' ' && b[i] != '\t' && b[i] != '\r' { toks.push("!") }
+                i += 1
+            }
+            if toks.len() >= 5 {
+                for k in 0..(toks.len() - 4) {
+                    if toks[k] == "std" && toks[k + 1] == "." && toks[k + 2] == "os" && toks[k + 3] == "." {
+                        if toks[k + 4] == "host_arch_raw" { hits.push((line_no, "std.os.host_arch_raw")) }
+                        else if toks[k + 4] == "host_cpu" { hits.push((line_no, "std.os.host_cpu")) }
+                    }
+                }
+            }
+        }
+        line_no += 1
+    }
+    hits
+}

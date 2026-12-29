@@ -1,0 +1,344 @@
+/// Latest-value observable state channel with monotonic version tracking (`caps: []`).
+// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+namespace basync
+
+/// Error returned while waiting for a `WatchRx<T>` state update.
+@derive(Eq, Show, Copy)
+pub enum WatchError {
+    /// All senders closed and no unseen update remains.
+    Closed,
+    /// Wait deadline elapsed before a newer version was published.
+    Timeout,
+    /// Supplied cancellation token or enclosing task scope was cancelled.
+    Cancelled,
+}
+
+/// Internal mutex-guarded state for a watch channel.
+priv linear struct WatchState<T: std.Clone + std.Portable + std.Storable> {
+    value: T,
+    version: u64,
+    tx_count: u64,
+    rx_count: u64,
+    closed: bool,
+    next_id: u64,
+    waiters: Vec<WaiterEntry>,
+}
+
+/// Publishing half of a latest-value watch channel.
+pub struct WatchTx<T: std.Clone + std.Portable + std.Storable> {
+    priv inner: Shared<Mutex<WatchState<T>>>,
+}
+
+/// Subscribing half of a latest-value watch channel tracking its last-seen version.
+pub struct WatchRx<T: std.Clone + std.Portable + std.Storable> {
+    priv inner: Shared<Mutex<WatchState<T>>>,
+    priv seen: std.sync.Atomic<u64>,
+}
+
+/// Drops linear waiter entries inside `WatchState<T>` on final release.
+priv fn drop_watch_state<T: std.Clone + std.Portable + std.Storable>(move st: WatchState<T>) {
+    let WatchState { value: _, version: _, tx_count: _, rx_count: _, closed: _, next_id: _, waiters } = move st
+    drop_waiters(move waiters)
+}
+
+/// Creates a watch channel initialized with `initial` at version `0`.
+pub fn watch<T: std.Clone + std.Portable + std.Storable>(move initial: T) -> (WatchTx<T>, WatchRx<T>) {
+    let st = WatchState<T> {
+        value: move initial,
+        version: 0u64,
+        tx_count: 1u64,
+        rx_count: 1u64,
+        closed: false,
+        next_id: 1u64,
+        waiters: Vec.new_linear(),
+    }
+    let shared = Shared.new_mutex(move st)
+    let rx_shared = shared.share()
+    let tx = WatchTx<T> { inner: move shared }
+    let rx = WatchRx<T> {
+        inner: move rx_shared,
+        seen: std.sync.Atomic.new(0u64),
+    }
+    (move tx, move rx)
+}
+
+/// Shares a producer handle; the channel closes once the final `WatchTx` closes.
+pub fn WatchTx.share<T: std.Clone + std.Portable + std.Storable>(tx: WatchTx<T>) -> WatchTx<T> {
+    tx.inner.with_mutex { mut st =>
+        st.tx_count += 1u64
+    }
+    WatchTx<T> { inner: tx.inner.share() }
+}
+
+/// Publishes a new value, increments the monotonic version, wakes all waiters, and returns the new version.
+pub fn WatchTx.send<T: std.Clone + std.Portable + std.Storable>(tx: WatchTx<T>, move value: T) -> u64 {
+    let (ver, batch): (u64, Vec<WaiterEntry>) = tx.inner.with_mutex { mut st =>
+        st.value = value.clone()
+        st.version += 1u64
+        (st.version, take_all_waiters(mut st.waiters))
+    }
+    wake_and_release_waiters(move batch)
+    ver
+}
+
+/// Replaces the stored value, increments the monotonic version, wakes all waiters, and returns the previous value.
+pub fn WatchTx.send_replace<T: std.Clone + std.Portable + std.Storable>(tx: WatchTx<T>, move value: T) -> T {
+    let (old, batch): (T, Vec<WaiterEntry>) = tx.inner.with_mutex { mut st =>
+        let prev = std.mem.replace(mut st.value, value.clone())
+        st.version += 1u64
+        (move prev, take_all_waiters(mut st.waiters))
+    }
+    wake_and_release_waiters(move batch)
+    old
+}
+
+/// Returns a cloned copy of the latest published value.
+pub fn WatchTx.borrow_clone<T: std.Clone + std.Portable + std.Storable>(tx: WatchTx<T>) -> T {
+    tx.inner.with_mutex { mut st => st.value.clone() }
+}
+
+/// Returns the current monotonic version number (`0` for the initial value).
+pub fn WatchTx.version<T: std.Clone + std.Portable + std.Storable>(tx: WatchTx<T>) -> u64 {
+    tx.inner.with_mutex { mut st => st.version }
+}
+
+/// Creates a new subscriber whose last-seen version starts at the current version.
+pub fn WatchTx.subscribe<T: std.Clone + std.Portable + std.Storable>(tx: WatchTx<T>) -> WatchRx<T> {
+    let cur_ver: u64 = tx.inner.with_mutex { mut st =>
+        st.rx_count += 1u64
+        st.version
+    }
+    WatchRx<T> {
+        inner: tx.inner.share(),
+        seen: std.sync.Atomic.new(cur_ver),
+    }
+}
+
+/// Returns the number of active `WatchRx<T>` subscribers.
+pub fn WatchTx.receiver_count<T: std.Clone + std.Portable + std.Storable>(tx: WatchTx<T>) -> u64 {
+    tx.inner.with_mutex { mut st => st.rx_count }
+}
+
+/// Returns the number of subscribers currently parked in `changed*`.
+pub fn WatchTx.waiter_count<T: std.Clone + std.Portable + std.Storable>(tx: WatchTx<T>) -> u64 {
+    tx.inner.with_mutex { mut st => Vec.len_linear(st.waiters) }
+}
+
+/// Closes this sender handle; when the last sender closes, wakes all parked receivers with `WatchError.Closed`.
+pub fn WatchTx.close<T: std.Clone + std.Portable + std.Storable>(move tx: WatchTx<T>) {
+    let WatchTx { inner } = move tx
+    let batch: Vec<WaiterEntry> = inner.with_mutex { mut st =>
+        if st.tx_count > 0u64 {
+            st.tx_count -= 1u64
+        }
+        if st.tx_count == 0u64 {
+            st.closed = true
+            take_all_waiters(mut st.waiters)
+        } else {
+            Vec.new_linear()
+        }
+    }
+    wake_and_release_waiters(move batch)
+    Shared.release_mutex_with(move inner) { move st =>
+        drop_watch_state(move st)
+    }
+}
+
+/// Clones the latest value without altering this receiver's last-seen version.
+pub fn WatchRx.borrow_clone<T: std.Clone + std.Portable + std.Storable>(rx: WatchRx<T>) -> T {
+    rx.inner.with_mutex { mut st => st.value.clone() }
+}
+
+/// Clones the latest value and advances this receiver's last-seen version to match.
+pub fn WatchRx.borrow_and_update<T: std.Clone + std.Portable + std.Storable>(rx: WatchRx<T>) -> T {
+    let (val, ver): (T, u64) = rx.inner.with_mutex { mut st =>
+        (st.value.clone(), st.version)
+    }
+    rx.seen.store(ver, std.sync.Ordering.Release)
+    val
+}
+
+/// Returns the channel's current monotonic version.
+pub fn WatchRx.version<T: std.Clone + std.Portable + std.Storable>(rx: WatchRx<T>) -> u64 {
+    rx.inner.with_mutex { mut st => st.version }
+}
+
+/// Returns the version most recently marked seen by this subscriber.
+pub fn WatchRx.seen_version<T: std.Clone + std.Portable + std.Storable>(rx: WatchRx<T>) -> u64 {
+    rx.seen.load(std.sync.Ordering.Acquire)
+}
+
+/// Returns `true` if a newer version has been published since this receiver last marked unchanged.
+pub fn WatchRx.has_changed<T: std.Clone + std.Portable + std.Storable>(rx: WatchRx<T>) -> bool {
+    let seen = rx.seen.load(std.sync.Ordering.Acquire)
+    rx.inner.with_mutex { mut st => st.version != seen }
+}
+
+/// Marks the current version as seen so subsequent `changed*` calls wait for the next publish.
+pub fn WatchRx.mark_unchanged<T: std.Clone + std.Portable + std.Storable>(rx: WatchRx<T>) {
+    let cur_ver: u64 = rx.inner.with_mutex { mut st => st.version }
+    rx.seen.store(cur_ver, std.sync.Ordering.Release)
+}
+
+/// Returns `true` if all senders have closed.
+pub fn WatchRx.is_closed<T: std.Clone + std.Portable + std.Storable>(rx: WatchRx<T>) -> bool {
+    rx.inner.with_mutex { mut st => st.closed }
+}
+
+/// Creates a sibling subscriber inheriting this receiver's current last-seen version.
+pub fn WatchRx.subscribe<T: std.Clone + std.Portable + std.Storable>(rx: WatchRx<T>) -> WatchRx<T> {
+    let cur_seen = rx.seen.load(std.sync.Ordering.Acquire)
+    rx.inner.with_mutex { mut st =>
+        st.rx_count += 1u64
+    }
+    WatchRx<T> {
+        inner: rx.inner.share(),
+        seen: std.sync.Atomic.new(cur_seen),
+    }
+}
+
+/// Atomically checks for an unseen version or closed sender, or enqueues a waiter.
+priv fn watch_poll_or_arm<T: std.Clone + std.Portable + std.Storable>(
+    rx: WatchRx<T>,
+) -> PollOrArm<Result<u64, WatchError>> {
+    let seen = rx.seen.load(std.sync.Ordering.Acquire)
+    rx.inner.with_mutex { mut st =>
+        if st.version != seen {
+            let v = st.version
+            rx.seen.store(v, std.sync.Ordering.Release)
+            PollOrArm.Done { res: .Ok(v) }
+        } else if st.closed {
+            PollOrArm.Done { res: .Err(.Closed) }
+        } else {
+            let id = st.next_id
+            st.next_id = id + 1u64
+            let wf = new_wait_flag()
+            let queued = wf.share()
+            Vec.push_linear(mut st.waiters, WaiterEntry { id: id, flag: move queued })
+            PollOrArm.Wait { id: id, flag: move wf }
+        }
+    }
+}
+
+/// Unlinks a timed-out or cancelled watch waiter if it is still queued.
+priv fn watch_unlink<T: std.Clone + std.Portable + std.Storable>(rx: WatchRx<T>, id: u64) {
+    let removed: Option<WaiterEntry> = rx.inner.with_mutex { mut st =>
+        remove_waiter_by_id(mut st.waiters, id)
+    }
+    release_waiter_opt(move removed)
+}
+
+/// Checks non-blockingly for an unseen version or closed sender after timeout.
+priv fn watch_check_now<T: std.Clone + std.Portable + std.Storable>(
+    rx: WatchRx<T>,
+    fallback: WatchError,
+) -> Result<u64, WatchError> {
+    let seen = rx.seen.load(std.sync.Ordering.Acquire)
+    rx.inner.with_mutex { mut st =>
+        if st.version != seen {
+            let v = st.version
+            rx.seen.store(v, std.sync.Ordering.Release)
+            .Ok(v)
+        } else if st.closed {
+            .Err(.Closed)
+        } else {
+            .Err(fallback)
+        }
+    }
+}
+
+/// Blocks until a newer version is published (returning the new version) or all senders close.
+pub fn WatchRx.changed<T: std.Clone + std.Portable + std.Storable>(rx: WatchRx<T>) -> Result<u64, WatchError> {
+    loop {
+        match move watch_poll_or_arm(rx) {
+            .Done { res } => return res,
+            .Wait { id: _, flag } => {
+                wait_flag_forever(flag)
+                release_wait_flag(move flag)
+            },
+        }
+    }
+}
+
+/// Waits up to `timeout_ns` nanoseconds for a newer version, returning `Ok(new_version)` or `Err(WatchError)`.
+pub fn WatchRx.changed_timeout<T: std.Clone + std.Portable + std.Storable>(
+    rx: WatchRx<T>,
+    timeout_ns: u64,
+) -> Result<u64, WatchError> {
+    let start_ns = std.sync.wait_clock_ns()
+    let spent_ns: u64 = 0u64
+    loop {
+        match move watch_poll_or_arm(rx) {
+            .Done { res } => return res,
+            .Wait { id, flag } => {
+                let rem = if timeout_ns == 0u64 { 0u64 } else { remaining_timeout_ns(start_ns, timeout_ns, spent_ns) }
+                if rem == 0u64 {
+                    watch_unlink(rx, id)
+                    release_wait_flag(move flag)
+                    return watch_check_now(rx, .Timeout)
+                }
+                let woke = wait_flag_timeout(flag, rem)
+                release_wait_flag(move flag)
+                if !woke {
+                    spent_ns = std.u64.saturating_add(spent_ns, rem)
+                    watch_unlink(rx, id)
+                    return watch_check_now(rx, .Timeout)
+                }
+            },
+        }
+    }
+}
+
+/// Waits for a newer version with a cancellation token and optional timeout.
+pub fn WatchRx.changed_cancel<T: std.Clone + std.Portable + std.Storable>(
+    rx: WatchRx<T>,
+    tok: std.tasks.CancelToken,
+    timeout_ns: Option<u64>,
+) -> Result<u64, WatchError> needs { std.tasks.Tasks } {
+    if tok.is_cancelled() || std.tasks.scope_cancelled() {
+        return .Err(.Cancelled)
+    }
+    let start_ns = std.sync.wait_clock_ns()
+    let spent_ns: u64 = 0u64
+    loop {
+        match move watch_poll_or_arm(rx) {
+            .Done { res } => return res,
+            .Wait { id, flag } => {
+                let rem_opt: Option<u64> = match timeout_ns {
+                    .Some(total) => .Some(remaining_timeout_ns(start_ns, total, spent_ns)),
+                    .None => .None,
+                }
+                let status = wait_flag_cancel(flag, tok, rem_opt)
+                release_wait_flag(move flag)
+                match status {
+                    .Ready => (),
+                    .Timeout => {
+                        watch_unlink(rx, id)
+                        return watch_check_now(rx, .Timeout)
+                    },
+                    .Cancelled => {
+                        watch_unlink(rx, id)
+                        return .Err(.Cancelled)
+                    },
+                }
+                if rem_opt is .Some(r) {
+                    spent_ns = std.u64.saturating_add(spent_ns, r)
+                }
+            },
+        }
+    }
+}
+
+/// Closes this subscriber handle, decrementing the active receiver count.
+pub fn WatchRx.close<T: std.Clone + std.Portable + std.Storable>(move rx: WatchRx<T>) {
+    let WatchRx { inner, seen } = move rx
+    let _ = std.sync.Atomic.into_inner(move seen)
+    inner.with_mutex { mut st =>
+        if st.rx_count > 0u64 {
+            st.rx_count -= 1u64
+        }
+    }
+    Shared.release_mutex_with(move inner) { move st =>
+        drop_watch_state(move st)
+    }
+}

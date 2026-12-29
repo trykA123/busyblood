@@ -1,0 +1,163 @@
+/// MCP tool catalog and JSON Schema `inputSchema` definitions for all 7 `bmcp` tools.
+namespace bmcp
+
+priv struct PropSpec {
+    priv name: str
+    priv typ: str
+    priv desc: str
+}
+
+priv struct ToolSpec {
+    priv name: str
+    priv desc: str
+    priv required: Vec<str>
+    priv props: Vec<PropSpec>
+}
+
+/// Returns the canonical catalog of all 7 read-only in-process `bmcp` tools.
+priv fn tool_catalog() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "bgit_snap",
+            desc: "Read-only Git repository snapshot via pkg/git: branch, HEAD OID, staged/unstaged/untracked status counts and file lists, recent commits, and worktrees.",
+            required: ["path"],
+            props: [
+                PropSpec { name: "path", typ: "string", desc: "Path inside a Git repository." },
+                PropSpec { name: "max_commits", typ: "integer", desc: "Maximum recent commits to return (default 10, max 100)." },
+                PropSpec { name: "max_files", typ: "integer", desc: "Maximum file paths per status bucket (default 50, max 500)." },
+            ],
+        },
+        ToolSpec {
+            name: "bmap_outline",
+            desc: "Polyglot code outline, symbol list, and NBNC LOC map for a file or directory using blex and bwalk.",
+            required: ["path"],
+            props: [
+                PropSpec { name: "path", typ: "string", desc: "Source file or directory path to outline." },
+                PropSpec { name: "focus", typ: "string", desc: "Optional case-insensitive substring filter for symbol signatures or paths." },
+                PropSpec { name: "max_lines", typ: "integer", desc: "Maximum symbol outline lines to return (default 200, max 2000)." },
+            ],
+        },
+        ToolSpec {
+            name: "bdoc_slice",
+            desc: "GFM Markdown TOC extractor (omit heading) or byte-faithful section slicer (provide heading) using pkg/md.",
+            required: ["path"],
+            props: [
+                PropSpec { name: "path", typ: "string", desc: "Markdown file path." },
+                PropSpec { name: "heading", typ: "string", desc: "Optional heading title or slug to slice; omit to return the TOC." },
+                PropSpec { name: "max_bytes", typ: "integer", desc: "Optional maximum UTF-8 bytes of section body to return." },
+            ],
+        },
+        ToolSpec {
+            name: "blog_triage",
+            desc: "ANSI-stripping log triage and signature deduplicator producing top error/warning templates with counts and line ranges.",
+            required: [],
+            props: [
+                PropSpec { name: "path", typ: "string", desc: "Optional path to a log file (provide either path or text)." },
+                PropSpec { name: "text", typ: "string", desc: "Optional inline log text to triage (provide either path or text)." },
+                PropSpec { name: "top", typ: "integer", desc: "Maximum deduplicated groups to return (default 20, max 200)." },
+            ],
+        },
+        ToolSpec {
+            name: "bsql_snap",
+            desc: "Strictly read-only SQLite 3 database snapshot via pkg/bsqlite with O_NOFOLLOW checks: metadata, tables, row counts, columns, indexes, views, and DDL.",
+            required: ["path"],
+            props: [
+                PropSpec { name: "path", typ: "string", desc: "Path to a SQLite 3 database file." },
+                PropSpec { name: "max_tables", typ: "integer", desc: "Maximum tables to include (default 50, max 500)." },
+            ],
+        },
+        ToolSpec {
+            name: "bjsonl_audit",
+            desc: "AGY/Codex/Claude/flat JSONL transcript audit measuring busyblood adoption vs high-ROI shell fallbacks and estimated wasted tokens.",
+            required: ["dir"],
+            props: [
+                PropSpec { name: "dir", typ: "string", desc: "Directory containing session directories or JSONL/NDJSON transcripts." },
+                PropSpec { name: "recent", typ: "integer", desc: "Maximum most-recent transcripts to scan (default 25, max 500)." },
+            ],
+        },
+        ToolSpec {
+            name: "bpoly_caps",
+            desc: "Native pure-Blood workspace capability, zero-FFI, and .Git publishability auditor over workspace.blood, package.blood, and libs/* sources.",
+            required: ["path"],
+            props: [
+                PropSpec { name: "path", typ: "string", desc: "Workspace or package root directory to audit." },
+            ],
+        },
+    ]
+}
+
+priv fn write_tool_spec_json(mut w: bjson.PrettyJson, spec: ToolSpec) {
+    w.begin_object()
+    w.key("name", true); w.str_val(spec.name)
+    w.key("description", false); w.str_val(spec.desc)
+    w.key("inputSchema", false)
+    w.begin_object()
+    w.key("type", true); w.str_val("object")
+    w.key("properties", false)
+    w.begin_object()
+    for i in 0..spec.props.len() {
+        let p = spec.props[i]
+        w.key(p.name, i == 0)
+        w.begin_object()
+        w.key("type", true); w.str_val(p.typ)
+        w.key("description", false); w.str_val(p.desc)
+        w.end_object()
+    }
+    w.end_object()
+    w.key("required", false)
+    w.begin_array()
+    for i in 0..spec.required.len() {
+        w.sep(i == 0)
+        w.str_val(spec.required[i])
+    }
+    w.end_array()
+    w.key("additionalProperties", false); w.bool_val(false)
+    w.end_object()
+    w.end_object()
+}
+
+/// Encodes the MCP `tools/list` result object `{"tools":[...]}`.
+pub fn encode_tools_list_result() -> str {
+    let specs = tool_catalog()
+    let w = bjson.PrettyJson.with_capacity(2048, false)
+    w.begin_object()
+    w.key("tools", true)
+    w.begin_array()
+    for i in 0..specs.len() {
+        w.sep(i == 0)
+        write_tool_spec_json(mut w, specs[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.into_str()
+}
+
+/// Formats `--list-tools` CLI output in either JSON or compact human-readable text.
+pub fn format_tools_cli(as_json: bool) -> str {
+    if as_json {
+        let raw = encode_tools_list_result()
+        "${raw}\n"
+    } else {
+        let specs = tool_catalog()
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_str("bmcp tools (7 read-only in-process busyblood tools):\n")
+        for spec in specs {
+            out.push_str("  ")
+            out.push_str(spec.name)
+            out.push_str("(")
+            for i in 0..spec.props.len() {
+                if i > 0 { out.push_str(", ") }
+                let p = spec.props[i]
+                let req = bwalk.str_in_slice(p.name, spec.required.view_of())
+                out.push_str(p.name)
+                if !req { out.push_str("?") }
+                out.push_str(": ")
+                out.push_str(p.typ)
+            }
+            out.push_str(")\n    ")
+            out.push_str(spec.desc)
+            out.push_byte('\n')
+        }
+        out.into_str_lossy()
+    }
+}

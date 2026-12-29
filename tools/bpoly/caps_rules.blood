@@ -1,0 +1,201 @@
+/// Pure capability, zero-FFI, `.Git` publishability, and ambient OS probe rule checks (`caps: []`).
+namespace bpoly
+
+/// One capability, FFI, or `.Git` publishability violation discovered by `bpoly caps`.
+@derive(Eq, Show)
+pub struct CapViolation {
+    pub code: str
+    pub file: str
+    pub line: u64
+    pub package_name: str
+    pub detail: str
+}
+
+priv fn tokenize_ident_and_dot(line: str) -> Vec<str> {
+    let b: [u8] = line
+    let n = b.len()
+    let toks: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '.' {
+            toks.push(".")
+            i += 1
+            continue
+        }
+        if blex.is_ident_b(c) {
+            let j = i + 1
+            while j < n && blex.is_ident_b(b[j]) {
+                j += 1
+            }
+            toks.push(line[i..j].clone())
+            i = j
+            continue
+        }
+        if c != ' ' && c != '\t' && c != '\r' {
+            toks.push("!")
+        }
+        i += 1
+    }
+    toks
+}
+
+/// Scans Blood `source` for ambient OS probes (`std.os.host_arch_raw`, `std.os.host_cpu`)
+/// after blanking comments and string literals with `blex`, returning `(1-based line, symbol)` hits.
+pub fn scan_ambient_os_probes(source: str) -> Vec<(u64, str)> {
+    let blanked = blex.blank_strings_and_comments(source, "blood")
+    let hits: Vec<(u64, str)> = []
+    let line_no: u64 = 1
+    for line in blanked.lines() {
+        if line.contains("host_arch_raw") || line.contains("host_cpu") {
+            let toks = tokenize_ident_and_dot(line)
+            if toks.len() >= 5 {
+                for i in 0..(toks.len() - 4) {
+                    if toks[i] == "std"
+                        && toks[i + 1] == "."
+                        && toks[i + 2] == "os"
+                        && toks[i + 3] == "."
+                    {
+                        if toks[i + 4] == "host_arch_raw" {
+                            hits.push((line_no, "std.os.host_arch_raw"))
+                        } else if toks[i + 4] == "host_cpu" {
+                            hits.push((line_no, "std.os.host_cpu"))
+                        }
+                    }
+                }
+            }
+        }
+        line_no += 1
+    }
+    hits
+}
+
+priv fn cap_in_list(cap: str, allowed: [str]) -> bool {
+    for a in allowed {
+        if a == cap {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_relative_parent_path(p: str) -> bool {
+    p == ".." || p.starts_with("../") || p.contains("/../") || p.ends_with("/..")
+}
+
+priv fn push_pkg_v(mut out: Vec<CapViolation>, pm: PackageManifest, code: str, detail: str) {
+    let pname = if pm.name.is_empty() { pm.rel_path.clone() } else { pm.name.clone() }
+    out.push(CapViolation {
+        code: code.clone(),
+        file: pm.rel_path.clone(),
+        line: 1u64,
+        package_name: move pname,
+        detail: detail.clone(),
+    })
+}
+
+priv fn audit_package_header(
+    pm: PackageManifest,
+    max_caps: Option<Vec<str>>,
+    mut violations: Vec<CapViolation>,
+) {
+    if !pm.has_caps {
+        push_pkg_v(mut violations, pm, "manifest_missing_caps", "omits explicit package-level caps: [...]")
+    } else if pm.caps_count > 1 {
+        push_pkg_v(mut violations, pm, "manifest_duplicate_caps", "declares package-level caps: [...] ${pm.caps_count} times")
+    }
+    if pm.test_caps_count > 1 {
+        push_pkg_v(mut violations, pm, "manifest_duplicate_test_caps", "declares test_caps: [...] ${pm.test_caps_count} times")
+    }
+    if pm.deps_count > 1 {
+        push_pkg_v(mut violations, pm, "manifest_duplicate_deps", "declares deps: [...] ${pm.deps_count} times")
+    }
+    if cap_in_list("Net", pm.caps.view_of()) {
+        let code = if pm.is_lib { "lib_banned_cap" } else { "manifest_banned_net" }
+        push_pkg_v(mut violations, pm, code, "declares banned capability .Net")
+    }
+    if pm.is_lib && cap_in_list("Process", pm.caps.view_of()) {
+        push_pkg_v(mut violations, pm, "lib_banned_cap", "library package declares forbidden capability .Process")
+    }
+    if pm.has_ffi {
+        if pm.is_lib {
+            push_pkg_v(mut violations, pm, "lib_ffi_block", "library package declares ffi: block (libraries must be zero-FFI)")
+        } else if pm.ffi_nonempty {
+            push_pkg_v(mut violations, pm, "manifest_ffi_nonempty", "declares non-empty ffi: Ffi { ... } block")
+        }
+    }
+    if max_caps is .Some(allowed) {
+        for c in pm.caps {
+            if !cap_in_list(c, allowed.view_of()) {
+                push_pkg_v(mut violations, pm, "cap_exceeds_max_caps", "declares capability .${c} beyond --max-caps ceiling")
+            }
+        }
+    }
+}
+
+priv fn audit_package_deps(
+    pm: PackageManifest,
+    ws_caps: Map<str, Vec<str>>,
+    lock_caps: Map<str, Vec<str>>,
+    mut violations: Vec<CapViolation>,
+) {
+    for d in pm.deps {
+        let dn = if d.name.is_empty() { "<unnamed>" } else { d.name.clone() }
+        if !d.has_caps {
+            push_pkg_v(mut violations, pm, "dep_missing_caps", "Dep ${dn} omits explicit caps: [...]")
+        } else if d.caps_count > 1 {
+            push_pkg_v(mut violations, pm, "dep_duplicate_caps", "Dep ${dn} declares caps: [...] ${d.caps_count} times")
+        }
+        if cap_in_list("Net", d.caps.view_of()) {
+            let code = if pm.is_lib { "lib_banned_cap" } else { "dep_banned_net" }
+            push_pkg_v(mut violations, pm, code, "Dep ${dn} grants banned capability .Net")
+        }
+        if cap_in_list("Process", d.caps.view_of()) {
+            let code = if pm.is_lib { "lib_banned_cap" } else { "dep_banned_process" }
+            push_pkg_v(mut violations, pm, code, "Dep ${dn} grants forbidden capability .Process")
+        }
+        if pm.is_lib && d.allow_ffi {
+            push_pkg_v(mut violations, pm, "lib_dep_allow_ffi", "library Dep ${dn} sets allow_ffi: true")
+        }
+        if pm.is_lib && d.source_kind == "Path" && is_relative_parent_path(d.path) {
+            push_pkg_v(mut violations, pm, "lib_relative_path_dep", "library Dep ${dn} uses relative .Path '${d.path}' (use bare sibling Dep name)")
+        }
+        let ceiling_opt: Option<Vec<str>> = match ws_caps.lookup(dn) {
+            .Some(wc) => .Some(move wc),
+            .None => lock_caps.lookup(dn),
+        }
+        if ceiling_opt is .Some(ceiling) {
+            for dc in d.caps {
+                if !cap_in_list(dc, ceiling.view_of()) {
+                    push_pkg_v(mut violations, pm, "dep_caps_exceed_ceiling", "Dep ${dn} grants .${dc} beyond target ceiling")
+                }
+            }
+        }
+    }
+    if pm.is_lib {
+        for td in pm.test_deps {
+            let dn = if td.name.is_empty() { "<unnamed>" } else { td.name.clone() }
+            if td.source_kind == "Path" && is_relative_parent_path(td.path) {
+                push_pkg_v(mut violations, pm, "lib_relative_path_dep", "library test_dep ${dn} uses relative .Path '${td.path}' (use bare sibling Dep name)")
+            }
+            if td.allow_ffi {
+                push_pkg_v(mut violations, pm, "lib_dep_allow_ffi", "library test_dep ${dn} sets allow_ffi: true")
+            }
+        }
+    }
+}
+
+priv fn audit_package_rules(
+    pm: PackageManifest,
+    ws_caps: Map<str, Vec<str>>,
+    lock_caps: Map<str, Vec<str>>,
+    max_caps: Option<Vec<str>>,
+    mut violations: Vec<CapViolation>,
+) {
+    if pm.parse_error is .Some(err) {
+        push_pkg_v(mut violations, pm, "manifest_syntax", err)
+        return
+    }
+    audit_package_header(pm, max_caps, mut violations)
+    audit_package_deps(pm, ws_caps, lock_caps, mut violations)
+}

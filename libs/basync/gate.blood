@@ -1,0 +1,311 @@
+/// Reusable pause/resume `Gate` and thread-safe lazy single-init `OnceCell<T>` (`caps: []`).
+// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+namespace basync
+
+/// Internal mutex-guarded state for `Gate`.
+priv linear struct GateState {
+    is_open: bool,
+    next_id: u64,
+    waiters: Vec<WaiterEntry>,
+}
+
+/// Reusable pause/resume gate (manual-reset event).
+///
+/// While open, `wait*` returns immediately; while closed, waiters block until `open` is called.
+pub struct Gate {
+    priv inner: Shared<Mutex<GateState>>,
+}
+
+/// Releases linear waiter entries inside `GateState` when dropped.
+priv fn drop_gate_state(move st: GateState) {
+    let GateState { is_open: _, next_id: _, waiters } = move st
+    drop_waiters(move waiters)
+}
+
+/// Creates a new `Gate` initially open (`open == true`) or closed (`open == false`).
+pub fn Gate.new(open: bool) -> Gate {
+    let st = GateState {
+        is_open: open,
+        next_id: 1u64,
+        waiters: Vec.new_linear(),
+    }
+    Gate { inner: Shared.new_mutex(move st) }
+}
+
+/// Clones a shared handle to the same `Gate`.
+pub fn Gate.share(g: Gate) -> Gate {
+    Gate { inner: g.inner.share() }
+}
+
+/// Releases this `Gate` handle, freeing shared state once the last handle closes.
+pub fn Gate.close(move g: Gate) {
+    let Gate { inner } = move g
+    Shared.release_mutex_with(move inner) { move st =>
+        drop_gate_state(move st)
+    }
+}
+
+/// Opens the gate and wakes all currently parked waiters.
+pub fn Gate.open(g: Gate) {
+    let batch: Vec<WaiterEntry> = g.inner.with_mutex { mut st =>
+        st.is_open = true
+        take_all_waiters(mut st.waiters)
+    }
+    wake_and_release_waiters(move batch)
+}
+
+/// Closes (pauses) the gate so subsequent `wait*` calls block until `open` is called again.
+pub fn Gate.close_gate(g: Gate) {
+    g.inner.with_mutex { mut st =>
+        st.is_open = false
+    }
+}
+
+/// Returns `true` if the gate is currently open.
+pub fn Gate.is_open(g: Gate) -> bool {
+    g.inner.with_mutex { mut st => st.is_open }
+}
+
+/// Returns the number of tasks currently parked waiting for the gate to open.
+pub fn Gate.waiter_count(g: Gate) -> u64 {
+    g.inner.with_mutex { mut st => Vec.len_linear(st.waiters) }
+}
+
+/// Checks if the gate is open or enqueues a waiter atomically.
+priv fn gate_try_arm(g: Gate) -> PollOrArm<()> {
+    g.inner.with_mutex { mut st =>
+        if st.is_open {
+            PollOrArm.Done { res: () }
+        } else {
+            let id = st.next_id
+            st.next_id = id + 1u64
+            let wf = new_wait_flag()
+            let queued = wf.share()
+            Vec.push_linear(mut st.waiters, WaiterEntry { id: id, flag: move queued })
+            PollOrArm.Wait { id: id, flag: move wf }
+        }
+    }
+}
+
+/// Unlinks a timed-out or cancelled gate waiter; returns `true` if `open` already popped it.
+priv fn gate_unlink_or_opened(g: Gate, id: u64) -> bool {
+    let removed: Option<WaiterEntry> = g.inner.with_mutex { mut st =>
+        remove_waiter_by_id(mut st.waiters, id)
+    }
+    match move removed {
+        .Some(entry) => {
+            release_waiter(move entry)
+            false
+        },
+        .None => true,
+    }
+}
+
+/// Waits until the gate is open.
+pub fn Gate.wait(g: Gate) {
+    match move gate_try_arm(g) {
+        .Done { res: _ } => (),
+        .Wait { id: _, flag } => {
+            wait_flag_forever(flag)
+            release_wait_flag(move flag)
+        },
+    }
+}
+
+/// Waits up to `timeout_ns` nanoseconds for the gate to open, returning `true` if passed.
+pub fn Gate.wait_timeout(g: Gate, timeout_ns: u64) -> bool {
+    match move gate_try_arm(g) {
+        .Done { res: _ } => true,
+        .Wait { id, flag } => {
+            let woke = if timeout_ns == 0u64 { false } else { wait_flag_timeout(flag, timeout_ns) }
+            let passed = if woke { true } else { gate_unlink_or_opened(g, id) }
+            release_wait_flag(move flag)
+            passed
+        },
+    }
+}
+
+/// Waits for the gate to open with a cancellation token and optional timeout.
+pub fn Gate.wait_cancel(
+    g: Gate,
+    tok: std.tasks.CancelToken,
+    timeout_ns: Option<u64>,
+) -> WaitStatus needs { std.tasks.Tasks } {
+    if tok.is_cancelled() || std.tasks.scope_cancelled() {
+        return .Cancelled
+    }
+    match move gate_try_arm(g) {
+        .Done { res: _ } => .Ready,
+        .Wait { id, flag } => {
+            let status = wait_flag_cancel(flag, tok, timeout_ns)
+            let final_status = match status {
+                .Ready => WaitStatus.Ready,
+                .Timeout => if gate_unlink_or_opened(g, id) { WaitStatus.Ready } else { WaitStatus.Timeout },
+                .Cancelled => if gate_unlink_or_opened(g, id) { WaitStatus.Ready } else { WaitStatus.Cancelled },
+            }
+            release_wait_flag(move flag)
+            final_status
+        },
+    }
+}
+
+/// Internal mutex-guarded state for `OnceCell<T>`.
+priv linear struct OnceCellState<T: std.Clone + std.Portable + std.Storable> {
+    value: Option<T>,
+    initializing: bool,
+    next_id: u64,
+    waiters: Vec<WaiterEntry>,
+}
+
+/// Step result for `OnceCell.set`.
+priv linear enum OnceSetStep {
+    Stored { batch: Vec<WaiterEntry> },
+    AlreadySet,
+    Wait { flag: Shared<std.sync.WaitFlag> },
+}
+
+/// Step result for `OnceCell.get_or_init`.
+priv linear enum OnceInitStep<T: std.Clone + std.Portable + std.Storable> {
+    Existing { val: T },
+    Claimed,
+    Wait { flag: Shared<std.sync.WaitFlag> },
+}
+
+/// Thread-safe lazy single-initialization cell (`OnceCell<T>`).
+///
+/// Concurrent callers of `get_or_init` run the initializer closure at most once without holding
+/// the internal lock during initialization; if the initializer fails, waiters retry cleanly.
+pub struct OnceCell<T: std.Clone + std.Portable + std.Storable> {
+    priv inner: Shared<Mutex<OnceCellState<T>>>,
+}
+
+/// Releases linear waiter entries inside `OnceCellState<T>` on final close.
+priv fn drop_once_cell_state<T: std.Clone + std.Portable + std.Storable>(move st: OnceCellState<T>) {
+    let OnceCellState { value: _, initializing: _, next_id: _, waiters } = move st
+    drop_waiters(move waiters)
+}
+
+/// Creates an uninitialized `OnceCell<T>`.
+pub fn OnceCell.new<T: std.Clone + std.Portable + std.Storable>() -> OnceCell<T> {
+    let st = OnceCellState<T> {
+        value: .None,
+        initializing: false,
+        next_id: 1u64,
+        waiters: Vec.new_linear(),
+    }
+    OnceCell<T> { inner: Shared.new_mutex(move st) }
+}
+
+/// Clones a shared handle to the same `OnceCell<T>`.
+pub fn OnceCell.share<T: std.Clone + std.Portable + std.Storable>(c: OnceCell<T>) -> OnceCell<T> {
+    OnceCell<T> { inner: c.inner.share() }
+}
+
+/// Releases this `OnceCell<T>` handle, freeing shared state once the last handle closes.
+pub fn OnceCell.close<T: std.Clone + std.Portable + std.Storable>(move c: OnceCell<T>) {
+    let OnceCell { inner } = move c
+    Shared.release_mutex_with(move inner) { move st =>
+        drop_once_cell_state(move st)
+    }
+}
+
+/// Returns `true` if a value has been initialized in this cell.
+pub fn OnceCell.is_initialized<T: std.Clone + std.Portable + std.Storable>(c: OnceCell<T>) -> bool {
+    c.inner.with_mutex { mut st => st.value.is_some() }
+}
+
+/// Returns the number of tasks currently parked waiting on an in-flight initializer.
+pub fn OnceCell.waiter_count<T: std.Clone + std.Portable + std.Storable>(c: OnceCell<T>) -> u64 {
+    c.inner.with_mutex { mut st => Vec.len_linear(st.waiters) }
+}
+
+/// Returns a clone of the initialized value, or `.None` if not yet initialized.
+pub fn OnceCell.get_cloned<T: std.Clone + std.Portable + std.Storable>(c: OnceCell<T>) -> Option<T> {
+    c.inner.with_mutex { mut st =>
+        if st.value is .Some(v) { .Some(v.clone()) } else { .None }
+    }
+}
+
+/// Sets the cell value if uninitialized, returning `.Err(value)` if already set.
+pub fn OnceCell.set<T: std.Clone + std.Portable + std.Storable>(c: OnceCell<T>, move value: T) -> Result<(), T> {
+    loop {
+        let step: OnceSetStep = c.inner.with_mutex { mut st =>
+            if st.value.is_some() {
+                OnceSetStep.AlreadySet
+            } else if st.initializing {
+                let id = st.next_id
+                st.next_id = id + 1u64
+                let wf = new_wait_flag()
+                let queued = wf.share()
+                Vec.push_linear(mut st.waiters, WaiterEntry { id: id, flag: move queued })
+                OnceSetStep.Wait { flag: move wf }
+            } else {
+                st.value = .Some(value.clone())
+                OnceSetStep.Stored { batch: take_all_waiters(mut st.waiters) }
+            }
+        }
+        match move step {
+            .Stored { batch } => {
+                wake_and_release_waiters(move batch)
+                return .Ok(())
+            },
+            .AlreadySet => return .Err(move value),
+            .Wait { flag } => {
+                wait_flag_forever(flag)
+                release_wait_flag(move flag)
+            },
+        }
+    }
+}
+
+/// Returns a clone of the initialized value, running `init` on at most one thread if uninitialized.
+pub fn OnceCell.get_or_init<T: std.Clone + std.Portable + std.Storable>(
+    c: OnceCell<T>,
+    init: || -> T from { init } fails E,
+) -> T fails E {
+    loop {
+        let step: OnceInitStep<T> = c.inner.with_mutex { mut st =>
+            if st.value is .Some(v) {
+                OnceInitStep.Existing { val: v.clone() }
+            } else if st.initializing {
+                let id = st.next_id
+                st.next_id = id + 1u64
+                let wf = new_wait_flag()
+                let queued = wf.share()
+                Vec.push_linear(mut st.waiters, WaiterEntry { id: id, flag: move queued })
+                OnceInitStep.Wait { flag: move wf }
+            } else {
+                st.initializing = true
+                OnceInitStep.Claimed
+            }
+        }
+        match move step {
+            .Existing { val } => return move val,
+            .Claimed => {
+                let succeeded = false
+                defer {
+                    if !succeeded {
+                        let batch: Vec<WaiterEntry> = c.inner.with_mutex { mut st =>
+                            st.initializing = false
+                            take_all_waiters(mut st.waiters)
+                        }
+                        wake_and_release_waiters(move batch)
+                    }
+                }
+                let val = init()?
+                let batch: Vec<WaiterEntry> = c.inner.with_mutex { mut st =>
+                    st.value = .Some(val.clone())
+                    st.initializing = false
+                    take_all_waiters(mut st.waiters)
+                }
+                succeeded = true
+                wake_and_release_waiters(move batch)
+                return move val
+            },
+            .Wait { flag } => {
+                wait_flag_forever(flag)
+                release_wait_flag(move flag)
+            },
+        }
+    }
+}

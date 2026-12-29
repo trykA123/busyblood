@@ -1,0 +1,345 @@
+/// `bmap_outline` MCP tool handler: polyglot code outline and NBNC LOC map via `blex` + `bwalk`.
+namespace bmcp
+
+priv const MAX_MAP_FILE_BYTES: u64 = 2_097_152u64
+priv const MAX_MAP_DIR_FILES: u64 = 200u64
+
+priv struct SymbolEntry {
+    priv line: u64
+    priv kind: str
+    priv sig: str
+}
+
+priv struct FileOutline {
+    priv rel_path: str
+    priv lang: str
+    priv lines: u64
+    priv nbnc: u64
+    priv symbols: Vec<SymbolEntry>
+}
+
+priv fn contains_ci(hay: str, needle_low: str) -> bool {
+    if needle_low.is_empty() { return true }
+    let low = blex.ascii_lower(hay)
+    low.contains(needle_low)
+}
+
+priv fn trim_sig_tail(raw: str) -> str {
+    let t = raw.trim().clone()
+    let b: [u8] = t
+    let end = b.len()
+    for i in 0..b.len() {
+        if b[i] == '{' {
+            end = i
+            break
+        }
+    }
+    let cut = t[0..end].trim().clone()
+    if cut.len() > 140 {
+        bcore.cap_utf8(cut, 140)
+    } else {
+        cut
+    }
+}
+
+priv fn classify_symbol_line(trimmed: str, lang: str, raw_indent: u64) -> Option<str> {
+    if trimmed.is_empty() { return .None }
+    if lang == "markdown" {
+        if trimmed.starts_with("#") {
+            let k: u64 = 0
+            while k < trimmed.len() && trimmed.byte(k) == '#' { k += 1 }
+            if k >= 1 && k <= 6 && k < trimmed.len() && trimmed.byte(k) == ' ' {
+                return .Some("heading")
+            }
+        }
+        return .None
+    }
+    if lang == "python" {
+        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") { return .Some("fn") }
+        if trimmed.starts_with("class ") { return .Some("class") }
+        return .None
+    }
+    if lang == "go" {
+        if trimmed.starts_with("func ") { return .Some("fn") }
+        if trimmed.starts_with("type ") { return .Some("type") }
+        return .None
+    }
+    if lang == "sql" {
+        let lo = blex.ascii_lower(trimmed)
+        if lo.starts_with("create table") || lo.starts_with("create temp table") { return .Some("table") }
+        if lo.starts_with("create view") { return .Some("view") }
+        if lo.starts_with("create index") || lo.starts_with("create unique index") { return .Some("index") }
+        return .None
+    }
+    if lang == "shell" {
+        if trimmed.starts_with("function ") { return .Some("fn") }
+        if raw_indent == 0 && trimmed.contains("()") && (trimmed.ends_with("{") || trimmed.ends_with("()")) {
+            return .Some("fn")
+        }
+        return .None
+    }
+    if lang == "blood" {
+        if raw_indent > 0 { return .None }
+        if trimmed.starts_with("pub fn ") || trimmed.starts_with("priv fn ") || trimmed.starts_with("fn ") { return .Some("fn") }
+        if trimmed.starts_with("pub struct ") || trimmed.starts_with("priv struct ") || trimmed.starts_with("struct ") || trimmed.starts_with("pub linear struct ") { return .Some("struct") }
+        if trimmed.starts_with("pub enum ") || trimmed.starts_with("priv enum ") || trimmed.starts_with("enum ") { return .Some("enum") }
+        if trimmed.starts_with("pub trait ") || trimmed.starts_with("trait ") { return .Some("trait") }
+        if trimmed.starts_with("impl ") { return .Some("impl") }
+        if trimmed.starts_with("pub service ") || trimmed.starts_with("pub shareable service ") || trimmed.starts_with("pub layer ") { return .Some("service") }
+        if trimmed.starts_with("test \"") { return .Some("test") }
+        return .None
+    }
+    if lang == "rust" {
+        if raw_indent > 4 { return .None }
+        if trimmed.starts_with("pub fn ") || trimmed.starts_with("pub async fn ") || trimmed.starts_with("pub(crate) fn ") || trimmed.starts_with("fn ") || trimmed.starts_with("async fn ") { return .Some("fn") }
+        if trimmed.starts_with("pub struct ") || trimmed.starts_with("struct ") { return .Some("struct") }
+        if trimmed.starts_with("pub enum ") || trimmed.starts_with("enum ") { return .Some("enum") }
+        if trimmed.starts_with("pub trait ") || trimmed.starts_with("trait ") { return .Some("trait") }
+        if trimmed.starts_with("impl ") || trimmed.starts_with("impl<") { return .Some("impl") }
+        if trimmed.starts_with("pub mod ") || trimmed.starts_with("mod ") { return .Some("mod") }
+        return .None
+    }
+    if lang == "js_ts" {
+        if raw_indent > 4 { return .None }
+        let s = if trimmed.starts_with("export default ") {
+            trimmed[15..trimmed.len()].trim()
+        } else if trimmed.starts_with("export ") {
+            trimmed[7..trimmed.len()].trim()
+        } else {
+            trimmed.clone()
+        }
+        if s.starts_with("function ") || s.starts_with("async function ") { return .Some("fn") }
+        if s.starts_with("class ") || s.starts_with("abstract class ") { return .Some("class") }
+        if s.starts_with("interface ") { return .Some("interface") }
+        if s.starts_with("type ") && s.contains("=") { return .Some("type") }
+        return .None
+    }
+    if lang == "c" || lang == "cpp" || lang == "java" || lang == "kotlin" {
+        if raw_indent > 4 { return .None }
+        if trimmed.starts_with("class ") || trimmed.starts_with("public class ") || trimmed.starts_with("data class ") { return .Some("class") }
+        if trimmed.starts_with("struct ") || trimmed.starts_with("typedef struct") { return .Some("struct") }
+        if trimmed.starts_with("enum ") { return .Some("enum") }
+        if trimmed.starts_with("interface ") || trimmed.starts_with("public interface ") { return .Some("interface") }
+        if trimmed.starts_with("fun ") || trimmed.starts_with("suspend fun ") || trimmed.starts_with("public fun ") { return .Some("fn") }
+    }
+    .None
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let b: [u8] = line
+    let n: u64 = 0
+    while n < b.len() && (b[n] == ' ' || b[n] == '\t') {
+        n += 1
+    }
+    n
+}
+
+priv fn outline_one_file(
+    guard: RootGuard,
+    abs_path: str,
+    rel_path: str,
+    focus_low: str,
+    remaining_lines: u64,
+) -> (FileOutline, bool) needs { std.sys.Fs } fails { ToolError } {
+    let (_, text) = guard.read_confined_text_lossy(abs_path, MAX_MAP_FILE_BYTES)?
+    let lang = if rel_path.ends_with(".md") || rel_path.ends_with(".markdown") {
+        "markdown"
+    } else {
+        bwalk.language_for_path(rel_path, true) ?? "unknown"
+    }
+    let stripped = if lang == "markdown" || lang == "unknown" {
+        text.clone()
+    } else {
+        blex.strip_comments(text, lang)
+    }
+    let raw_lines = text.lines()
+    let clean_lines = stripped.lines()
+    let nbnc = if lang == "markdown" || lang == "unknown" {
+        let c: u64 = 0
+        for ln in raw_lines {
+            if !ln.trim().is_empty() { c += 1 }
+        }
+        c
+    } else {
+        blex.count_nbnc(text, lang)
+    }
+    let path_matches_focus = !focus_low.is_empty() && contains_ci(rel_path, focus_low)
+    let syms: Vec<SymbolEntry> = []
+    let truncated = false
+    let count = clean_lines.len()
+    for idx in 0..count {
+        let clean = clean_lines[idx]
+        let indent = leading_spaces(clean)
+        let trimmed = clean.trim()
+        if classify_symbol_line(trimmed, lang, indent) is .Some(kind) {
+            let orig = if idx < raw_lines.len() { raw_lines[idx] } else { clean }
+            let sig = trim_sig_tail(orig)
+            if focus_low.is_empty() || path_matches_focus || contains_ci(sig, focus_low) {
+                if syms.len() < remaining_lines {
+                    syms.push(SymbolEntry { line: idx + 1, kind, sig })
+                } else {
+                    truncated = true
+                    break
+                }
+            }
+        }
+    }
+    (
+        FileOutline {
+            rel_path: rel_path.clone(),
+            lang: move lang,
+            lines: raw_lines.len(),
+            nbnc,
+            symbols: move syms,
+        },
+        truncated,
+    )
+}
+
+priv fn map_skip_dir(name: str) -> bool {
+    bwalk.is_default_skip_dir(name) || name == ".blood" || name == ".crew" || name == ".rsi-scratch"
+}
+
+priv fn map_walk_confined(dir_guard: RootGuard, root_res: str) -> Vec<str> needs { std.sys.Fs } fails { ToolError } {
+    let files: Vec<str> = []
+    let stack: Vec<str> = [root_res.clone()]
+    while !stack.is_empty() {
+        let dir = stack.pop() catch { std.NotFound { .. } => break }
+        let entries = match (try dir_guard.list_confined_dir(dir)) {
+            .Ok((_, ents)) => ents,
+            .Err(e) => {
+                if e.code == "path_outside_root" { fail e }
+                continue
+            },
+        }
+        let fnames: Vec<str> = []
+        let dnames: Vec<str> = []
+        for ent in entries {
+            if ent.kind == .Symlink { continue }
+            if ent.kind == .Dir {
+                if !map_skip_dir(ent.name) { dnames.push(ent.name.clone()) }
+            } else if ent.kind == .File {
+                fnames.push(ent.name.clone())
+            }
+        }
+        fnames.sort_by { a, b => std.text.cmp(a, b) }
+        dnames.sort_by { a, b => std.text.cmp(a, b) }
+        for fnm in fnames {
+            let child = std.path.join(dir, fnm)
+            if bwalk.is_under_root(child, root_res) { files.push(move child) }
+        }
+        let k = dnames.len()
+        while k > 0 {
+            k -= 1
+            let sub = std.path.join(dir, dnames[k])
+            if bwalk.is_under_root(sub, root_res) { stack.push(move sub) }
+        }
+    }
+    files.sort_by { a, b => std.text.cmp(bwalk.rel_display(a, root_res), bwalk.rel_display(b, root_res)) }
+    files
+}
+
+/// Runs `bmap_outline` on `{ path, focus?, max_lines? }` and returns compact JSON.
+pub fn run_bmap_outline(args: bjson.JValue, guard: RootGuard) -> str needs { std.sys.Fs } fails { ToolError } {
+    let raw_path = jobj_req_str(args, "path")?
+    let focus_opt = jobj_opt_str(args, "focus")?
+    let focus_low = match focus_opt { .Some(f) => blex.ascii_lower(f.trim()), .None => "" }
+    let max_lines = jobj_opt_u64(args, "max_lines", 200u64, 2000u64)?
+    let resolved = guard.resolve_path(raw_path)?
+
+    let st = std.sys.Fs.stat(resolved) catch {
+        e => fail tool_err(bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, raw_path)),
+    }
+    let mode = if st.kind == .Dir { "dir" } else { "file" }
+    let outlines: Vec<FileOutline> = []
+    let total_lines: u64 = 0
+    let total_nbnc: u64 = 0
+    let total_symbols: u64 = 0
+    let truncated = false
+    let remaining = max_lines
+
+    if st.kind == .File {
+        let rel = std.path.file_name(resolved) catch { std.NotFound { .. } => raw_path.clone() }
+        let (fo, t) = outline_one_file(guard, raw_path, rel, focus_low, remaining)?
+        total_lines += fo.lines
+        total_nbnc += fo.nbnc
+        total_symbols += fo.symbols.len()
+        if t { truncated = true }
+        outlines.push(move fo)
+    } else if st.kind == .Dir {
+        let dir_guard = guard.narrow_to_dir(raw_path)?
+        let files = map_walk_confined(dir_guard, resolved)?
+        let scanned: u64 = 0
+        for abs_p in files {
+            if scanned >= MAX_MAP_DIR_FILES {
+                truncated = true
+                break
+            }
+            let rel = bwalk.rel_display(abs_p, resolved)
+            let lang = bwalk.language_for_path(rel, true) ?? "unknown"
+            if lang == "unknown" && !rel.ends_with(".md") {
+                continue
+            }
+            scanned += 1
+            match (try outline_one_file(dir_guard, abs_p, rel, focus_low, remaining)) {
+                .Ok((fo, t)) => {
+                    total_lines += fo.lines
+                    total_nbnc += fo.nbnc
+                    let sym_n = fo.symbols.len()
+                    total_symbols += sym_n
+                    remaining = if remaining > sym_n { remaining - sym_n } else { 0 }
+                    if t { truncated = true }
+                    if focus_low.is_empty() || !fo.symbols.is_empty() || contains_ci(fo.rel_path, focus_low) {
+                        outlines.push(move fo)
+                    }
+                },
+                .Err(e) => {
+                    if e.code == "path_outside_root" { fail e }
+                },
+            }
+            if remaining == 0 {
+                truncated = true
+                break
+            }
+        }
+    } else {
+        fail tool_err("io_invalid", "target path is neither a regular file nor a directory: ${raw_path}")
+    }
+
+    let w = bjson.PrettyJson.with_capacity(1024, false)
+    w.begin_object()
+    w.key("path", true); w.str_val(resolved)
+    w.key("mode", false); w.str_val(mode)
+    w.key("files_scanned", false); w.u64_val(outlines.len())
+    w.key("total_lines", false); w.u64_val(total_lines)
+    w.key("total_nbnc", false); w.u64_val(total_nbnc)
+    w.key("total_symbols", false); w.u64_val(total_symbols)
+    w.key("truncated", false); w.bool_val(truncated)
+    w.key("files", false)
+    w.begin_array()
+    for i in 0..outlines.len() {
+        let f = outlines[i]
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("path", true); w.str_val(f.rel_path)
+        w.key("language", false); w.str_val(f.lang)
+        w.key("lines", false); w.u64_val(f.lines)
+        w.key("nbnc_lines", false); w.u64_val(f.nbnc)
+        w.key("symbols", false)
+        w.begin_array()
+        for j in 0..f.symbols.len() {
+            let s = f.symbols[j]
+            w.sep(j == 0)
+            w.begin_object()
+            w.key("line", true); w.u64_val(s.line)
+            w.key("kind", false); w.str_val(s.kind)
+            w.key("signature", false); w.str_val(s.sig)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.into_str()
+}

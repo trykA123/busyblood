@@ -1,0 +1,408 @@
+/// CLI entry point for `bpoly`: parallel polyfill auditor, offline library hash-parity verifier, and capability auditor.
+namespace bpoly
+
+/// Typed runtime error returned by `bpoly` subcommands.
+@derive(Eq, Show)
+pub struct BpolyError {
+    pub code: str
+    pub msg: str
+    pub path: Option<str>
+}
+
+@derive(Copy, Eq)
+priv enum Subcmd {
+    Scan,
+    Parity,
+    Caps,
+    Help,
+}
+
+@derive(Copy, Eq)
+priv enum HelpTopic {
+    Top,
+    Scan,
+    Parity,
+    Caps,
+}
+
+priv struct CliConfig {
+    priv cmd: Subcmd
+    priv help_topic: HelpTopic
+    priv pos: Vec<str>
+    priv toolchain: Option<str>
+    priv registry: Option<str>
+    priv expected_rev: Option<str>
+    priv max_caps: Option<Vec<str>>
+    priv strict: bool
+    priv as_json: bool
+    priv budget: bcore.OutputBudget
+}
+
+@cold
+priv fn top_help_text() -> str {
+    "bpoly - Blood polyfill graduation auditor, library hash-parity verifier, and capability auditor\n\n"
+        .concat("USAGE:\n")
+        .concat("  bpoly scan <ROOTS...> [--toolchain VER] [--registry FILE] [--strict] [--json]\n")
+        .concat("  bpoly parity <SRC_ROOT> <TARGET_ROOT> [--expected-rev SHA] [--strict] [--json]\n")
+        .concat("  bpoly caps <WORKSPACE_ROOT> [--max-caps CAPS] [--strict] [--json]\n\n")
+        .concat("SUBCOMMANDS:\n")
+        .concat("  scan      Parallel lexer-aware audit of polyfill markers, untagged workarounds, and registry drift\n")
+        .concat("  parity    Parallel SHA-256 hash-parity check across libs/ and libs-ui/ plus .Git pin drift\n")
+        .concat("  caps      Native workspace manifest, zero-FFI, and .Git publishability auditor\n\n")
+        .concat("COMMON OPTIONS:\n")
+        .concat("  --json          Emit deterministic compact JSON output\n")
+        .concat("  --strict        Exit non-zero on findings, drift, stale pins, or violations\n")
+        .concat("  --lines N       Cap text output lines (0 = unlimited)\n")
+        .concat("  --max-bytes N   Cap output bytes (0 = unlimited)\n")
+        .concat("  --quiet         Suppress non-error notices\n")
+        .concat("  -V, --version   Print version information (supports --json)\n")
+        .concat("  -h, --help      Show help (or 'bpoly <subcmd> --help')\n")
+}
+
+@cold
+priv fn scan_help_text() -> str {
+    "bpoly scan - parallel lexer-aware Blood polyfill graduation auditor\n\n"
+        .concat("USAGE:\n")
+        .concat("  bpoly scan <ROOTS...> [--toolchain VER] [--registry PATH] [--strict] [--json]\n\n")
+        .concat("OPTIONS:\n")
+        .concat("  --toolchain VER   Override active Blood toolchain version (default: auto-detect from manifest)\n")
+        .concat("  --registry PATH   Path to POLYFILLS.md registry (default: auto-discover <root>/libs/POLYFILLS.md)\n")
+        .concat("  --strict          Exit 1 if upgrade_due > 0, untagged > 0, or unregistered > 0\n")
+        .concat("  --json            Emit JSON (schema_version: bpoly.scan.v1)\n")
+        .concat("  -h, --help        Show this help message\n")
+}
+
+@cold
+priv fn parity_help_text() -> str {
+    "bpoly parity - offline SHA-256 library hash-parity and .Git pin drift verifier\n\n"
+        .concat("USAGE:\n")
+        .concat("  bpoly parity <SRC_ROOT> <TARGET_ROOT> [--expected-rev SHA] [--strict] [--json]\n\n")
+        .concat("OPTIONS:\n")
+        .concat("  --expected-rev SHA  Expected commit SHA for bloodykit/busyblood .Git rev pins\n")
+        .concat("  --strict            Exit 1 on package/file drift, missing packages, or stale pins\n")
+        .concat("  --json              Emit JSON (schema_version: bpoly.parity.v1)\n")
+        .concat("  -h, --help          Show this help message\n")
+}
+
+@cold
+priv fn caps_help_text() -> str {
+    "bpoly caps - native pure-Blood workspace capability, zero-FFI, and .Git publishability auditor\n\n"
+        .concat("USAGE:\n")
+        .concat("  bpoly caps <WORKSPACE_ROOT> [--max-caps CAP1,CAP2] [--strict] [--json]\n\n")
+        .concat("OPTIONS:\n")
+        .concat("  --max-caps LIST   Comma-separated capability ceiling (e.g. Env,Fs,Stdio or none)\n")
+        .concat("  --strict          Exit 1 on any capability, FFI, relative-path, or ambient-probe violation\n")
+        .concat("  --json            Emit JSON (schema_version: bpoly.caps.v1)\n")
+        .concat("  -h, --help        Show this help message\n")
+}
+
+@cold
+priv fn help_for_topic(topic: HelpTopic) -> str {
+    match topic {
+        .Top => top_help_text(),
+        .Scan => scan_help_text(),
+        .Parity => parity_help_text(),
+        .Caps => caps_help_text(),
+    }
+}
+
+priv fn make_help_cfg(topic: HelpTopic) -> CliConfig {
+    CliConfig {
+        cmd: .Help,
+        help_topic: topic,
+        pos: [],
+        toolchain: .None,
+        registry: .None,
+        expected_rev: .None,
+        max_caps: .None,
+        strict: false,
+        as_json: false,
+        budget: bcore.OutputBudget.default(),
+    }
+}
+
+priv fn parse_max_caps_list(raw: str) -> Vec<str> fails { bcore.FlagError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || std.text.ascii_lower_str(trimmed) == "none" || trimmed == "[]" {
+        return []
+    }
+    let out: Vec<str> = []
+    for part in trimmed.split(",") {
+        let p = part.trim()
+        if p.is_empty() {
+            continue
+        }
+        let clean = if p.starts_with(".") { p[1..p.len()].clone() } else { p.clone() }
+        if clean.is_empty() {
+            fail bcore.FlagError { msg: "invalid capability token '${p}' in --max-caps" }
+        }
+        out.push(move clean)
+    }
+    sort_unique_strs(mut out)
+    out
+}
+
+priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
+    if args.is_empty() {
+        fail bcore.FlagError { msg: "missing subcommand (expected scan, parity, or caps)" }
+    }
+    let cur = bcore.ArgCursor.new(args)
+    let cmd: Subcmd = .Scan
+    let cmd_set = false
+    let help_topic: HelpTopic = .Top
+    let pos: Vec<str> = []
+    let toolchain: Option<str> = .None
+    let registry: Option<str> = .None
+    let expected_rev: Option<str> = .None
+    let max_caps: Option<Vec<str>> = .None
+    let strict = false
+    let as_json = false
+    let budget = bcore.OutputBudget.default()
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline)?
+                    let topic: HelpTopic = if !cmd_set {
+                        .Top
+                    } else {
+                        match cmd {
+                            .Scan => .Scan,
+                            .Parity => .Parity,
+                            .Caps => .Caps,
+                            .Help => .Top,
+                        }
+                    }
+                    return make_help_cfg(topic)
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline)?
+                } else if name == "--strict" {
+                    strict = bcore.parse_bool_flag("--strict", move inline)?
+                } else if name == "--toolchain" {
+                    toolchain = .Some(cur.take_value("--toolchain", move inline)?)
+                } else if name == "--registry" {
+                    registry = .Some(cur.take_value("--registry", move inline)?)
+                } else if name == "--expected-rev" {
+                    expected_rev = .Some(cur.take_value("--expected-rev", move inline)?)
+                } else if name == "--max-caps" {
+                    let raw = cur.take_value("--max-caps", move inline)?
+                    max_caps = .Some(parse_max_caps_list(raw)?)
+                } else if budget.parse_flag(mut cur, name, inline.clone())? {
+                    ()
+                } else {
+                    fail bcore.FlagError { msg: "unknown option '${name}'" }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && !cmd_set && pos.is_empty() {
+                    if value == "help" {
+                        cmd = .Help
+                        cmd_set = true
+                        continue
+                    } else if value == "scan" {
+                        cmd = .Scan
+                        cmd_set = true
+                        continue
+                    } else if value == "parity" {
+                        cmd = .Parity
+                        cmd_set = true
+                        continue
+                    } else if value == "caps" {
+                        cmd = .Caps
+                        cmd_set = true
+                        continue
+                    } else {
+                        fail bcore.FlagError { msg: "unknown subcommand '${value}' (expected scan, parity, or caps)" }
+                    }
+                }
+                if cmd is .Help {
+                    if value == "scan" {
+                        help_topic = .Scan
+                        continue
+                    } else if value == "parity" {
+                        help_topic = .Parity
+                        continue
+                    } else if value == "caps" {
+                        help_topic = .Caps
+                        continue
+                    } else {
+                        fail bcore.FlagError { msg: "unknown help topic '${value}'" }
+                    }
+                }
+                pos.push(move value)
+            },
+        }
+    }
+
+    if !cmd_set {
+        fail bcore.FlagError { msg: "missing subcommand (expected scan, parity, or caps)" }
+    }
+    if cmd is .Help {
+        return make_help_cfg(help_topic)
+    }
+
+    match cmd {
+        .Scan => {
+            if expected_rev.is_some() {
+                fail bcore.FlagError { msg: "--expected-rev is only valid with 'parity'" }
+            }
+            if max_caps.is_some() {
+                fail bcore.FlagError { msg: "--max-caps is only valid with 'caps'" }
+            }
+            if pos.is_empty() {
+                fail bcore.FlagError { msg: "missing required <ROOTS...> argument for 'scan'" }
+            }
+        },
+        .Parity => {
+            if toolchain.is_some() {
+                fail bcore.FlagError { msg: "--toolchain is only valid with 'scan'" }
+            }
+            if registry.is_some() {
+                fail bcore.FlagError { msg: "--registry is only valid with 'scan'" }
+            }
+            if max_caps.is_some() {
+                fail bcore.FlagError { msg: "--max-caps is only valid with 'caps'" }
+            }
+            if pos.len() < 2 {
+                fail bcore.FlagError { msg: "missing required <SRC_ROOT> <TARGET_ROOT> arguments for 'parity'" }
+            }
+            if pos.len() > 2 {
+                fail bcore.FlagError { msg: "unexpected extra argument '${pos[2]}'" }
+            }
+        },
+        .Caps => {
+            if toolchain.is_some() {
+                fail bcore.FlagError { msg: "--toolchain is only valid with 'scan'" }
+            }
+            if registry.is_some() {
+                fail bcore.FlagError { msg: "--registry is only valid with 'scan'" }
+            }
+            if expected_rev.is_some() {
+                fail bcore.FlagError { msg: "--expected-rev is only valid with 'parity'" }
+            }
+            if pos.is_empty() {
+                fail bcore.FlagError { msg: "missing required <WORKSPACE_ROOT> argument for 'caps'" }
+            }
+            if pos.len() > 1 {
+                fail bcore.FlagError { msg: "unexpected extra argument '${pos[1]}'" }
+            }
+        },
+        .Help => (),
+    }
+
+    CliConfig {
+        cmd,
+        help_topic,
+        pos,
+        toolchain,
+        registry,
+        expected_rev,
+        max_caps,
+        strict,
+        as_json,
+        budget,
+    }
+}
+
+priv fn emit_text(raw: str, budget: bcore.OutputBudget) -> u8 needs { std.sys.Stdio } {
+    let (bounded, _) = budget.apply_text(raw)
+    bio.write_stdout("bpoly", bounded)
+}
+
+/// Executes `bpoly` with explicit `args` (excluding argv[0]).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bpoly", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout(
+            "bpoly",
+            bcore.format_version_output(
+                "bpoly",
+                bcore.TOOLKIT_VERSION,
+                bcore.cpu_arch_name(std.os.host_arch_raw()),
+                vjson,
+            ),
+        )
+    }
+
+    let cfg = parse_args(args) catch {
+        e => return bio.emit_cli_error("bpoly", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if cfg.cmd is .Help {
+        return bio.write_stdout("bpoly", help_for_topic(cfg.help_topic))
+    }
+
+    match cfg.cmd {
+        .Scan => {
+            let rep = run_scan(cfg.pos, cfg.toolchain, cfg.registry) catch {
+                e => return bio.emit_cli_error("bpoly", cfg.as_json, e.code, e.msg, e.path, 1u8),
+            }
+            let rc: u8 = if cfg.strict && !rep.ok { 1u8 } else { 0u8 }
+            if cfg.as_json {
+                match format_scan_json(rep, cfg.budget) {
+                    .Ok(s) => {
+                        let wrc = bio.write_stdout("bpoly", s)
+                        if wrc != 0u8 { return wrc }
+                        rc
+                    },
+                    .Err(msg) => bio.emit_cli_error("bpoly", true, "io_limit", msg, .None, 2u8),
+                }
+            } else {
+                let wrc = emit_text(format_scan_text(rep), cfg.budget)
+                if wrc != 0u8 { return wrc }
+                rc
+            }
+        },
+        .Parity => {
+            let rep = run_parity(cfg.pos[0], cfg.pos[1], cfg.expected_rev) catch {
+                e => return bio.emit_cli_error("bpoly", cfg.as_json, e.code, e.msg, e.path, 1u8),
+            }
+            let rc: u8 = if cfg.strict && !rep.ok { 1u8 } else { 0u8 }
+            if cfg.as_json {
+                match format_parity_json(rep, cfg.budget) {
+                    .Ok(s) => {
+                        let wrc = bio.write_stdout("bpoly", s)
+                        if wrc != 0u8 { return wrc }
+                        rc
+                    },
+                    .Err(msg) => bio.emit_cli_error("bpoly", true, "io_limit", msg, .None, 2u8),
+                }
+            } else {
+                let wrc = emit_text(format_parity_text(rep), cfg.budget)
+                if wrc != 0u8 { return wrc }
+                rc
+            }
+        },
+        .Caps => {
+            let rep = run_caps(cfg.pos[0], cfg.max_caps) catch {
+                e => return bio.emit_cli_error("bpoly", cfg.as_json, e.code, e.msg, e.path, 1u8),
+            }
+            let rc: u8 = if cfg.strict && !rep.ok { 1u8 } else { 0u8 }
+            if cfg.as_json {
+                match format_caps_json(rep, cfg.budget) {
+                    .Ok(s) => {
+                        let wrc = bio.write_stdout("bpoly", s)
+                        if wrc != 0u8 { return wrc }
+                        rc
+                    },
+                    .Err(msg) => bio.emit_cli_error("bpoly", true, "io_limit", msg, .None, 2u8),
+                }
+            } else {
+                let wrc = emit_text(format_caps_text(rep), cfg.budget)
+                if wrc != 0u8 { return wrc }
+                rc
+            }
+        },
+        .Help => bio.write_stdout("bpoly", help_for_topic(cfg.help_topic)),
+    }
+}
+
+/// Process entrypoint with narrow explicit capabilities `[.Env, .Fs, .Stdio, .Scheduler]`.
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        run_cli(std.os.args())
+    }
+}

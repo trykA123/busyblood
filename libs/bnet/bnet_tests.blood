@@ -1,0 +1,328 @@
+/// Unit tests for `libs/bnet` (`caps: []`).
+namespace bnet
+
+priv fn ipv6_from_words(
+    w0: u16, w1: u16, w2: u16, w3: u16,
+    w4: u16, w5: u16, w6: u16, w7: u16,
+) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(16)
+    let words = [w0, w1, w2, w3, w4, w5, w6, w7]
+    for w in words {
+        v.push(((w >> 8) & 0xFF).to_u8())
+        v.push((w & 0xFF).to_u8())
+    }
+    v
+}
+
+priv fn make_valid_png() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(33)
+    // 8-byte PNG signature
+    b.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    // IHDR length = 13, chunk type "IHDR", 13-byte body, 4-byte CRC
+    b.push_bytes([0x00u8, 0x00u8, 0x00u8, 0x0Du8, 'I', 'H', 'D', 'R'])
+    for _ in 0..17 {
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_valid_ico() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(22)
+    b.push_bytes([0u8, 0u8, 1u8, 0u8, 1u8, 0u8])
+    for _ in 0..16 {
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_valid_webp() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(20)
+    b.push_str("RIFF")
+    b.push_bytes([12u8, 0u8, 0u8, 0u8])
+    b.push_str("WEBPVP8L")
+    b.push_bytes([0u8, 0u8, 0u8, 0u8])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_valid_gif() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(13)
+    b.push_str("GIF89a")
+    // Width = 16, height = 16, packed + bg + aspect
+    b.push_bytes([16u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_valid_jpeg() -> Vec<u8> {
+    [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x10u8]
+}
+
+priv fn make_valid_bmp() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(54)
+    b.push_str("BM")
+    // file size = 54, reserved1 = 0, reserved2 = 0, pixel offset = 54
+    b.push_bytes([54u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 54u8, 0u8, 0u8, 0u8])
+    // DIB header size = 40 (BITMAPINFOHEADER) + 36 zero bytes
+    b.push_bytes([40u8, 0u8, 0u8, 0u8])
+    for _ in 0..36 {
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "is_public_hostname accepts valid public domains and rejects reserved or malformed hosts" {
+    assert is_public_hostname("example.com")
+    assert is_public_hostname("sub.domain.co.uk")
+    assert is_public_hostname("EXAMPLE.ORG.")
+    assert is_public_hostname("a-1.b-2.io")
+    assert is_public_hostname("site.xn--p1ai")
+
+    // Reserved/internal/local TLDs
+    assert !is_public_hostname("localhost")
+    assert !is_public_hostname("app.localhost")
+    assert !is_public_hostname("printer.local")
+    assert !is_public_hostname("router.lan")
+    assert !is_public_hostname("nas.home")
+    assert !is_public_hostname("1.168.192.in-addr.arpa")
+    assert !is_public_hostname("svc.internal")
+    assert !is_public_hostname("wiki.intranet")
+    assert !is_public_hostname("dev.test")
+    assert !is_public_hostname("bad.invalid")
+    assert !is_public_hostname("doc.example")
+    assert !is_public_hostname("hidden.onion")
+    assert !is_public_hostname("ldap.corp")
+    assert !is_public_hostname("box.private")
+    assert !is_public_hostname("host.localdomain")
+    assert !is_public_hostname("mesh.alt")
+
+    // Malformed hostnames and IP literals
+    assert !is_public_hostname("")
+    assert !is_public_hostname(".")
+    assert !is_public_hostname("intranet")
+    assert !is_public_hostname(".example.com")
+    assert !is_public_hostname("example.com..")
+    assert !is_public_hostname("a..b.com")
+    assert !is_public_hostname("-bad.com")
+    assert !is_public_hostname("bad-.com")
+    assert !is_public_hostname("a.-b.com")
+    assert !is_public_hostname("127.0.0.1")
+    assert !is_public_hostname("8.8.8.8")
+    assert !is_public_hostname("[::1]")
+    assert !is_public_hostname("example.com:443")
+    assert !is_public_hostname("example.com/path")
+    assert !is_public_hostname("user@example.com")
+    assert !is_public_hostname("bad_host.com")
+    assert !is_public_hostname("has space.com")
+    assert !is_public_hostname("a.xn--")
+    assert !is_public_hostname("a.xn---")
+
+    // Label length > 63 and total length > 253
+    let over_label = std.bytes.Bytes.with_capacity(70)
+    for _ in 0..64 {
+        over_label.push_byte('a')
+    }
+    over_label.push_str(".com")
+    assert !is_public_hostname(over_label.view_of())
+
+    let over_total = std.bytes.Bytes.with_capacity(260)
+    for _ in 0..25 {
+        over_total.push_str("abcdefghij.")
+    }
+    over_total.push_str("com")
+    assert !is_public_hostname(over_total.view_of())
+}
+
+test "is_public_ipv4 enforces strict SSRF blocking across private, loopback, CGNAT, and doc ranges" {
+    // Globally routable public IPv4
+    assert is_public_ipv4(1, 1, 1, 1)
+    assert is_public_ipv4(8, 8, 8, 8)
+    assert is_public_ipv4(93, 184, 216, 34)
+    assert is_public_ipv4(100, 63, 255, 255)
+    assert is_public_ipv4(100, 128, 0, 1)
+    assert is_public_ipv4(172, 15, 255, 255)
+    assert is_public_ipv4(172, 32, 0, 1)
+    assert is_public_ipv4(192, 0, 1, 1)
+    assert is_public_ipv4(192, 169, 0, 1)
+    assert is_public_ipv4(198, 17, 255, 255)
+    assert is_public_ipv4(198, 20, 0, 1)
+    assert is_public_ipv4_bytes([93u8, 184u8, 216u8, 34u8])
+    assert !is_public_ipv4_bytes([1u8, 1u8, 1u8])
+
+    // SSRF traps
+    assert !is_public_ipv4(0, 0, 0, 0)
+    assert !is_public_ipv4(0, 1, 2, 3)
+    assert !is_public_ipv4(10, 0, 0, 1)
+    assert !is_public_ipv4(100, 64, 0, 1)
+    assert !is_public_ipv4(100, 127, 255, 254)
+    assert !is_public_ipv4(127, 0, 0, 1)
+    assert !is_public_ipv4(127, 255, 255, 254)
+    assert !is_public_ipv4(169, 254, 169, 254)
+    assert !is_public_ipv4(172, 16, 0, 1)
+    assert !is_public_ipv4(172, 31, 255, 254)
+    assert !is_public_ipv4(192, 0, 0, 1)
+    assert !is_public_ipv4(192, 0, 2, 1)
+    assert !is_public_ipv4(192, 88, 99, 1)
+    assert !is_public_ipv4(192, 168, 1, 1)
+    assert !is_public_ipv4(198, 18, 0, 1)
+    assert !is_public_ipv4(198, 19, 255, 254)
+    assert !is_public_ipv4(198, 51, 100, 1)
+    assert !is_public_ipv4(203, 0, 113, 1)
+    assert !is_public_ipv4(224, 0, 0, 1)
+    assert !is_public_ipv4(240, 0, 0, 1)
+    assert !is_public_ipv4(255, 255, 255, 255)
+}
+
+test "is_public_ipv6 blocks loopback, IPv4-mapped private, NAT64, Teredo, 6to4, ULA, link-local, multicast, and doc" {
+    // Public global unicast and dual-stack mapped public IPv4
+    let cf = ipv6_from_words(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)
+    assert is_public_ipv6(cf.view_of())
+
+    let goog = ipv6_from_words(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)
+    assert is_public_ipv6(goog.view_of())
+
+    let mapped_pub = ipv6_from_words(0, 0, 0, 0, 0, 0xFFFF, 0x5DB8, 0xD822)
+    assert is_public_ipv6(mapped_pub.view_of())
+
+    // Wrong length
+    assert !is_public_ipv6([0u8; 15])
+    assert !is_public_ipv6([0u8; 17])
+
+    // Unspecified :: and loopback ::1
+    assert !is_public_ipv6(ipv6_from_words(0, 0, 0, 0, 0, 0, 0, 0).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0, 0, 0, 0, 0, 0, 0, 1).view_of())
+
+    // Deprecated IPv4-compatible ::1.1.1.1
+    assert !is_public_ipv6(ipv6_from_words(0, 0, 0, 0, 0, 0, 0x0101, 0x0101).view_of())
+
+    // IPv4-mapped private/loopback/metadata/CGNAT
+    assert !is_public_ipv6(ipv6_from_words(0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0001).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0, 0, 0, 0, 0, 0xFFFF, 0x0A00, 0x0001).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0, 0, 0, 0, 0, 0xFFFF, 0xA9FE, 0xA9FE).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0, 0, 0, 0, 0, 0xFFFF, 0x6440, 0x0001).view_of())
+
+    // IPv4-translated ::ffff:0:1.1.1.1
+    assert !is_public_ipv6(ipv6_from_words(0, 0, 0, 0, 0xFFFF, 0, 0x0101, 0x0101).view_of())
+
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    assert !is_public_ipv6(ipv6_from_words(0x0064, 0xFF9B, 0, 0, 0, 0, 0x0101, 0x0101).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0x0064, 0xFF9B, 0x0001, 0, 0, 0, 0x0A00, 0x0001).view_of())
+
+    // Teredo (2001:0000::/32)
+    assert !is_public_ipv6(ipv6_from_words(0x2001, 0x0000, 0x4136, 0xE378, 0x8000, 0x63BF, 0x3FFF, 0xFDD2).view_of())
+
+    // 6to4 (2002::/16)
+    assert !is_public_ipv6(ipv6_from_words(0x2002, 0x7F00, 0x0001, 0, 0, 0, 0, 1).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0x2002, 0x0101, 0x0101, 0, 0, 0, 0, 1).view_of())
+
+    // Benchmarking, ORCHID, ORCHIDv2, Discard
+    assert !is_public_ipv6(ipv6_from_words(0x2001, 0x0002, 0x0000, 0, 0, 0, 0, 1).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0x2001, 0x0010, 0x0000, 0, 0, 0, 0, 1).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0x2001, 0x0020, 0x0000, 0, 0, 0, 0, 1).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0x0100, 0x0000, 0x0000, 0, 0, 0, 0, 1).view_of())
+
+    // ULA (fc00::/7), link-local (fe80::/10), site-local (fec0::/10), multicast (ff00::/8)
+    assert !is_public_ipv6(ipv6_from_words(0xFC00, 0, 0, 0, 0, 0, 0, 1).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0xFD12, 0x3456, 0x789A, 0, 0, 0, 0, 1).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0xFE80, 0, 0, 0, 0, 0, 0, 1).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0xFEC0, 0, 0, 0, 0, 0, 0, 1).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0xFF02, 0, 0, 0, 0, 0, 0, 1).view_of())
+
+    // Documentation (2001:db8::/32 and 3fff::/20)
+    assert !is_public_ipv6(ipv6_from_words(0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1).view_of())
+    assert !is_public_ipv6(ipv6_from_words(0x3FFF, 0x0000, 0, 0, 0, 0, 0, 1).view_of())
+}
+
+test "validate_raster_magic accepts PNG/ICO/WebP/GIF/JPEG/BMP and rejects SVG/HTML/XML/polyglots" {
+    let png = make_valid_png()
+    assert validate_raster_magic(png.view_of()) == .Some(.Png)
+    assert raster_format_name(.Png) == "png"
+
+    let ico = make_valid_ico()
+    assert validate_raster_magic(ico.view_of()) == .Some(.Ico)
+    assert raster_format_name(.Ico) == "ico"
+
+    let webp = make_valid_webp()
+    assert validate_raster_magic(webp.view_of()) == .Some(.Webp)
+    assert raster_format_name(.Webp) == "webp"
+
+    let gif = make_valid_gif()
+    assert validate_raster_magic(gif.view_of()) == .Some(.Gif)
+    assert raster_format_name(.Gif) == "gif"
+
+    let jpeg = make_valid_jpeg()
+    assert validate_raster_magic(jpeg.view_of()) == .Some(.Jpeg)
+    assert raster_format_name(.Jpeg) == "jpeg"
+
+    let bmp = make_valid_bmp()
+    assert validate_raster_magic(bmp.view_of()) == .Some(.Bmp)
+    assert raster_format_name(.Bmp) == "bmp"
+
+    // Reject empty and over-budget payloads
+    assert validate_raster_magic("") == .None
+    assert validate_raster_magic_bounded(png.view_of(), 16) == .None
+
+    // Reject SVG, XML, and HTML
+    assert validate_raster_magic("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>") == .None
+    assert validate_raster_magic("<?xml version=\"1.0\"?><svg></svg>") == .None
+    assert validate_raster_magic("<!DOCTYPE html><html><script>alert(1)</script></html>") == .None
+
+    // Reject GIF/HTML/XSS, BMP/SVG, WebP/SVG, and PNG/SVG polyglots
+    assert validate_raster_magic("GIF89a/*<script>alert(1)</script>*/") == .None
+    assert validate_raster_magic("BM<svg onload=alert(1)>000000000000000000000000000000") == .None
+    assert validate_raster_magic("RIFF1234WEBP<svg xmlns=\"x\"/>") == .None
+
+    let png_poly = std.bytes.Bytes.with_capacity(64)
+    png_poly.push_bytes(png.view_of())
+    png_poly.push_str("<svg onload=alert(1)>")
+    assert validate_raster_magic(png_poly.view_of()) == .None
+
+    // Reject truncated headers and 0x0 GIF
+    assert validate_raster_magic([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]) == .None
+    let zero_gif = std.bytes.Bytes.with_capacity(13)
+    zero_gif.push_str("GIF89a")
+    zero_gif.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert validate_raster_magic(zero_gif.view_of()) == .None
+}
+
+test "extract_head_icon_href parses head links, prioritizes raster, unescapes amp, and enforces 16 KiB + scheme guards" {
+    assert HEAD_ICON_SCAN_LIMIT == 16384
+
+    // Basic link extraction and &amp; unescaping
+    let h1 = "<html><head><link rel=\"shortcut icon\" href=\"/assets/fav.png?v=1&amp;s=32\"></head><body></body></html>"
+    assert extract_head_icon_href(h1) == .Some("/assets/fav.png?v=1&s=32")
+
+    // Priority: raster icon > apple-touch-icon > svg icon; ignores mask-icon and stylesheet
+    let h2 = "<head><link rel=\"stylesheet\" href=\"/a.css\"><link rel=\"mask-icon\" href=\"/m.svg\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"/v.svg\"><link rel=\"apple-touch-icon\" href=\"/apple.png\"><link href='/fav.ico' REL=ICON /></head>"
+    assert extract_head_icon_href(h2) == .Some("/fav.ico")
+
+    // Comments, script, style, and body tags are ignored
+    let h3 = "<head><!-- <link rel=\"icon\" href=\"/comment.png\"> --><script>var x = '<link rel=\"icon\" href=\"/script.png\">';</script><style>/* <link rel=\"icon\" href=\"/style.png\"> */</style></head><body><link rel=\"icon\" href=\"/body.png\"></body>"
+    assert extract_head_icon_href(h3) == .None
+
+    // Rejects javascript:, data:, file:, blob:, vbscript:, about:, control chars, and numeric entity evasion,
+    // falling through to the first safe icon link.
+    let h4 = "<head><link rel=\"icon\" href=\"javascript:alert(1)\"><link rel=\"icon\" href=\"JAVASCRIPT:void(0)\"><link rel=\"icon\" href=\"data:image/png;base64,AAAA\"><link rel=\"icon\" href=\"file:///etc/passwd\"><link rel=\"icon\" href=\"blob:https://example.com/1\"><link rel=\"icon\" href=\"vbscript:msgbox(1)\"><link rel=\"icon\" href=\"about:blank\"><link rel=\"icon\" href=\"&#106;avascript:alert(1)\"><link rel=\"icon\" href=\"java\tscript:alert(1)\"><link rel=\"icon\" href=\"/safe.png\"></head>"
+    assert extract_head_icon_href(h4) == .Some("/safe.png")
+
+    // Only forbidden links -> .None
+    let h5 = "<head><link rel=\"icon\" href=\"data:image/svg+xml,<svg/>\"><link rel=\"icon\" href=\"javascript:1\"></head>"
+    assert extract_head_icon_href(h5) == .None
+
+    // Bounded <= 16 KiB head scan: link placed past 16384 bytes is not scanned.
+    let big = std.bytes.Bytes.with_capacity(HEAD_ICON_SCAN_LIMIT + 128)
+    big.push_str("<head>")
+    for _ in 0..HEAD_ICON_SCAN_LIMIT {
+        big.push_byte(' ')
+    }
+    big.push_str("<link rel=\"icon\" href=\"/too-late.png\"></head>")
+    assert extract_head_icon_href(big.view_of()) == .None
+
+    // Fixed-buffer variant extract_head_icon_href_into
+    let buf: [u8; 32] = [0u8; 32]
+    let n = extract_head_icon_href_into(h1, mut buf)
+    assert n == 24
+    assert std.text.from_utf8_slice(buf[0..n])? == "/assets/fav.png?v=1&s=32"
+
+    // Too-small output buffer fails closed with 0.
+    let tiny: [u8; 4] = [0u8; 4]
+    assert extract_head_icon_href_into(h1, mut tiny) == 0
+}
