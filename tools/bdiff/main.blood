@@ -334,7 +334,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         e => return bio.emit_cli_error("bdiff", json_hint, "usage_error", e.msg, .None, 2u8),
     }
     if ver_opt is .Some(vjson) {
-        return bio.write_stdout("bdiff", bcore.format_version_output("bdiff", bcore.TOOLKIT_VERSION, vjson))
+        return bio.write_stdout("bdiff", bcore.format_version_output("bdiff", bcore.TOOLKIT_VERSION, bcore.cpu_arch_name(std.os.host_arch_raw()), vjson))
     }
 
     let parsed = parse_args_inner(args) catch {

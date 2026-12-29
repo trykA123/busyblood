@@ -497,7 +497,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio,
         e => return bio.emit_cli_error("bmap", json_hint, "usage_error", e.msg, .None, 2u8),
     }
     if ver_opt is .Some(vjson) {
-        return bio.write_stdout("bmap", bcore.format_version_output("bmap", bcore.TOOLKIT_VERSION, vjson))
+        return bio.write_stdout("bmap", bcore.format_version_output("bmap", bcore.TOOLKIT_VERSION, bcore.cpu_arch_name(std.os.host_arch_raw()), vjson))
     }
 
     let parsed: CliArgs = parse_args_inner(args) catch {

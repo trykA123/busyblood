@@ -5,6 +5,6 @@ Package {
     caps: []
     test_caps: []
     test_deps: [
-        Dep { name: "btest", source: .Path { path: "../btest" }, caps: [] }
+        Dep { name: "btest", caps: [] }
     ]
 }

@@ -2,15 +2,16 @@
 namespace bcore
 
 /// Release version of the `busyblood` / `blood-agent-tools` toolkit.
-pub const TOOLKIT_VERSION: str = "0.2.0"
+pub const TOOLKIT_VERSION: str = "0.2.1"
 
 /// Pinned Blood toolchain version used to build this workspace.
 pub const BLOOD_TOOLCHAIN_VERSION: str = "0.0.26"
 
-/// Returns the host CPU architecture string without requiring `.Env` capability.
+/// Maps an optional `std.os.CpuArch` value to a stable architecture string (`caps: []`, pure).
+/// Callers pass `std.os.host_arch_raw()` from their root binary so `bcore` stays `.Git`-importable.
 @cold
-pub fn host_arch() -> str {
-    match std.os.host_arch_raw() {
+pub fn cpu_arch_name(arch: Option<std.os.CpuArch>) -> str {
+    match arch {
         .Some(.X86_64) => "x86_64",
         .Some(.Aarch64) => "aarch64",
         .None => "unknown",
@@ -19,20 +20,20 @@ pub fn host_arch() -> str {
 
 /// Formats `--version` / `-V` text output: `<name> <version> (blood 0.0.26; blood; <arch>)\n`.
 @cold
-pub fn format_version_text(name: str, version: str) -> str {
-    "$name $version (blood $BLOOD_TOOLCHAIN_VERSION; blood; ${host_arch()})\n"
+pub fn format_version_text(name: str, version: str, arch: str) -> str {
+    "$name $version (blood $BLOOD_TOOLCHAIN_VERSION; blood; $arch)\n"
 }
 
 /// Formats `--version --json` output as one compact JSON line terminated by `\n`.
 @cold
-pub fn format_version_json(name: str, version: str) -> str {
+pub fn format_version_json(name: str, version: str, arch: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("name", name)
     w.field_str("version", version)
     w.field_str("blood", BLOOD_TOOLCHAIN_VERSION)
     w.field_str("impl", "blood")
-    w.field_str("arch", host_arch())
+    w.field_str("arch", arch)
     w.end_object()
     w.newline()
     w.finish()
@@ -40,11 +41,11 @@ pub fn format_version_json(name: str, version: str) -> str {
 
 /// Formats `--version` / `-V` output in either JSON or text mode.
 @cold
-pub fn format_version_output(name: str, version: str, json_mode: bool) -> str {
+pub fn format_version_output(name: str, version: str, arch: str, json_mode: bool) -> str {
     if json_mode {
-        format_version_json(name, version)
+        format_version_json(name, version, arch)
     } else {
-        format_version_text(name, version)
+        format_version_text(name, version, arch)
     }
 }
 

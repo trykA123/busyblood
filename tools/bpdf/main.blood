@@ -316,7 +316,7 @@ pub fn run_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         e => return fail_usage(json_hint, e.msg),
     }
     if ver_opt is .Some(vjson) {
-        return bio.write_stdout("bpdf", bcore.format_version_output("bpdf", bcore.TOOLKIT_VERSION, vjson))
+        return bio.write_stdout("bpdf", bcore.format_version_output("bpdf", bcore.TOOLKIT_VERSION, bcore.cpu_arch_name(std.os.host_arch_raw()), vjson))
     }
 
     let first = args[0]

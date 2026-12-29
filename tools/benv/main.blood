@@ -204,7 +204,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         e => return bio.emit_cli_error("benv", json_hint, "usage_error", e.msg, .None, 2u8),
     }
     if ver_opt is .Some(vjson) {
-        let vb: [u8] = bcore.format_version_output("benv", bcore.TOOLKIT_VERSION, vjson)
+        let vb: [u8] = bcore.format_version_output("benv", bcore.TOOLKIT_VERSION, bcore.cpu_arch_name(std.os.host_arch_raw()), vjson)
         return write_stdout_bytes(vb)
     }
 

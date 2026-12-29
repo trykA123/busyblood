@@ -372,7 +372,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.task
         e => return emit_usage_error(json_hint0, e.msg),
     }
     if ver_opt is .Some(vjson) {
-        return if write_stdout(bcore.format_version_output("bmermaid", bcore.TOOLKIT_VERSION, vjson)) { 0 } else { 1 }
+        return if write_stdout(bcore.format_version_output("bmermaid", bcore.TOOLKIT_VERSION, bcore.cpu_arch_name(std.os.host_arch_raw()), vjson)) { 0 } else { 1 }
     }
 
     let mode: Mode = .Render

@@ -305,7 +305,7 @@ pub fn resolve_for_query(raw_query: str) -> Option<ForMatch> {
 
 /// Returns a concise 1-screen cheatsheet covering all 20 tools + `busyblood`.
 pub fn cheatsheet_text() -> str {
-    "busyblood 0.2.0 - Blood Agent CLI Toolkit Cheatsheet\n"
+    "busyblood ${bcore.TOOLKIT_VERSION} - Blood Agent CLI Toolkit Cheatsheet\n"
         .concat("====================================================\n")
         .concat("logs      blog      triage/strip/diagnostics   blog build.log --top 20 --json\n")
         .concat("code      bmap      outline/--focus/--stats    bmap src/ --pub-only --json\n")

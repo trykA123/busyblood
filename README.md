@@ -7,7 +7,7 @@
 </picture>
 
 **The BusyBox of native CLIs for AI agents.**<br>
-21 capability-confined binaries (20 agent CLIs + `busyblood`) and 5 zero-FFI libraries written in **100% pure [Blood](https://blood-lang.org)** (`v0.2.0`).
+21 capability-confined binaries (20 agent CLIs + `busyblood`) and 5 zero-FFI libraries written in **100% pure [Blood](https://blood-lang.org)** (`v0.2.1`).
 
 <p>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square"></a>
@@ -60,9 +60,10 @@ Requires [Blood `v0.0.26`](https://blood-lang.org) (zero runtime dependencies):
 ```sh
 git clone https://github.com/trykA123/busyblood.git && cd busyblood
 
-# 1. Type-check, lint, test (251 tests), and verify compile-time capability confinement (183 checks)
+# 1. Type-check, lint, test (251 tests), verify capability confinement (183 checks), and test .Git library imports
 blood check && blood lint && blood test
 sh scripts/verify-caps.sh
+sh scripts/test-git-libs.sh
 
 # 2. Build all 21 release binaries into ./bin/
 sh scripts/build-all.sh
@@ -143,7 +144,7 @@ cargo check --message-format=json 2>&1 | ./bin/blog diagnostics --top 20 --json
 
 Every one of the 21 binaries enforces the same non-interactive contract:
 
-- **Version metadata:** `-V`, `--version`, and `--version --json` (`{"name":"...","version":"0.2.0","blood":"0.0.26","impl":"blood","arch":"..."}`)
+- **Version metadata:** `-V`, `--version`, and `--version --json` (`{"name":"...","version":"0.2.1","blood":"0.0.26","impl":"blood","arch":"..."}`)
 - **Output budgets:** `--lines N`, `--max-bytes N`, `--quiet` (note: `-q` in `bimg` remains `--quality`; `--quiet` is long-form everywhere), and explicit `"truncated": true|false` in JSON envelopes without slicing valid JSON mid-object
 - **Unified JSON errors:** single-line `{"ok":false,"code":"...","message":"...","path":...}` on `stdout` (keeping `stderr` empty) for CLI/usage/TTY/I-O/parse failures while preserving existing domain JSON reports (`benv`, `bdiff`, `bsql`, `barc`, `blog`)
 - **Option & stream hygiene:** uniform `--` option termination, `--json=true|false` validation, non-TTY stdin guards, `inspect`/`info` aliases (`bsql`, `bpdf`, `bparq`, `bimg`, `bgguf`, `bbin`, `barc`, `bjsonl`, `bdeps`), and clean `EPIPE` exit
@@ -199,7 +200,7 @@ All 21 binaries are standalone Blood executables (`0` `.Net` across all 21 binar
 
 ## Libraries
 
-Five layered workspace packages under [`libs/`](libs/) with zero domain dependencies, zero FFI, and strict capability ceilings:
+Five layered workspace packages under [`libs/`](libs/) with zero domain dependencies, zero FFI, and strict capability ceilings. All 5 packages are standalone `.Git`-importable (`v0.2.1+`; importing `bio` automatically resolves its transitive workspace siblings `bcore` and `bjson` at the same locked commit), verified end-to-end by [`scripts/test-git-libs.sh`](scripts/test-git-libs.sh):
 
 | Package | `caps` | What it provides |
 | :--- | :--- | :--- |
@@ -247,7 +248,6 @@ Full 37-workload suite, 25-workflow 4-axis scorecard, and methodology live in [B
 ## Limitations
 
 - **Blood `v0.0.26` target**: Blood is pre-alpha; future compiler releases may adjust standard library APIs.
-- **Standalone `.Git` library imports**: Leaf libraries (`bcore`, `bjson`, `bseed`) can be imported standalone via `.Git`; layered adapters (`bio`) currently require workspace `.Path` dependencies due to Blood `v0.0.26` lockfile rules on nested relative paths.
 - **Read-only by design**: Inspection tools (`bsql`, `bgit`, `barc`, `benv`, `bbin`, `bjsonl`, `bdeps`, `bwatch`) never mutate target repositories, databases, lockfiles, or archives.
 
 ## License

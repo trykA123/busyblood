@@ -954,7 +954,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         e => return bio.emit_cli_error("bgit", json_hint, "usage_error", e.msg, .None, 2u8),
     }
     if ver_opt is .Some(vjson) {
-        return bio.write_stdout("bgit", bcore.format_version_output("bgit", bcore.TOOLKIT_VERSION, vjson))
+        return bio.write_stdout("bgit", bcore.format_version_output("bgit", bcore.TOOLKIT_VERSION, bcore.cpu_arch_name(std.os.host_arch_raw()), vjson))
     }
 
     let parsed: CliArgs = match parse_args(args) {

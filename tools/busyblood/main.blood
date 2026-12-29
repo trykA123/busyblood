@@ -271,7 +271,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         e => return emit_error(json_hint, "usage_error", e.msg, 2u8),
     }
     if ver_opt is .Some(vjson) {
-        return write_stdout(bcore.format_version_output("busyblood", bcore.TOOLKIT_VERSION, vjson))
+        return write_stdout(bcore.format_version_output("busyblood", bcore.TOOLKIT_VERSION, bcore.cpu_arch_name(std.os.host_arch_raw()), vjson))
     }
 
     let cfg = parse_args(args) catch {

@@ -91,6 +91,7 @@ test "busyblood CLI cheatsheet, list, for, version, help, budget, and error JSON
         // 1. Default / --cheatsheet
         assert run_cli([]) == 0
         let cs = std.sys.Stdio.Capture.stdout_text()?
+        assert cs.starts_with("busyblood ${bcore.TOOLKIT_VERSION} ")
         assert cs.contains("blog") && cs.contains("bimg") && cs.contains("busyblood")
         std.sys.Stdio.Capture.clear_stdout()
 

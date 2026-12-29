@@ -211,7 +211,7 @@ priv fn check_version_flag(args: [str], json_hint: bool) -> Option<u8> needs { s
         e => return .Some(bio.emit_cli_error("blog", json_hint, "usage_error", e.msg, .None, 2u8)),
     }
     if ver_opt is .Some(vjson) {
-        return .Some(bio.write_stdout("blog", bcore.format_version_output("blog", bcore.TOOLKIT_VERSION, vjson)))
+        return .Some(bio.write_stdout("blog", bcore.format_version_output("blog", bcore.TOOLKIT_VERSION, bcore.cpu_arch_name(std.os.host_arch_raw()), vjson)))
     }
     .None
 }

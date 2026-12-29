@@ -118,7 +118,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Cl
         e => return bio.emit_cli_error("bwatch", json_hint, "usage_error", e.msg, .None, 2u8),
     }
     if ver_opt is .Some(vjson) {
-        return bio.write_stdout("bwatch", bcore.format_version_output("bwatch", bcore.TOOLKIT_VERSION, vjson))
+        return bio.write_stdout("bwatch", bcore.format_version_output("bwatch", bcore.TOOLKIT_VERSION, bcore.cpu_arch_name(std.os.host_arch_raw()), vjson))
     }
 
     let cfg = parse_args(args) catch {

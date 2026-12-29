@@ -1175,7 +1175,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         .Err(e) => return emit_usage_error(bcore.prescan_json(args.view_of(), 0), e.msg),
     }
     if ver is .Some(jmode) {
-        return if write_stdout(bcore.format_version_output("bimg", bcore.TOOLKIT_VERSION, jmode)) { 0 } else { 1 }
+        return if write_stdout(bcore.format_version_output("bimg", bcore.TOOLKIT_VERSION, bcore.cpu_arch_name(std.os.host_arch_raw()), jmode)) { 0 } else { 1 }
     }
     if args.is_empty() {
         return emit_usage_error(false, "missing subcommand (expected info, inspect, dims, diff, sheet, contrast, resize, or convert)")

@@ -5,10 +5,10 @@ Package {
     caps: [.Fs, .Stdio]
     test_caps: [.Fs, .Stdio]
     deps: [
-        Dep { name: "bcore", source: .Path { path: "../bcore" }, caps: [] }
-        Dep { name: "bjson", source: .Path { path: "../bjson" }, caps: [] }
+        Dep { name: "bcore", caps: [] }
+        Dep { name: "bjson", caps: [] }
     ]
     test_deps: [
-        Dep { name: "btest", source: .Path { path: "../btest" }, caps: [] }
+        Dep { name: "btest", caps: [] }
     ]
 }
