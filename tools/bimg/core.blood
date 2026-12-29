@@ -640,10 +640,10 @@ priv fn write_str_array_field(mut w: std.json.Writer, key: str, items: Vec<str>)
     w.end_array()
 }
 
-priv fn write_info_object(mut w: std.json.Writer, e: InfoEntry) {
+priv fn write_info_object_opts(mut w: std.json.Writer, e: InfoEntry, deterministic: bool, include_code: bool) {
     w.begin_object()
     w.field_bool("ok", e.ok)
-    w.field_str("file", e.file)
+    w.field_str("file", deterministic_path(e.file, deterministic))
     if e.ok {
         w.field_str("format", e.format)
         w.field_str("mime", e.mime)
@@ -658,35 +658,64 @@ priv fn write_info_object(mut w: std.json.Writer, e: InfoEntry) {
             write_str_array_field(mut w, "unsupported_elements", e.unsupported_elements)
         }
     } else {
+        let msg = e.error ?? "unknown error"
+        if include_code {
+            w.field_str("code", "info_error")
+            w.field_str("message", msg)
+            w.field_str("path", deterministic_path(e.file, deterministic))
+        }
         w.field_u64("file_bytes", e.file_bytes)
-        w.field_str("error", e.error ?? "unknown error")
+        w.field_str("error", msg)
     }
     w.end_object()
 }
 
+priv fn write_info_object(mut w: std.json.Writer, e: InfoEntry) {
+    write_info_object_opts(mut w, e, false, false)
+}
+
 /// Formats one `InfoEntry` as a JSON object line.
 pub fn info_single_json(e: InfoEntry) -> str {
+    info_single_json_opts(e, false)
+}
+
+/// Formats one `InfoEntry` as a JSON object line with optional deterministic path stripping.
+pub fn info_single_json_opts(e: InfoEntry, deterministic: bool) -> str {
     let w = std.json.Writer.new()
-    write_info_object(mut w, e)
+    write_info_object_opts(mut w, e, deterministic, !e.ok)
     w.newline()
     w.finish()
 }
 
 /// Formats multiple `InfoEntry` records as `{ok, total, failed, files:[...]}`.
 pub fn info_batch_json(entries: Vec<InfoEntry>) -> str {
+    let n = entries.len()
+    info_batch_json_opts(entries, false, n, false)
+}
+
+/// Formats multiple `InfoEntry` records with deterministic paths, item cap, and `truncated` flag.
+priv fn info_batch_json_opts(
+    entries: Vec<InfoEntry>,
+    deterministic: bool,
+    limit: u64,
+    extra_truncated: bool,
+) -> str {
     let failed: u64 = 0
     for i in 0..entries.len() {
         if !entries[i].ok { failed += 1 }
     }
+    let shown = if limit < entries.len() { limit } else { entries.len() }
+    let truncated = extra_truncated || shown < entries.len()
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", failed == 0)
     w.field_u64("total", entries.len())
     w.field_u64("failed", failed)
+    w.field_bool("truncated", truncated)
     w.key("files")
     w.begin_array()
-    for i in 0..entries.len() {
-        write_info_object(mut w, entries[i])
+    for i in 0..shown {
+        write_info_object_opts(mut w, entries[i], deterministic, false)
     }
     w.end_array()
     w.end_object()
@@ -714,11 +743,21 @@ pub struct TransformSummary {
 
 /// Formats a `TransformSummary` as JSON.
 pub fn transform_json(s: TransformSummary) -> str {
+    transform_json_opts(s, false)
+}
+
+/// Formats a `TransformSummary` as JSON, omitting directory prefixes and `output` when `deterministic`.
+pub fn transform_json_opts(s: TransformSummary, deterministic: bool) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", true)
-    w.field_str("input", s.input)
-    w.field_str("output", s.output)
+    w.field_str("input", deterministic_path(s.input, deterministic))
+    if deterministic {
+        w.key("output")
+        w.null()
+    } else {
+        w.field_str("output", s.output)
+    }
     w.field_str("src_format", s.src_format)
     w.field_str("dst_format", format_name(s.dst_format))
     w.field_u64("src_width", s.src_width.to_u64())
@@ -746,16 +785,36 @@ pub fn transform_json(s: TransformSummary) -> str {
     w.finish()
 }
 
-/// Formats a structured JSON error line via `bjson.encode_error`.
+/// Formats a structured JSON error line via `bjson.encode_cli_error_full` with legacy `error` field.
 pub fn error_json(message: str) -> str {
-    bjson.encode_error(message)
+    bjson.encode_cli_error_full(bjson.CliErrorJson {
+        code: "error",
+        message: message.clone(),
+        path: .None,
+        line: .None,
+        col: .None,
+        legacy_error_field: true,
+    })
 }
 
 /// Formats a structured JSON error line including omitted SVG elements.
 pub fn error_json_omitted(message: str, omitted: Vec<str>) -> str {
+    error_json_omitted_full("svg_unsupported", message, .None, omitted)
+}
+
+/// Formats a structured CLI JSON error line including `code`, `path`, `error`, and `omitted_elements`.
+pub fn error_json_omitted_full(code: str, message: str, path: Option<str>, omitted: Vec<str>) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", false)
+    w.field_str("code", code)
+    w.field_str("message", message)
+    w.key("path")
+    if path is .Some(p) {
+        w.str(p)
+    } else {
+        w.null()
+    }
     w.field_str("error", message)
     write_str_array_field(mut w, "omitted_elements", omitted)
     w.end_object()

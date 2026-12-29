@@ -1,0 +1,160 @@
+/// Unit and live filesystem watcher tests for `bwatch`.
+namespace bwatch
+
+priv fn write_inplace(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes: [u8] = text
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+test "create, update, delete, and debounce coalescing on watched directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bwatch-events-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let existing = std.path.join(td.path(), "exist.txt")
+        let victim = std.path.join(td.path(), "victim.txt")
+        std.sys.write_text(existing, "v1")?
+        std.sys.write_text(victim, "bye")?
+
+        let cfg = WatchConfig {
+            targets: [td.path().clone()],
+            once: true,
+            timeout_ms: 1_500,
+            debounce_ms: 40,
+            ignores: [],
+            no_gitignore: true,
+        }
+        let pw = open_waiter(cfg)?
+        defer PreparedWatch.close(move pw)
+
+        // Trigger create + repeated update (coalesced) + delete in-place while watch fd is open.
+        let created = std.path.join(td.path(), "fresh.txt")
+        write_inplace(created, "first")?
+        write_inplace(created, "second")?
+        write_inplace(existing, "v2")?
+        std.sys.Fs.remove(victim)?
+
+        let rep = wait_once(mut pw)?
+        assert rep.ok && !rep.overflow && !rep.timed_out
+        assert rep.events.len() == 3
+
+        let saw_create = false
+        let saw_update = false
+        let saw_delete = false
+        for ev in rep.events {
+            if ev.path.ends_with("/fresh.txt") && ev.kind == "create" { saw_create = true }
+            if ev.path.ends_with("/exist.txt") && ev.kind == "update" { saw_update = true }
+            if ev.path.ends_with("/victim.txt") && ev.kind == "delete" { saw_delete = true }
+        }
+        assert saw_create && saw_update && saw_delete
+    }
+}
+
+test "gitignore and --ignore filter out ignored changes while capturing non-ignored file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bwatch-ign-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        std.sys.write_text(std.path.join(td.path(), ".gitignore"), "*.log\n")?
+
+        let cfg = WatchConfig {
+            targets: [td.path().clone()],
+            once: true,
+            timeout_ms: 1_500,
+            debounce_ms: 30,
+            ignores: ["*.tmp"],
+            no_gitignore: false,
+        }
+        let pw = open_waiter(cfg)?
+        defer PreparedWatch.close(move pw)
+
+        write_inplace(std.path.join(td.path(), "skip.log"), "ignored by gitignore")?
+        write_inplace(std.path.join(td.path(), "skip.tmp"), "ignored by --ignore")?
+        write_inplace(std.path.join(td.path(), "keep.txt"), "tracked")?
+
+        let rep = wait_once(mut pw)?
+        assert rep.ok && rep.events.len() == 1
+        assert rep.events[0].path.ends_with("/keep.txt")
+        assert rep.events[0].kind == "create"
+    }
+}
+
+test "CLI contract: nonexistent path rc=2, bounded timeout rc=124, invalid args, and --version" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bwatch-cli-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Missing target -> fail closed rc=2 with io_not_found
+        let missing = std.path.join(td.path(), "does_not_exist")
+        assert run_cli(["--timeout", "200", "--json", missing.clone()]) == 2
+        let mcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !mcur.field("ok")?.as_bool()? && mcur.field("code")?.as_str()? == "io_not_found"
+        assert mcur.field("path")?.as_str()? == missing
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Timeout with 0 events -> rc=124 with timed_out:true and no busy spin
+        let t0 = std.time.Timer.start()
+        assert run_cli(["--timeout", "120", "--json", td.path().clone()]) == 124
+        let elapsed = t0.elapsed_ms()
+        assert elapsed >= 80 && elapsed < 2_000
+        let tcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !tcur.field("ok")?.as_bool()? && tcur.field("timed_out")?.as_bool()?
+        assert !tcur.field("overflow")?.as_bool()?
+        assert tcur.field("event_count")?.as_u64()? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Invalid timeout 0 / >300000 -> rc=2 usage_error
+        assert run_cli(["--timeout", "0", "--json", td.path().clone()]) == 2
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["--timeout", "300001", "--json", td.path().clone()]) == 2
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --version --json
+        assert run_cli(["--version", "--json"]) == 0
+        let vcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vcur.field("name")?.as_str()? == "bwatch"
+        assert vcur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+    }
+}
+
+test "single-file watch filters sibling writes and overflow report sets exit 1" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bwatch-file-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let target = std.path.join(td.path(), "target.txt")
+        let sibling = std.path.join(td.path(), "sibling.txt")
+        write_inplace(target, "a")?
+        write_inplace(sibling, "s")?
+
+        let cfg = WatchConfig {
+            targets: [target.clone()],
+            once: true,
+            timeout_ms: 1_500,
+            debounce_ms: 30,
+            ignores: [],
+            no_gitignore: true,
+        }
+        let pw = open_waiter(cfg)?
+        defer PreparedWatch.close(move pw)
+
+        write_inplace(sibling, "ignored-sibling")?
+        write_inplace(target, "updated-target")?
+
+        let rep = wait_once(mut pw)?
+        assert rep.ok && rep.events.len() == 1
+        assert rep.events[0].path.ends_with("/target.txt")
+        assert rep.events[0].kind == "update"
+    }
+
+    let ov = WatchReport { ok: false, events: [], overflow: true, timed_out: false }
+    assert compute_exit_code(ov) == 1u8
+    let j = format_watch_json(ov, bcore.OutputBudget.default())
+    assert j is .Ok(_)
+    if j is .Ok(txt) {
+        let cur = std.json.Cursor.new(txt)
+        assert !cur.field("ok")?.as_bool()?
+        assert cur.field("overflow")?.as_bool()?
+        assert !cur.field("timed_out")?.as_bool()?
+    }
+}

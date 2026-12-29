@@ -90,81 +90,224 @@ priv fn push_diff_key_ref_json(mut out: std.bytes.Bytes, item: DiffKeyRef) {
     w_b(mut out, '}')
 }
 
-/// Formats `benv check` results as compact JSON.
+/// Options controlling `benv check --json` entry filtering and output budgets.
+@derive(Copy, Eq, Show)
+pub struct CheckJsonOpts {
+    pub only_issues: bool = false,
+    pub top: u64 = 20,
+    pub all: bool = false,
+    pub budget: bcore.OutputBudget = bcore.OutputBudget { lines: 0, max_bytes: 0, quiet: false },
+}
+
+priv fn entry_has_issue(e: SafeEntry) -> bool {
+    !e.meta.warnings.is_empty()
+        || e.meta.has_userinfo_warning
+        || e.meta.shape is .Empty | .Whitespace | .Placeholder
+}
+
+priv fn select_file_entries(entries: [SafeEntry], only_issues: bool, cap: u64) -> (Vec<u64>, bool) {
+    let selected: Vec<u64> = []
+    let skipped = false
+    for i in 0..entries.len {
+        if entry_has_issue(entries[i]) {
+            if selected.len() < cap {
+                selected.push(i)
+            } else {
+                skipped = true
+            }
+        }
+    }
+    if !only_issues {
+        for i in 0..entries.len {
+            if !entry_has_issue(entries[i]) {
+                if selected.len() < cap {
+                    selected.push(i)
+                } else {
+                    skipped = true
+                }
+            }
+        }
+    } else {
+        for i in 0..entries.len {
+            if !entry_has_issue(entries[i]) {
+                skipped = true
+                break
+            }
+        }
+    }
+    (move selected, skipped)
+}
+
+/// Formats `benv check` results as compact JSON with default caps (issue-first, top 20).
 @cold
-pub fn format_check_json(audits: [FileAudit]) -> std.bytes.Bytes {
+priv fn format_check_json(audits: [FileAudit]) -> std.bytes.Bytes {
+    format_check_json_with_opts(audits, CheckJsonOpts {}) catch {
+        bcore.StreamLimitError { .. } => std.bytes.Bytes.new(),
+    }
+}
+
+/// Formats `benv check` results as compact JSON with explicit per-file entry and issue caps.
+@cold
+priv fn encode_check_json_capped(
+    audits: [FileAudit],
+    opts: CheckJsonOpts,
+    max_per_file: u64,
+    max_issues_per_file: u64,
+) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(512)
     let all_ok = true
     let total_keys: u64 = 0
     let total_issues: u64 = 0
+    let total_shown: u64 = 0
+    let any_truncated = false
     for i in 0..audits.len {
         if !audits[i].ok { all_ok = false }
         total_keys += audits[i].key_count
         total_issues += audits[i].issues.len()
     }
+
+    let files_buf = std.bytes.Bytes.with_capacity(512)
+    files_buf.push_byte('[')
+    for i in 0..audits.len {
+        if i > 0 { files_buf.push_byte(',') }
+        let a = audits[i]
+        let (sel_entries, entry_trunc) = select_file_entries(a.entries.view_of(), opts.only_issues, max_per_file)
+        let kept_issues = if a.issues.len() > max_issues_per_file { max_issues_per_file } else { a.issues.len() }
+        let file_trunc = entry_trunc || kept_issues < a.issues.len()
+        if file_trunc { any_truncated = true }
+        total_shown += sel_entries.len()
+
+        files_buf.push_byte('{')
+        push_json_kv_str(mut files_buf, "file", a.file, true)
+        push_json_kv_str(mut files_buf, "format", a.format, false)
+        push_json_kv_bool(mut files_buf, "ok", a.ok, false)
+        push_json_kv_u64(mut files_buf, "key_count", a.key_count, false)
+        push_json_kv_u64(mut files_buf, "shown_entries", sel_entries.len(), false)
+        push_json_kv_bool(mut files_buf, "truncated", file_trunc, false)
+        push_json_kv_u64(mut files_buf, "duplicate_count", a.duplicate_count, false)
+        push_json_kv_u64(mut files_buf, "empty_count", a.empty_count, false)
+        push_json_kv_u64(mut files_buf, "placeholder_count", a.placeholder_count, false)
+        push_json_kv_u64(mut files_buf, "warning_count", a.warning_count, false)
+        push_json_kv_u64(mut files_buf, "error_count", a.error_count, false)
+
+        push_json_key(mut files_buf, "parse_errors", false)
+        files_buf.push_byte('[')
+        for j in 0..a.parse_errors.len() {
+            if j > 0 { files_buf.push_byte(',') }
+            push_parse_error_json(mut files_buf, a.parse_errors[j])
+        }
+        files_buf.push_byte(']')
+
+        push_json_key(mut files_buf, "entries", false)
+        files_buf.push_byte('[')
+        for j in 0..sel_entries.len() {
+            if j > 0 { files_buf.push_byte(',') }
+            let e = a.entries[sel_entries[j]]
+            files_buf.push_byte('{')
+            push_json_kv_str(mut files_buf, "key", e.display_key, true)
+            push_json_kv_u64(mut files_buf, "line", e.line, false)
+            push_meta_fields(mut files_buf, e.meta)
+            files_buf.push_byte('}')
+        }
+        files_buf.push_byte(']')
+
+        push_json_key(mut files_buf, "issues", false)
+        files_buf.push_byte('[')
+        for j in 0..kept_issues {
+            if j > 0 { files_buf.push_byte(',') }
+            let iss = a.issues[j]
+            files_buf.push_byte('{')
+            push_json_kv_str(mut files_buf, "file", iss.file, true)
+            push_json_kv_u64(mut files_buf, "line", iss.line, false)
+            push_json_kv_str(mut files_buf, "location", format_origin_str(iss.file, iss.line), false)
+            push_json_kv_str(mut files_buf, "key", iss.key, false)
+            push_json_kv_str(mut files_buf, "kind", iss.kind, false)
+            push_json_kv_str(mut files_buf, "message", iss.message, false)
+            files_buf.push_byte('}')
+        }
+        files_buf.push_byte(']')
+        files_buf.push_byte('}')
+    }
+    files_buf.push_byte(']')
+
     out.push_byte('{')
     push_json_kv_bool(mut out, "ok", all_ok, true)
     push_json_kv_u64(mut out, "file_count", audits.len, false)
     push_json_kv_u64(mut out, "total_keys", total_keys, false)
     push_json_kv_u64(mut out, "total_issues", total_issues, false)
+    push_json_kv_u64(mut out, "shown_entries", total_shown, false)
+    push_json_kv_bool(mut out, "truncated", any_truncated, false)
     push_json_key(mut out, "files", false)
-    out.push_byte('[')
-    for i in 0..audits.len {
-        if i > 0 { out.push_byte(',') }
-        let a = audits[i]
-        out.push_byte('{')
-        push_json_kv_str(mut out, "file", a.file, true)
-        push_json_kv_str(mut out, "format", a.format, false)
-        push_json_kv_bool(mut out, "ok", a.ok, false)
-        push_json_kv_u64(mut out, "key_count", a.key_count, false)
-        push_json_kv_u64(mut out, "duplicate_count", a.duplicate_count, false)
-        push_json_kv_u64(mut out, "empty_count", a.empty_count, false)
-        push_json_kv_u64(mut out, "placeholder_count", a.placeholder_count, false)
-        push_json_kv_u64(mut out, "warning_count", a.warning_count, false)
-        push_json_kv_u64(mut out, "error_count", a.error_count, false)
-
-        push_json_key(mut out, "parse_errors", false)
-        out.push_byte('[')
-        for j in 0..a.parse_errors.len() {
-            if j > 0 { out.push_byte(',') }
-            push_parse_error_json(mut out, a.parse_errors[j])
-        }
-        out.push_byte(']')
-
-        push_json_key(mut out, "entries", false)
-        out.push_byte('[')
-        for j in 0..a.entries.len() {
-            if j > 0 { out.push_byte(',') }
-            let e = a.entries[j]
-            out.push_byte('{')
-            push_json_kv_str(mut out, "key", e.display_key, true)
-            push_json_kv_u64(mut out, "line", e.line, false)
-            push_meta_fields(mut out, e.meta)
-            out.push_byte('}')
-        }
-        out.push_byte(']')
-
-        push_json_key(mut out, "issues", false)
-        out.push_byte('[')
-        for j in 0..a.issues.len() {
-            if j > 0 { out.push_byte(',') }
-            let iss = a.issues[j]
-            out.push_byte('{')
-            push_json_kv_str(mut out, "file", iss.file, true)
-            push_json_kv_u64(mut out, "line", iss.line, false)
-            push_json_kv_str(mut out, "location", format_origin_str(iss.file, iss.line), false)
-            push_json_kv_str(mut out, "key", iss.key, false)
-            push_json_kv_str(mut out, "kind", iss.kind, false)
-            push_json_kv_str(mut out, "message", iss.message, false)
-            out.push_byte('}')
-        }
-        out.push_byte(']')
-        out.push_byte('}')
-    }
-    out.push_byte(']')
+    out.push_bytes(files_buf.view_of())
     out.push_byte('}')
     out.push_byte('\n')
     out
+}
+
+/// Formats `benv check` results as compact JSON honoring `--only-issues`, `--top`, `--all`, `--lines`, and `--max-bytes`.
+@cold
+pub fn format_check_json_with_opts(
+    audits: [FileAudit],
+    opts: CheckJsonOpts,
+) -> std.bytes.Bytes fails { bcore.StreamLimitError } {
+    let eff_top = if opts.all || opts.top == 0 { std.u64.MAX } else { opts.top }
+    let max_issues_cap = if opts.budget.lines > 0 { opts.budget.lines } else { std.u64.MAX }
+    if opts.budget.lines > 0 && opts.budget.lines < eff_top {
+        eff_top = opts.budget.lines
+    }
+
+    let max_entries_seen: u64 = 0
+    let max_issues_seen: u64 = 0
+    for i in 0..audits.len {
+        if audits[i].entries.len() > max_entries_seen { max_entries_seen = audits[i].entries.len() }
+        if audits[i].issues.len() > max_issues_seen { max_issues_seen = audits[i].issues.len() }
+    }
+    let cap_entries = if eff_top > max_entries_seen { max_entries_seen } else { eff_top }
+    let cap_issues = if max_issues_cap > max_issues_seen { max_issues_seen } else { max_issues_cap }
+
+    let full = encode_check_json_capped(audits, opts, cap_entries, cap_issues)
+    if opts.budget.max_bytes == 0 || full.len() <= opts.budget.max_bytes {
+        return full
+    }
+
+    // Try trimming entries via binary search while preserving issues if possible.
+    let zero_entries = encode_check_json_capped(audits, opts, 0, cap_issues)
+    if zero_entries.len() <= opts.budget.max_bytes {
+        let best = move zero_entries
+        let lo: u64 = 0
+        let hi: u64 = cap_entries
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2
+            let cand = encode_check_json_capped(audits, opts, mid, cap_issues)
+            if cand.len() <= opts.budget.max_bytes {
+                best = move cand
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return best
+    }
+
+    // Even with entries=[], issues exceed max_bytes: trim issues via binary search.
+    let zero_both = encode_check_json_capped(audits, opts, 0, 0)
+    if zero_both.len() > opts.budget.max_bytes {
+        fail bcore.StreamLimitError { max_bytes: opts.budget.max_bytes }
+    }
+    let best = move zero_both
+    let lo: u64 = 0
+    let hi: u64 = cap_issues
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let cand = encode_check_json_capped(audits, opts, 0, mid)
+        if cand.len() <= opts.budget.max_bytes {
+            best = move cand
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    best
 }
 
 /// Formats `benv check` results as concise human-readable text with zero raw values.
@@ -188,9 +331,24 @@ pub fn format_check_text(audits: [FileAudit]) -> std.bytes.Bytes {
     out
 }
 
-/// Formats `benv diff` results as compact JSON.
 @cold
-pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
+priv fn encode_diff_json_capped(
+    rep: DiffReport,
+    max_items: u64,
+    emit_truncated: bool,
+    truncated: bool,
+) -> std.bytes.Bytes {
+    let rem = max_items
+    let take_missing = if rep.missing_keys.len() < rem { rep.missing_keys.len() } else { rem }
+    rem -= take_missing
+    let take_extra = if rep.extra_keys.len() < rem { rep.extra_keys.len() } else { rem }
+    rem -= take_extra
+    let take_empty = if rep.empty_in_target.len() < rem { rep.empty_in_target.len() } else { rem }
+    rem -= take_empty
+    let take_ph = if rep.placeholder_in_target.len() < rem { rep.placeholder_in_target.len() } else { rem }
+    rem -= take_ph
+    let take_sm = if rep.shape_mismatch.len() < rem { rep.shape_mismatch.len() } else { rem }
+
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_byte('{')
     push_json_kv_str(mut out, "target", rep.target, true)
@@ -199,7 +357,7 @@ pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
 
     push_json_key(mut out, "missing_keys", false)
     out.push_byte('[')
-    for i in 0..rep.missing_keys.len() {
+    for i in 0..take_missing {
         if i > 0 { out.push_byte(',') }
         push_diff_key_ref_json(mut out, rep.missing_keys[i])
     }
@@ -207,7 +365,7 @@ pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
 
     push_json_key(mut out, "extra_keys", false)
     out.push_byte('[')
-    for i in 0..rep.extra_keys.len() {
+    for i in 0..take_extra {
         if i > 0 { out.push_byte(',') }
         push_diff_key_ref_json(mut out, rep.extra_keys[i])
     }
@@ -215,7 +373,7 @@ pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
 
     push_json_key(mut out, "empty_in_target", false)
     out.push_byte('[')
-    for i in 0..rep.empty_in_target.len() {
+    for i in 0..take_empty {
         if i > 0 { out.push_byte(',') }
         push_diff_key_ref_json(mut out, rep.empty_in_target[i])
     }
@@ -223,7 +381,7 @@ pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
 
     push_json_key(mut out, "placeholder_in_target", false)
     out.push_byte('[')
-    for i in 0..rep.placeholder_in_target.len() {
+    for i in 0..take_ph {
         if i > 0 { out.push_byte(',') }
         push_diff_key_ref_json(mut out, rep.placeholder_in_target[i])
     }
@@ -231,7 +389,7 @@ pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
 
     push_json_key(mut out, "shape_mismatch", false)
     out.push_byte('[')
-    for i in 0..rep.shape_mismatch.len() {
+    for i in 0..take_sm {
         if i > 0 { out.push_byte(',') }
         let m = rep.shape_mismatch[i]
         out.push_byte('{')
@@ -249,9 +407,57 @@ pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
         out.push_byte('}')
     }
     out.push_byte(']')
+    if emit_truncated {
+        push_json_kv_bool(mut out, "truncated", truncated, false)
+    }
     out.push_byte('}')
     out.push_byte('\n')
     out
+}
+
+/// Formats `benv diff` results as compact JSON.
+@cold
+pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
+    encode_diff_json_capped(rep, std.u64.MAX, false, false)
+}
+
+/// Formats `benv diff` results as compact JSON honoring `--lines` and `--max-bytes`.
+@cold
+pub fn format_diff_json_with_budget(
+    rep: DiffReport,
+    budget: bcore.OutputBudget,
+) -> std.bytes.Bytes fails { bcore.StreamLimitError } {
+    let total = rep.missing_keys.len()
+        + rep.extra_keys.len()
+        + rep.empty_in_target.len()
+        + rep.placeholder_in_target.len()
+        + rep.shape_mismatch.len()
+    let keep = if budget.lines > 0 && total > budget.lines { budget.lines } else { total }
+    let truncated = keep < total
+    let emit_trunc = budget.lines > 0 || budget.max_bytes > 0
+
+    let full = encode_diff_json_capped(rep, keep, emit_trunc, truncated)
+    if budget.max_bytes == 0 || full.len() <= budget.max_bytes {
+        return full
+    }
+    let zero = encode_diff_json_capped(rep, 0, true, total > 0)
+    if zero.len() > budget.max_bytes {
+        fail bcore.StreamLimitError { max_bytes: budget.max_bytes }
+    }
+    let best = move zero
+    let lo: u64 = 0
+    let hi: u64 = keep
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let cand = encode_diff_json_capped(rep, mid, true, mid < total)
+        if cand.len() <= budget.max_bytes {
+            best = move cand
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    best
 }
 
 /// Formats `benv diff` results as concise text with zero raw values.
@@ -349,6 +555,14 @@ pub fn format_parse_errors_json(errors: [SafeParseError]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_byte('{')
     push_json_kv_bool(mut out, "ok", false, true)
+    push_json_kv_str(mut out, "code", "parse_error", false)
+    push_json_kv_str(mut out, "message", "configuration parse error", false)
+    push_json_key(mut out, "path", false)
+    if errors.len > 0 && !errors[0].file.is_empty() {
+        w_jstr(mut out, errors[0].file)
+    } else {
+        w_s(mut out, "null")
+    }
     push_json_key(mut out, "parse_errors", false)
     out.push_byte('[')
     for i in 0..errors.len {

@@ -1651,3 +1651,41 @@ test "bparq honors -- option termination and uniform boolean flags" {
         assert run(["--", "--help"]) == 1u8
     }
 }
+
+test "bparq M3 CLI contract: inspect alias, --version, --lines, --max-bytes, and CliErrorJson" {
+    let data = build_multi_rg_fixture()
+    let raw_vec = std.bytes.Bytes.into_vec(move data)
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/ok.parquet", raw_vec)?
+
+        assert run(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("bparq ${bcore.TOOLKIT_VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["-V", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("name")?.as_str()? == "bparq"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["--version=bad", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "usage_error"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["inspect", "/ok.parquet", "--lines", "1", "--json"]) == 0
+        let icur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert icur.field("truncated")?.as_bool()? == true
+        assert (try icur.field("columns")?.index(1)).is_err()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["inspect", "/missing.parquet", "--json"]) == 1
+        let ecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert ecur.field("code")?.as_str()? == "io_not_found"
+        assert ecur.field("path")?.as_str()? == "/missing.parquet"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["info", "/ok.parquet", "--max-bytes", "8", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
+    }
+}

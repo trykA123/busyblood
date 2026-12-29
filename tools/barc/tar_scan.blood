@@ -691,3 +691,251 @@ pub fn scan_tarzst_stream(mut src: StreamSource, initial: [u8], mut sink: TarSin
         finalize_tar_sink(mut r, mut sink)?
     }
 }
+
+/// Validates and normalizes an archive entry path for `barc cat` (rejects traversal/NUL/absolute).
+@cold
+pub fn validate_cat_target(raw_entry: str) -> str fails { Error } {
+    let eb: [u8] = raw_entry
+    if eb.len == 0 || bytes_have_nul(eb) || is_absolute_path(eb) || has_parent_traversal(eb) {
+        fail .Usage { msg: "invalid archive entry path '$raw_entry'" }
+    }
+    let (norm, comps) = normalize_member_path(eb)
+    if comps == 0 || norm.is_empty() {
+        fail .Usage { msg: "invalid archive entry path '$raw_entry'" }
+    }
+    norm
+}
+
+/// Fails closed if a matched archive entry path has NUL, absolute prefix, or Zip-Slip traversal.
+@cold
+pub fn check_cat_member_security(raw_path: [u8]) fails { Error } {
+    if bytes_have_nul(raw_path) {
+        fail .Malformed { msg: "archive entry path contains NUL byte" }
+    }
+    if is_absolute_path(raw_path) {
+        fail .Malformed { msg: "refusing unsafe absolute archive entry path '${sanitize_path_bytes(raw_path)}'" }
+    }
+    if has_parent_traversal(raw_path) {
+        fail .Malformed { msg: "refusing Zip-Slip archive entry path '${sanitize_path_bytes(raw_path)}'" }
+    }
+}
+
+priv struct TarCatState {
+    pub target: str,
+    pub max_bytes: u64,
+    pub in_match: bool,
+    pub found: bool,
+    pub done: bool,
+    pub size: u64,
+    pub truncated: bool,
+    pub data: Vec<u8>,
+}
+
+priv fn drain_tar_cat(mut r: tar.Reader, mut cs: TarCatState) fails { Error } {
+    loop {
+        let step = r.next() catch { err => fail .Malformed { msg: format_tar_error(err) } }
+        match step {
+            .Entry { header } => {
+                let pb: [u8] = header.path
+                let (norm, _) = normalize_member_path(pb)
+                if norm == cs.target {
+                    check_cat_member_security(pb)?
+                    if !(header.kind is .Regular) {
+                        fail .Malformed { msg: "entry '${cs.target}' is not a regular file" }
+                    }
+                    cs.in_match = true
+                    cs.found = true
+                    cs.size = header.size
+                    cs.truncated = header.size > cs.max_bytes
+                    if cs.max_bytes == 0 || header.size == 0 {
+                        cs.done = true
+                        return
+                    }
+                } else {
+                    cs.in_match = false
+                }
+            },
+            .Data { at, len } => {
+                if cs.in_match && cs.data.len() < cs.max_bytes {
+                    let bytes = r.buffer()[at..at + len]
+                    let rem = cs.max_bytes - cs.data.len()
+                    let take = if len < rem { len } else { rem }
+                    cs.data.push_bytes(bytes[0..take])
+                    if cs.data.len() >= cs.max_bytes && cs.truncated {
+                        cs.done = true
+                        return
+                    }
+                }
+            },
+            .EntryEnd => {
+                if cs.in_match {
+                    cs.in_match = false
+                    cs.done = true
+                    return
+                }
+            },
+            .NeedMore => return,
+            .End => {
+                cs.done = true
+                return
+            },
+        }
+    }
+}
+
+/// Extracts one matching entry from a `.tar`, `.tar.gz`, or `.tar.zst` stream up to `max_bytes`.
+@cold
+pub fn cat_tar_stream(
+    fmt: Format,
+    mut src: StreamSource,
+    initial: [u8],
+    target_norm: str,
+    max_bytes: u64,
+) -> CatReport needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let r = tar.Reader.with_options(tar.Options.raw())
+    let cs = TarCatState {
+        target: target_norm.clone(),
+        max_bytes,
+        in_match: false,
+        found: false,
+        done: false,
+        size: 0,
+        truncated: false,
+        data: Vec.new<u8>(),
+    }
+    let wire_read: u64 = initial.len
+    let decomp_out: u64 = 0
+
+    if fmt is .Tar {
+        if initial.len > 0 {
+            r.push(initial)
+            drain_tar_cat(mut r, mut cs)?
+        }
+        let in_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+        while !cs.done {
+            in_buf.clear()
+            let got = stream_read_next(mut src, mut in_buf)?
+            if got == 0 { break }
+            r.push(in_buf.view_of())
+            drain_tar_cat(mut r, mut cs)?
+        }
+    } else if fmt is .TarGz {
+        let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+        let out: Vec<u8> = Vec.with_capacity<u8>(STREAM_CHUNK)
+        let in_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+        let has_first = initial.len > 0
+        while !cs.done {
+            let chunk: [u8] = if has_first {
+                has_first = false
+                initial
+            } else {
+                in_buf.clear()
+                let got = stream_read_next(mut src, mut in_buf)?
+                if got == 0 { break }
+                wire_read = sat_add(wire_read, got)
+                in_buf.view_of()
+            }
+            out.clear()
+            let (_, made0) = dec.push_bounded(chunk, STREAM_CHUNK, mut out) catch { e => fail .Malformed { msg: format_gzip_error(e) } }
+            if made0 > 0 {
+                decomp_out = sat_add(decomp_out, made0)
+                if decomp_out >= 1_048_576 && wire_read > 0 && decomp_out.to_f64() / wire_read.to_f64() > 100.0 {
+                    fail .Malformed { msg: "gzip stream exceeds 100.00x compression ratio limit" }
+                }
+                r.push(out.view_of())
+                drain_tar_cat(mut r, mut cs)?
+            }
+            while !cs.done {
+                out.clear()
+                let (_, made) = dec.push_bounded(b"", STREAM_CHUNK, mut out) catch { e => fail .Malformed { msg: format_gzip_error(e) } }
+                if made == 0 { break }
+                decomp_out = sat_add(decomp_out, made)
+                if decomp_out >= 1_048_576 && wire_read > 0 && decomp_out.to_f64() / wire_read.to_f64() > 100.0 {
+                    fail .Malformed { msg: "gzip stream exceeds 100.00x compression ratio limit" }
+                }
+                r.push(out.view_of())
+                drain_tar_cat(mut r, mut cs)?
+            }
+        }
+        while !cs.done && !dec.is_finished() {
+            out.clear()
+            let made = dec.finish_bounded(STREAM_CHUNK, mut out) catch { e => fail .Malformed { msg: format_gzip_error(e) } }
+            if made > 0 {
+                r.push(out.view_of())
+                drain_tar_cat(mut r, mut cs)?
+            } else {
+                break
+            }
+        }
+    } else if fmt is .TarZst {
+        let dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions {
+            max_out: std.u64.MAX,
+            max_window: ZSTD_MAX_WINDOW,
+            reject_large_window: false,
+        })
+        let out: Vec<u8> = Vec.with_capacity<u8>(STREAM_CHUNK)
+        let in_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+        let has_first = initial.len > 0
+        while !cs.done {
+            let chunk: [u8] = if has_first {
+                has_first = false
+                initial
+            } else {
+                in_buf.clear()
+                let got = stream_read_next(mut src, mut in_buf)?
+                if got == 0 { break }
+                wire_read = sat_add(wire_read, got)
+                in_buf.view_of()
+            }
+            let off: u64 = 0
+            while off < chunk.len && !cs.done {
+                out.clear()
+                let (consumed, produced) = dec.push_bounded(chunk[off..chunk.len], STREAM_CHUNK, mut out) catch { e => fail .Malformed { msg: format_zstd_error(e) } }
+                off += consumed
+                if produced > 0 {
+                    decomp_out = sat_add(decomp_out, produced)
+                    if decomp_out >= 1_048_576 && wire_read > 0 && decomp_out.to_f64() / wire_read.to_f64() > 100.0 {
+                        fail .Malformed { msg: "zstd stream exceeds 100.00x compression ratio limit" }
+                    }
+                    r.push(out.view_of())
+                    drain_tar_cat(mut r, mut cs)?
+                }
+                if consumed == 0 && produced == 0 { break }
+            }
+            while !cs.done {
+                out.clear()
+                let (_, produced) = dec.push_bounded(b"", STREAM_CHUNK, mut out) catch { e => fail .Malformed { msg: format_zstd_error(e) } }
+                if produced == 0 { break }
+                decomp_out = sat_add(decomp_out, produced)
+                if decomp_out >= 1_048_576 && wire_read > 0 && decomp_out.to_f64() / wire_read.to_f64() > 100.0 {
+                    fail .Malformed { msg: "zstd stream exceeds 100.00x compression ratio limit" }
+                }
+                r.push(out.view_of())
+                drain_tar_cat(mut r, mut cs)?
+            }
+        }
+        if !cs.done {
+            out.clear()
+            let _ = dec.finish_reuse(mut out) catch { e => fail .Malformed { msg: format_zstd_error(e) } }
+            if out.len() > 0 {
+                r.push(out.view_of())
+                drain_tar_cat(mut r, mut cs)?
+            }
+        }
+    }
+
+    if !cs.found {
+        fail .EntryNotFound { msg: "entry not found in archive: $target_norm" }
+    }
+    let binary = trim_cat_utf8_and_classify(mut cs.data, cs.truncated)
+    let shown = cs.data.len()
+    CatReport {
+        archive: src.path.clone(),
+        entry: target_norm.clone(),
+        size: cs.size,
+        shown_bytes: shown,
+        truncated: cs.truncated,
+        binary,
+        data: move cs.data,
+    }
+}

@@ -1,0 +1,100 @@
+/// Narrow `std.sys.Stdio` adapter: broken-pipe-safe stdout, error reporting, and bounded stdin.
+namespace bio
+
+/// Writes `bytes` to stdout, exiting `0` cleanly on broken pipe and logging real I/O errors to stderr.
+pub fn write_stdout_bytes(tool: str, bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    if bytes.len() == 0 {
+        return 0u8
+    }
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("$tool: stdout error: ${bcore.format_io_error(e)}")
+            1u8
+        },
+    }
+}
+
+/// Writes UTF-8 `text` to stdout, exiting `0` cleanly on broken pipe and logging real I/O errors to stderr.
+pub fn write_stdout(tool: str, text: str) -> u8 needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    write_stdout_bytes(tool, bytes)
+}
+
+/// Prints a standard usage error and help hint to stderr and returns exit code `2`.
+pub fn fail_usage(tool: str, msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$tool: $msg")
+    std.sys.Stdio.eprintln("Run '$tool --help' for usage.")
+    2u8
+}
+
+/// Emits a unified CLI error in either `--json` mode (one JSON line on stdout, stderr empty)
+/// or text mode (formatted error on stderr), returning `exit_code`.
+@cold
+pub fn emit_cli_error(
+    tool: str,
+    json_mode: bool,
+    code: str,
+    msg: str,
+    path_opt: Option<str>,
+    exit_code: u8,
+) -> u8 needs { std.sys.Stdio } {
+    emit_cli_error_full(tool, json_mode, bjson.CliErrorJson.new(code, msg, path_opt), exit_code)
+}
+
+/// Emits a full `CliErrorJson` payload in `--json` mode (one JSON line on stdout, stderr empty)
+/// or a formatted diagnostic on stderr in text mode, returning `exit_code`.
+@cold
+pub fn emit_cli_error_full(
+    tool: str,
+    json_mode: bool,
+    e: bjson.CliErrorJson,
+    exit_code: u8,
+) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        let payload = bjson.encode_cli_error_full(e)
+        let bytes: [u8] = payload
+        let wrote = try {
+            std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote && exit_code == 0u8 {
+            return 1u8
+        }
+        return exit_code
+    }
+    let detail = match e.path {
+        .Some(p) => {
+            if !p.is_empty() && !e.message.starts_with(p) {
+                "$p: ${e.message}"
+            } else {
+                e.message.clone()
+            }
+        },
+        .None => e.message.clone(),
+    }
+    std.sys.Stdio.eprintln("$tool: $detail")
+    if e.code == "usage_error" {
+        std.sys.Stdio.eprintln("Run '$tool --help' for usage.")
+    }
+    exit_code
+}
+
+/// Returns `true` if standard input (fd 0) is attached to a terminal.
+pub fn stdin_is_tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0)
+}
+
+/// Reads at most `max_bytes` from stdin. Fails with `bcore.TtyInputError` when `reject_tty` is true and fd 0 is a TTY.
+pub fn read_stdin_bounded(
+    max_bytes: u64,
+    reject_tty: bool,
+) -> std.bytes.Bytes needs { std.sys.Stdio } fails { bcore.TtyInputError, std.sys.IoError } {
+    if reject_tty && stdin_is_tty() {
+        fail bcore.TtyInputError {}
+    }
+    std.sys.Stdio.read_all_bytes(max_bytes)?
+}

@@ -1322,3 +1322,36 @@ test "regression: standard AR enforces member policies and thin/unverifiable/emp
     assert cur.field("compliant")?.as_bool()? == false
     assert cur.field("files")?.index(0)?.field("complete")?.as_bool()? == false
 }
+
+test "bbin M3 CLI contract: info alias, --version, --lines, --max-bytes, and CliErrorJson" {
+    let s_ok = default_elf_spec()
+    let b_ok = build_synthetic_elf64(s_ok)
+
+    let (rc_v, out_v, err_v) = run_memfs([], ["--version"])?
+    assert rc_v == 0 && err_v == "" && out_v.starts_with("bbin ${bcore.TOOLKIT_VERSION}")
+
+    let (rc_vj, out_vj, _) = run_memfs([], ["-V", "--json"])?
+    assert rc_vj == 0
+    let vcur = std.json.Cursor.new(out_vj)
+    assert vcur.field("name")?.as_str()? == "bbin"
+
+    let (rc_ve, out_ve, err_ve) = run_memfs([], ["--version=1", "--json"])?
+    assert rc_ve == 2 && err_ve == ""
+    assert std.json.Cursor.new(out_ve).field("code")?.as_str()? == "usage_error"
+
+    let (rc_info, out_info, _) = run_memfs([("ok.elf", b_ok.clone()), ("ok2.elf", b_ok.clone())], ["info", "ok.elf", "ok2.elf", "--lines", "1", "--json"])?
+    assert rc_info == 0
+    let icur = std.json.Cursor.new(out_info)
+    assert icur.field("truncated")?.as_bool()? == true
+    assert (try icur.field("files")?.index(1)).is_err()
+
+    let (rc_miss, out_miss, err_miss) = run_memfs([], ["info", "/missing.elf", "--json"])?
+    assert rc_miss == 2 && err_miss == ""
+    let mcur = std.json.Cursor.new(out_miss)
+    assert mcur.field("code")?.as_str()? == "io_not_found"
+    assert mcur.field("path")?.as_str()? == "/missing.elf"
+
+    let (rc_lim, out_lim, _) = run_memfs([("ok.elf", b_ok)], ["info", "ok.elf", "--max-bytes", "8", "--json"])?
+    assert rc_lim == 2
+    assert std.json.Cursor.new(out_lim).field("code")?.as_str()? == "io_limit"
+}

@@ -4,7 +4,7 @@ set -eu
 ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
 
-BLOOD_TOOLS_OPT3="blog bmap byq bgit bpdf bgguf bparq bmermaid bimg bdiff bbin benv barc"
+BLOOD_TOOLS_OPT3="blog bmap byq bgit bpdf bgguf bparq bmermaid bimg bdiff bbin benv barc bjsonl bpty bdeps bwatch busyblood"
 BLOOD_TOOLS_OPTS="bdoc bsql"
 ALL_TOOLS="$BLOOD_TOOLS_OPT3 $BLOOD_TOOLS_OPTS bxml"
 INSTALL=0

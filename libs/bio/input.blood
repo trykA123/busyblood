@@ -1,5 +1,5 @@
 /// Composed CLI input selector mapping explicit files, `-` stdin, or piped stdin with bounded caps.
-namespace binput
+namespace bio
 
 /// Opens an optional CLI file operand (`None` or `"-"` reads bounded stdin; any path maps/streams the file).
 pub fn open_input_map(
@@ -8,15 +8,15 @@ pub fn open_input_map(
 ) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio } fails { bcore.TtyInputError, std.sys.IoError } {
     match path_opt {
         .None => {
-            let bytes = bstdio.read_stdin_bounded(max_stdin_bytes, true)?
+            let bytes = read_stdin_bounded(max_stdin_bytes, true)?
             std.ReadMap.from_bytes(move bytes)
         },
         .Some(path) => {
             if path == "-" {
-                let bytes = bstdio.read_stdin_bounded(max_stdin_bytes, false)?
+                let bytes = read_stdin_bounded(max_stdin_bytes, false)?
                 std.ReadMap.from_bytes(move bytes)
             } else {
-                bfile.open_ro_map_or_stream(path, max_stdin_bytes)?
+                open_ro_map_or_stream(path, max_stdin_bytes)?
             }
         },
     }

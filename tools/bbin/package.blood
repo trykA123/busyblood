@@ -8,8 +8,7 @@ Package {
     deps: [
         Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
         Dep { name: "bjson", source: .Path { path: "../../libs/bjson" }, caps: [] }
-        Dep { name: "bstdio", source: .Path { path: "../../libs/bstdio" }, caps: [.Stdio] }
-        Dep { name: "bfile", source: .Path { path: "../../libs/bfile" }, caps: [.Fs] }
+        Dep { name: "bio", source: .Path { path: "../../libs/bio" }, caps: [.Fs, .Stdio] }
         Dep { name: "binfmt", source: .Blood, caps: [] }
     ]
     test_deps: [

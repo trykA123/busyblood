@@ -46,6 +46,33 @@ test "ErrorJson emits compact JSON with and without source coordinates" {
     assert cur.field("line")?.as_u64()? == 1
 }
 
+test "CliErrorJson encodes standard unified CLI errors and optional legacy/location fields" {
+    let s1 = encode_cli_error("io_not_found", "No such file or directory", .Some("/tmp/missing.txt"))
+    assert s1 == "{\"ok\":false,\"code\":\"io_not_found\",\"message\":\"No such file or directory\",\"path\":\"/tmp/missing.txt\"}\n"
+
+    let s2 = encode_cli_error("usage_error", "unknown flag", .None)
+    assert s2 == "{\"ok\":false,\"code\":\"usage_error\",\"message\":\"unknown flag\",\"path\":null}\n"
+
+    let full = CliErrorJson {
+        code: "parse_error",
+        message: "bad syntax",
+        path: .Some("diagram.mmd"),
+        line: .Some(7u32),
+        col: .Some(14u32),
+        legacy_error_field: true,
+    }
+    let s3 = encode_cli_error_full(full)
+    assert s3.ends_with("\n")
+    let cur = std.json.Cursor.new(s3)
+    assert !(cur.field("ok")?.as_bool()?)
+    assert cur.field("code")?.as_str()? == "parse_error"
+    assert cur.field("message")?.as_str()? == "bad syntax"
+    assert cur.field("path")?.as_str()? == "diagram.mmd"
+    assert cur.field("error")?.as_str()? == "bad syntax"
+    assert cur.field("line")?.as_u64()? == 7
+    assert cur.field("col")?.as_u64()? == 14
+}
+
 test "quote_bytes_lossy handles all 256 1-byte inputs as valid JSON" {
     let buf: [u8; 1] = [0u8]
     for v in 0..256u64 {

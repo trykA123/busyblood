@@ -1,0 +1,81 @@
+/// Shared output budget (`--lines`, `--max-bytes`, `--quiet`) and UTF-8-safe text capping (`caps: []`).
+namespace bcore
+
+/// Uniform CLI output budget options (`0` means unlimited for `lines` and `max_bytes`).
+@derive(Copy, Eq, Show)
+pub struct OutputBudget {
+    pub lines: u64 = 0,
+    pub max_bytes: u64 = 0,
+    pub quiet: bool = false,
+}
+
+/// Constructs a default unlimited `OutputBudget`.
+@cold
+pub fn OutputBudget.default() -> OutputBudget {
+    OutputBudget { lines: 0, max_bytes: 0, quiet: false }
+}
+
+/// Attempts to parse one shared budget flag (`--lines`, `--max-bytes`, `--quiet`) from `cur`.
+/// Returns `true` if `name` matched one of those flags, `false` otherwise.
+@cold
+pub fn OutputBudget.parse_flag(
+    mut b: OutputBudget,
+    mut cur: ArgCursor,
+    name: str,
+    move inline: Option<str>,
+) -> bool fails { FlagError } {
+    if name == "--lines" {
+        b.lines = cur.take_u64("--lines", move inline)?
+        return true
+    }
+    if name == "--max-bytes" {
+        b.max_bytes = cur.take_u64("--max-bytes", move inline)?
+        return true
+    }
+    if name == "--quiet" {
+        b.quiet = parse_bool_flag("--quiet", move inline)?
+        return true
+    }
+    false
+}
+
+/// Applies `b.lines` and `b.max_bytes` caps cleanly to `text`, returning `(bounded, truncated)`.
+@cold
+pub fn OutputBudget.apply_text(b: OutputBudget, text: str) -> (str, bool) {
+    apply_text_budget(text, b.lines, b.max_bytes)
+}
+
+/// Caps `text` to at most `lines` lines (`0` = unlimited) and `max_bytes` UTF-8 bytes
+/// (`0` = unlimited) without splitting a multi-byte UTF-8 scalar value.
+/// Returns `(bounded_text, truncated)`.
+@cold
+pub fn apply_text_budget(text: str, lines: u64, max_bytes: u64) -> (str, bool) {
+    let end = text.len()
+    let truncated = false
+
+    if lines > 0 {
+        let line_count: u64 = 0
+        for i in 0..text.len() {
+            if text.byte(i) == '\n' {
+                line_count += 1
+                if line_count == lines {
+                    if i + 1 < text.len() {
+                        end = i + 1
+                        truncated = true
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    if max_bytes > 0 && end > max_bytes {
+        end = text.floor_char_boundary(max_bytes)
+        truncated = true
+    }
+
+    if !truncated && end == text.len() {
+        return (text.clone(), false)
+    }
+    (text[0..end].clone(), truncated)
+}

@@ -1,0 +1,205 @@
+/// Unit tests for `libs/bio` (`caps: [.Fs, .Stdio]`).
+namespace bio
+
+test "open_ro_map maps regular and empty files and rejects directories" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/hello.txt", "abc123")?
+        std.sys.write_text("/empty.txt", "")?
+        std.sys.Fs.make_dir_all("/mydir")?
+
+        let m1 = open_ro_map("/hello.txt")?
+        defer bcore.close_read_map_quiet(move m1)
+        assert std.text.from_utf8_slice(m1.view_of())? == "abc123"
+
+        let m2 = open_ro_map("/empty.txt")?
+        defer bcore.close_read_map_quiet(move m2)
+        assert m2.view_of().is_empty()
+
+        let dir_is_dir = match try open_ro_map("/mydir") {
+            .Ok(m) => {
+                bcore.close_read_map_quiet(move m)
+                false
+            },
+            .Err(e) => e.kind is .IsDir,
+        }
+        assert dir_is_dir
+    }
+}
+
+test "open_ro_map_bounded and read_file_text_bounded read zero-size /proc/version and enforce caps" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/txt.txt", "hello utf8")?
+        std.sys.write_text("/empty.txt", "")?
+        std.sys.Fs.make_dir_all("/sub")?
+
+        assert read_file_text_bounded("/txt.txt", 1024)? == "hello utf8"
+        assert read_file_text_bounded("/empty.txt", 1024)? == ""
+
+        let hit_dir = try {
+            let _ = read_file_text_bounded("/sub", 1024)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .IsDir,
+            bcore.StreamLimitError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert hit_dir
+
+        let hit_cap = try {
+            let _ = read_file_text_bounded("/txt.txt", 4)?
+            false
+        } catch {
+            bcore.StreamLimitError { max_bytes } => max_bytes == 4,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert hit_cap
+    }
+
+    provide { std.sys.SystemFs } {
+        if std.sys.Fs.exists("/proc/version")? {
+            let m1 = open_ro_map("/proc/version")?
+            defer bcore.close_read_map_quiet(move m1)
+            assert !m1.view_of().is_empty()
+
+            let m2 = open_ro_map_bounded("/proc/version", 65_536)?
+            defer bcore.close_read_map_quiet(move m2)
+            assert m2.view_of().len() == m1.view_of().len()
+
+            let txt = read_file_text_bounded("/proc/version", 65_536)?
+            assert !txt.is_empty()
+            assert txt.len() == m1.view_of().len()
+        }
+
+        if std.sys.Fs.exists("/dev/zero")? {
+            let hit_limit = try {
+                let m = open_ro_map_bounded("/dev/zero", 1024)?
+                bcore.close_read_map_quiet(move m)
+                false
+            } catch {
+                bcore.StreamLimitError { max_bytes } => max_bytes == 1024,
+                std.sys.IoError { .. } => false,
+            }
+            assert hit_limit
+        }
+    }
+}
+
+test "write_stdout succeeds, handles BrokenPipe silently, and reports real errors" {
+    provide { std.sys.Stdio.Capture } {
+        assert write_stdout("demo", "hello\n") == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "hello\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+
+    provide { std.sys.Stdio.BrokenPipe } {
+        assert write_stdout("demo", "ignored\n") == 0u8
+        let raw: [u8] = "bytes"
+        assert write_stdout_bytes("demo", raw) == 0u8
+    }
+
+    provide { std.sys.Stdio.Full } {
+        assert write_stdout("demo", "fail") == 1u8
+    }
+}
+
+test "fail_usage and emit_cli_error format text and JSON errors cleanly" {
+    provide { std.sys.Stdio.Capture } {
+        let rc = fail_usage("demo", "bad arg")
+        assert rc == 2u8
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("demo: bad arg")
+        assert err.contains("Run 'demo --help' for usage.")
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        let rc_json = emit_cli_error("demo", true, "io_not_found", "No such file or directory", .Some("/tmp/nope"), 1u8)
+        assert rc_json == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "{\"ok\":false,\"code\":\"io_not_found\",\"message\":\"No such file or directory\",\"path\":\"/tmp/nope\"}\n"
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        let full = bjson.CliErrorJson {
+            code: "parse_error",
+            message: "bad token",
+            path: .Some("in.mmd"),
+            line: .Some(3u32),
+            col: .Some(9u32),
+            legacy_error_field: true,
+        }
+        let rc_full = emit_cli_error_full("demo", true, full, 2u8)
+        assert rc_full == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let cur = std.json.Cursor.new(out)
+        assert !(cur.field("ok")?.as_bool()?)
+        assert cur.field("code")?.as_str()? == "parse_error"
+        assert cur.field("error")?.as_str()? == "bad token"
+        assert cur.field("line")?.as_u64()? == 3
+        assert cur.field("col")?.as_u64()? == 9
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        let rc_txt = emit_cli_error("demo", false, "usage_error", "unknown option --foo", .None, 2u8)
+        assert rc_txt == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("demo: unknown option --foo")
+        assert err.contains("Run 'demo --help' for usage.")
+    }
+}
+
+test "read_stdin_bounded rejects interactive TTY when requested and reads piped stdin" {
+    provide { btest.TtyStdio } {
+        assert stdin_is_tty()
+        let got_tty = try {
+            let _ = read_stdin_bounded(1024, true)?
+            false
+        } catch {
+            bcore.TtyInputError {} => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert got_tty
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(false)
+        std.sys.Stdio.Capture.feed_text("piped-payload")
+        let bytes = read_stdin_bounded(1024, true)?
+        assert std.text.from_utf8_slice(bytes.view_of())? == "piped-payload"
+    }
+}
+
+test "open_input_map handles regular files, piped stdin, dash stdin, and rejects TTY stdin" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/sample.txt", "file-data")?
+
+        let m_file = open_input_map(.Some("/sample.txt"), 1024)?
+        defer bcore.close_read_map_quiet(move m_file)
+        assert std.text.from_utf8_slice(m_file.view_of())? == "file-data"
+
+        std.sys.Stdio.Capture.set_tty(true)
+        let got_tty = try {
+            let m_tty = open_input_map(.None, 1024)?
+            bcore.close_read_map_quiet(move m_tty)
+            false
+        } catch {
+            bcore.TtyInputError {} => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert got_tty
+
+        std.sys.Stdio.Capture.set_tty(false)
+        std.sys.Stdio.Capture.feed_text("piped-data")
+        let m_pipe = open_input_map(.None, 1024)?
+        defer bcore.close_read_map_quiet(move m_pipe)
+        assert std.text.from_utf8_slice(m_pipe.view_of())? == "piped-data"
+
+        std.sys.Stdio.Capture.feed_text("dash-data")
+        let m_dash = open_input_map(.Some("-"), 1024)?
+        defer bcore.close_read_map_quiet(move m_dash)
+        assert std.text.from_utf8_slice(m_dash.view_of())? == "dash-data"
+    }
+}

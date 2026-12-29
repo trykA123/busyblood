@@ -306,3 +306,56 @@ test "bpdf handles FlateDecode streams, corrupt and 0-byte PDFs, >240B UTF-8 sni
     assert exact.len() == 1
     assert exact[0].page == 4
 }
+
+test "bpdf M3 CLI contract: inspect alias, --version, --lines, --max-bytes array trimming, and CliErrorJson" {
+    let multi = build_fixture_pdf([
+        "Alpha needle one",
+        "Beta needle two",
+        "Gamma needle three",
+    ])
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        std.sys.Fs.write("multi.pdf", multi)?
+
+        assert run_args(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("bpdf ${bcore.TOOLKIT_VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_args(["-V", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("name")?.as_str()? == "bpdf"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_args(["--version=bad", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "usage_error"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_args(["inspect", "multi.pdf", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("pages")?.as_u64()? == 3
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_args(["text", "multi.pdf", "--lines", "1", "--json"]) == 0
+        let tcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert tcur.field("truncated")?.as_bool()? == true
+        assert (try tcur.field("pages")?.index(1)).is_err()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // grep --json top-level array trims cleanly to fit --max-bytes, and fails closed on tiny --max-bytes
+        assert run_args(["grep", "needle", "multi.pdf", "--max-bytes", "85", "--json"]) == 0
+        let gout = std.sys.Stdio.Capture.stdout_text()?
+        assert gout.len() <= 85
+        let gcur = std.json.Cursor.new(gout)
+        assert gcur.index(0)?.field("page")?.as_u64()? == 1
+        assert (try gcur.index(1)).is_err()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_args(["grep", "needle", "multi.pdf", "--max-bytes", "2", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_args(["info", "/missing.pdf", "--json"]) == 1
+        let ecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert ecur.field("code")?.as_str()? == "io_not_found"
+        assert ecur.field("path")?.as_str()? == "/missing.pdf"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}

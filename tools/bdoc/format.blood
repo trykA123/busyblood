@@ -143,29 +143,45 @@ priv fn push_str_array(mut out: std.bytes.Bytes, items: [str]) {
     w_b(mut out, ']')
 }
 
-/// Formats `bdoc toc` output as compact JSON.
+/// Formats `bdoc toc` output as compact JSON, with optional `max_items` cap (`0` = unlimited) and `truncated` field.
 @inline(never)
-pub fn format_toc_json(source: str, headings: [Heading], max_level: u64) -> std.bytes.Bytes {
+pub fn format_toc_json_budget(
+    source: str,
+    headings: [Heading],
+    max_level: u64,
+    max_items: u64,
+    emit_truncated: bool,
+) -> (std.bytes.Bytes, u64, bool) {
     let out = std.bytes.Bytes.new()
-    let kept: u64 = 0
+    let total_kept: u64 = 0
     for i in 0..headings.len {
         if headings[i].level <= max_level {
-            kept += 1
+            total_kept += 1
         }
     }
+    let kept = if max_items > 0 && max_items < total_kept { max_items } else { total_kept }
+    let truncated = kept < total_kept
     w_b(mut out, '{')
     kv_str(mut out, "source", source, true)
+    if emit_truncated || truncated {
+        kv_bool(mut out, "truncated", truncated, false)
+    }
     kv_u64(mut out, "heading_count", kept, false)
     key_only(mut out, "headings", false)
     w_b(mut out, '[')
     let first = true
+    let emitted: u64 = 0
     for i in 0..headings.len {
         let h = headings[i]
         if h.level > max_level {
             continue
         }
+        if emitted >= kept {
+            break
+        }
         if !first { w_b(mut out, ',') }
         first = false
+        emitted += 1
         w_b(mut out, '{')
         kv_u64(mut out, "level", h.level, true)
         kv_str(mut out, "title", h.title, false)
@@ -177,6 +193,13 @@ pub fn format_toc_json(source: str, headings: [Heading], max_level: u64) -> std.
         w_b(mut out, '}')
     }
     w_s(mut out, "]}\n")
+    (out, kept, truncated)
+}
+
+/// Formats `bdoc toc` output as compact JSON.
+@inline(never)
+pub fn format_toc_json(source: str, headings: [Heading], max_level: u64) -> std.bytes.Bytes {
+    let (out, _, _) = format_toc_json_budget(source, headings, max_level, 0, false)
     out
 }
 
@@ -212,19 +235,23 @@ pub fn format_toc_text(headings: [Heading], max_level: u64) -> std.bytes.Bytes {
     out
 }
 
-/// Formats `bdoc slice --json` output with exact byte-faithful `content`.
+/// Formats `bdoc slice --json` output with exact byte-faithful `content` and optional `truncated` field.
 @inline(never)
-pub fn format_slice_json(
+priv fn format_slice_json_budget(
     source: str,
     h: Heading,
     end_line: u64,
     end_byte: u64,
     no_children: bool,
     content_bytes: [u8],
+    emit_truncated: bool,
 ) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     w_b(mut out, '{')
     kv_str(mut out, "source", source, true)
+    if emit_truncated {
+        kv_bool(mut out, "truncated", false, false)
+    }
     kv_u64(mut out, "level", h.level, false)
     kv_str(mut out, "title", h.title, false)
     kv_str(mut out, "slug", h.slug, false)
@@ -239,12 +266,28 @@ pub fn format_slice_json(
     out
 }
 
-/// Formats `bdoc tables --json` output (`headers`, `alignments`, `rows`).
+/// Formats `bdoc slice --json` output with exact byte-faithful `content`.
 @inline(never)
-pub fn format_tables_json(source: str, tables: [Table], indices: [u64]) -> std.bytes.Bytes {
+pub fn format_slice_json(
+    source: str,
+    h: Heading,
+    end_line: u64,
+    end_byte: u64,
+    no_children: bool,
+    content_bytes: [u8],
+) -> std.bytes.Bytes {
+    format_slice_json_budget(source, h, end_line, end_byte, no_children, content_bytes, false)
+}
+
+/// Formats `bdoc tables --json` output (`headers`, `alignments`, `rows`), with optional `truncated`.
+@inline(never)
+priv fn format_tables_json_budget(source: str, tables: [Table], indices: [u64], emit_truncated: bool, truncated: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     w_b(mut out, '{')
     kv_str(mut out, "source", source, true)
+    if emit_truncated {
+        kv_bool(mut out, "truncated", truncated, false)
+    }
     kv_u64(mut out, "table_count", indices.len, false)
     key_only(mut out, "tables", false)
     w_b(mut out, '[')
@@ -270,6 +313,12 @@ pub fn format_tables_json(source: str, tables: [Table], indices: [u64]) -> std.b
     }
     w_s(mut out, "]}\n")
     out
+}
+
+/// Formats `bdoc tables --json` output (`headers`, `alignments`, `rows`).
+@inline(never)
+pub fn format_tables_json(source: str, tables: [Table], indices: [u64]) -> std.bytes.Bytes {
+    format_tables_json_budget(source, tables, indices, false, false)
 }
 
 @inline(never)
@@ -307,9 +356,9 @@ pub fn format_tables_text(tables: [Table], indices: [u64]) -> std.bytes.Bytes {
     out
 }
 
-/// Formats `bdoc check --json` output.
+/// Formats `bdoc check --json` output with optional `truncated` flag.
 @inline(never)
-pub fn format_check_json(results: [FileCheckResult]) -> std.bytes.Bytes {
+priv fn format_check_json_budget(results: [FileCheckResult], emit_truncated: bool, truncated: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     let all_ok = true
     let total_local: u64 = 0
@@ -328,6 +377,9 @@ pub fn format_check_json(results: [FileCheckResult]) -> std.bytes.Bytes {
     }
     w_b(mut out, '{')
     kv_bool(mut out, "ok", all_ok, true)
+    if emit_truncated {
+        kv_bool(mut out, "truncated", truncated, false)
+    }
     kv_u64(mut out, "files_checked", results.len, false)
     kv_u64(mut out, "total_links", total_local + total_ext, false)
     kv_u64(mut out, "local_links", total_local, false)
@@ -365,6 +417,12 @@ pub fn format_check_json(results: [FileCheckResult]) -> std.bytes.Bytes {
     }
     w_s(mut out, "]}\n")
     out
+}
+
+/// Formats `bdoc check --json` output.
+@inline(never)
+pub fn format_check_json(results: [FileCheckResult]) -> std.bytes.Bytes {
+    format_check_json_budget(results, false, false)
 }
 
 /// Formats `bdoc check` output as concise human-readable text.

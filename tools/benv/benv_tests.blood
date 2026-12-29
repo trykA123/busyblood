@@ -130,7 +130,7 @@ test "benv check validates clean and problematic .env and .toml files" {
 test "benv diff detects missing, extra, empty, placeholder, and shape_mismatch drift" {
     provide { std.sys.MemFs() } {
         write_mem_file("base.env.example", "PORT=8080\nDEBUG=true\nAPI_KEY=CHANGEME\nDB_URL=postgres://user:pass@localhost:5432/app\nREQUIRED_KEY=100\n")?
-        write_mem_file("ok.env", "PORT=9000\nDEBUG=false\nAPI_KEY=real_opaque_token_xyz\nDB_URL=postgres://svc@example.com:5432/prod\nREQUIRED_KEY=250\n")?
+        write_mem_file("ok.env", "PORT=9000\nDEBUG=false\nAPI_KEY=real_opaque_token_xyz\nDB_URL=postgres://svc@localhost:5432/prod\nREQUIRED_KEY=250\n")?
         let (rc0, out0, _) = run_captured(["diff", "ok.env", "base.env.example", "--json"])
         assert rc0 == 0u8
         let j0 = std.json.Value.parse(out0)?
@@ -226,7 +226,7 @@ test "benv 25-case Canary Torture Suite guarantees zero secret leak across all m
         // 10. Postgres URL with embedded userinfo credentials
         write_mem_file("c10.env", "DATABASE_URL=postgres://admin:$CANARY@db:5432/app\n")?
         // 11. HTTPS URL with userinfo, secret host, and secret query parameter
-        write_mem_file("c11.env", "WEBHOOK=https://svc:$CANARY@example.invalid/hook?tok=$CANARY\n")?
+        write_mem_file("c11.env", "WEBHOOK=https://svc:$CANARY@hook-local/hook?tok=$CANARY\n")?
         // 12. Adversarial fake scheme containing canary
         write_mem_file("c12.env", "CUSTOM_URL=$CANARY://db:5432/app\n")?
         // 13. Malformed dotenv line missing '='
@@ -290,7 +290,7 @@ test "benv 25-case Canary Torture Suite guarantees zero secret leak across all m
         let (_, out11, err11) = run_captured(["check", "c11.env", "--json"])
         assert_zero_canary("c11", out11, err11)
         assert out11.contains("\"url_scheme\":\"https\"")
-        assert !out11.contains("example.invalid")
+        assert !out11.contains("hook-local")
         assert !out11.contains("tok=")
 
         // Diff & multi-file layers torture (case 25 + valid TOML/dotenv mix + broken files).
@@ -361,5 +361,126 @@ test "benv P1 regression: non-reflecting CLI/IO diagnostics and sanitized quoted
         let (rc_ql, out_ql, err_ql) = run_captured(["layers", "quoted_a.toml", "quoted_b.toml", "--json"])
         assert rc_ql == 0u8
         assert_zero_canary("quoted toml layers", out_ql, err_ql)
+    }
+}
+
+test "benv m2: version flags, default top-20 cap, --only-issues, --all, CliErrorJson, AuditParseFail" {
+    provide { std.sys.MemFs() } {
+        let (v1, vo1, ve1) = run_captured(["--version"])
+        assert v1 == 0u8 && ve1.is_empty() && vo1.contains("benv ${bcore.TOOLKIT_VERSION}")
+
+        let (v2, vo2, ve2) = run_captured(["-V", "--json"])
+        assert v2 == 0u8 && ve2.is_empty()
+        let vc = std.json.Cursor.new(vo2)
+        assert vc.field("name")?.as_str()? == "benv"
+        assert vc.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+
+        let (v3, vo3, ve3) = run_captured(["--version=1", "--json"])
+        assert v3 == 2u8 && ve3.is_empty()
+        assert std.json.Cursor.new(vo3).field("code")?.as_str()? == "usage_error"
+
+        // Build 30-key .env with 2 issues (API_KEY placeholder, DB_URL userinfo) and 28 clean keys
+        let big = std.text.Builder.new()
+        for i in 0u64..28u64 {
+            big.push_str("KEY_${i}=val_${i}\n")
+        }
+        big.push_str("API_KEY=CHANGEME\nDB_URL=postgres://svc:$CANARY@localhost:5432/app\n")
+        write_mem_file("big.env", big.to_str())?
+
+        // Default check --json caps to 20 entries, puts issues first, sets truncated: true
+        let (rc_def, out_def, err_def) = run_captured(["check", "big.env", "--json"])
+        assert rc_def == 1u8 && err_def.is_empty()
+        assert_zero_canary("big.env default", out_def, err_def)
+        let cur_def = std.json.Value.parse(out_def)?
+        assert cur_def.get_view("total_keys") is .Some(tkd) && tkd.as_u64() == .Some(30)
+        assert cur_def.get_view("shown_entries") is .Some(sed) && sed.as_u64() == .Some(20)
+        assert cur_def.get_view("truncated") is .Some(trd) && trd.as_bool() == .Some(true)
+        let cur_d = std.json.Cursor.new(out_def)
+        let entries_def = cur_d.field("files")?.index(0)?.field("entries")?
+        assert entries_def.index(0)?.field("key")?.as_str()? == "API_KEY"
+        assert entries_def.index(1)?.field("key")?.as_str()? == "DB_URL"
+        assert entries_def.index(19)?.field("key")?.as_str()? == "KEY_17"
+        let has_20 = try { let _ = entries_def.index(20)?; true } catch { std.json.Bad { .. } => false }
+        assert !has_20
+
+        // --only-issues emits only the 2 issue entries
+        let (rc_oi, out_oi, _) = run_captured(["check", "big.env", "--only-issues", "--json"])
+        assert rc_oi == 1u8
+        let cur_oi = std.json.Value.parse(out_oi)?
+        assert cur_oi.get_view("shown_entries") is .Some(seoi) && seoi.as_u64() == .Some(2)
+        assert cur_oi.get_view("truncated") is .Some(troi) && troi.as_bool() == .Some(true)
+        let oi_entries = std.json.Cursor.new(out_oi).field("files")?.index(0)?.field("entries")?
+        assert oi_entries.index(1)?.field("key")?.as_str()? == "DB_URL"
+        let oi_has_2 = try { let _ = oi_entries.index(2)?; true } catch { std.json.Bad { .. } => false }
+        assert !oi_has_2
+
+        // --all emits all 30 entries and truncated: false
+        let (rc_all, out_all, _) = run_captured(["check", "big.env", "--all", "--json"])
+        assert rc_all == 1u8
+        let cur_all = std.json.Cursor.new(out_all)
+        assert cur_all.field("shown_entries")?.as_u64()? == 30
+        assert cur_all.field("truncated")?.as_bool()? == false
+
+        // Missing secret-bearing URL path in --json emits CliErrorJson with code io_not_found and zero leak
+        let (rc_miss, out_miss, err_miss) = run_captured(["check", "https://user:$CANARY@localhost/p?a=1", "--json"])
+        assert rc_miss == 2u8 && err_miss.is_empty()
+        assert_zero_canary("missing url json", out_miss, err_miss)
+        let cm = std.json.Cursor.new(out_miss)
+        assert !(cm.field("ok")?.as_bool()?) && cm.field("code")?.as_str()? == "io_not_found"
+        assert cm.field("path")?.as_str()? == "input #1"
+
+        // AuditParseFail in diff --json includes code: parse_error, message, path, and parse_errors
+        write_mem_file("bad.env", "NOT_AN_ASSIGNMENT_$CANARY\n")?
+        write_mem_file("ok.env", "A=1\n")?
+        let (rc_pf, out_pf, err_pf) = run_captured(["diff", "bad.env", "ok.env", "--json"])
+        assert rc_pf == 2u8 && err_pf.is_empty()
+        assert_zero_canary("parse fail json", out_pf, err_pf)
+        let cp = std.json.Value.parse(out_pf)?
+        assert cp.get_view("ok") is .Some(okp) && okp.as_bool() == .Some(false)
+        assert cp.get_view("code") is .Some(cdp) && cdp.as_str() == .Some("parse_error")
+        assert cp.get_view("path") is .Some(ptp) && ptp.as_str() == .Some("bad.env")
+        assert cp.get_view("parse_errors") is .Some(pep) && pep.len() >= 1
+
+        // --max-bytes too small fails closed with exit 2 and io_limit
+        let (rc_lim, out_lim, err_lim) = run_captured(["check", "big.env", "--json", "--max-bytes", "20"])
+        assert rc_lim == 2u8 && err_lim.is_empty()
+        assert std.json.Cursor.new(out_lim).field("code")?.as_str()? == "io_limit"
+
+        // --version --json=<bad> fails rc=2 and never echoes canary
+        let (rc_vb, out_vb, err_vb) = run_captured(["--version", "--json=$CANARY"])
+        assert rc_vb == 2u8
+        assert_zero_canary("version bad json", out_vb, err_vb)
+
+        // benv diff --json enforces --lines and --max-bytes with truncated:true
+        write_mem_file("diff_t.env", "A=1\nE1=1\nE2=2\nE3=3\n")?
+        write_mem_file("diff_tpl.env", "A=1\n")?
+        let (rc_dl, out_dl, err_dl) = run_captured(["diff", "diff_t.env", "diff_tpl.env", "--json", "--lines", "1"])
+        assert rc_dl == 1u8 && err_dl.is_empty()
+        let v_dl = std.json.Value.parse(out_dl)?
+        assert v_dl.get_view("in_sync") is .Some(iv) && iv.as_bool() == .Some(false)
+        assert v_dl.get_view("truncated") is .Some(tv) && tv.as_bool() == .Some(true)
+        assert v_dl.get_view("extra_keys") is .Some(ev) && ev.len() == 1
+
+        // Mid-size --max-bytes trims extra_keys cleanly to fit inside budget
+        let (rc_dfull, out_dfull, _) = run_captured(["diff", "diff_t.env", "diff_tpl.env", "--json"])
+        assert rc_dfull == 1u8
+        let mid_cap = out_dfull.len() - 10
+        let (rc_dm, out_dm, err_dm) = run_captured(["diff", "diff_t.env", "diff_tpl.env", "--json", "--max-bytes", "${mid_cap}"])
+        assert rc_dm == 1u8 && err_dm.is_empty() && out_dm.len() <= mid_cap
+        let v_dm = std.json.Value.parse(out_dm)?
+        assert v_dm.get_view("truncated") is .Some(tv2) && tv2.as_bool() == .Some(true)
+        assert v_dm.get_view("extra_keys") is .Some(ev2) && ev2.len() < 3
+
+        let (rc_dlim, out_dlim, err_dlim) = run_captured(["diff", "diff_t.env", "diff_tpl.env", "--json", "--max-bytes", "20"])
+        assert rc_dlim == 2u8 && err_dlim.is_empty()
+        assert std.json.Cursor.new(out_dlim).field("code")?.as_str()? == "io_limit"
+
+        // benv check --json --max-bytes fits maximal entries without dropping all entries unnecessarily
+        let mid_chk = out_def.len() - 20
+        let (rc_cm, out_cm, err_cm) = run_captured(["check", "big.env", "--json", "--max-bytes", "${mid_chk}"])
+        assert rc_cm == 1u8 && err_cm.is_empty() && out_cm.len() <= mid_chk
+        let v_cm = std.json.Value.parse(out_cm)?
+        assert v_cm.get_view("truncated") is .Some(tcm) && tcm.as_bool() == .Some(true)
+        assert v_cm.get_view("shown_entries") is .Some(scm) && (scm.as_u64() ?? 0) > 0
     }
 }

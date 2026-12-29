@@ -255,7 +255,7 @@ priv fn field_key_eq(f: std.json.Field, want: str) -> bool {
 }
 
 /// Record a malformed or unrecognized line without dropping valid records elsewhere in the stream.
-@inline(never)
+@cold
 priv fn record_malformed(mut acc: DiagAccum, line_no: u64, reason: str, raw_line: [u8]) {
     acc.malformed_lines += 1
     if acc.malformed_samples.len() < MAX_MALFORMED_SAMPLES {
@@ -589,7 +589,7 @@ priv struct CargoSpanParsed {
 }
 
 /// Walk a Cargo `expansion` object chain to locate the outermost macro call site (`macro!@file:line:col`).
-@inline(never)
+@cold
 priv fn parse_cargo_expansion(exp_cur: std.json.Cursor, depth: u64) -> (str, str, u64, u64, u64) fails { std.json.Bad } {
     if depth >= MAX_EXPANSION_DEPTH {
         return ("", "", 0, 0, 0)
@@ -1923,7 +1923,7 @@ pub fn diagnostics_bytes(
 }
 
 /// Render `blog diagnostics` in compact agent-friendly text format.
-@inline(never)
+@cold
 pub fn format_diag_text(report: DiagReport) -> str {
     let b = std.text.Builder.new()
     b_str(mut b, "format=")
@@ -1996,7 +1996,7 @@ pub fn format_diag_text(report: DiagReport) -> str {
 }
 
 /// Render `blog diagnostics --json` as compact RFC 8259 JSON via `std.json.Writer`.
-@inline(never)
+@cold
 pub fn format_diag_json(report: DiagReport) -> str {
     let w = std.json.Writer.new()
     w.begin_object()

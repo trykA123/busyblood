@@ -1,0 +1,170 @@
+/// Unit and CLI integration tests for `bdeps`.
+namespace bdeps
+
+priv fn sample_cargo_lock() -> str {
+    "version = 3\n\n"
+        .concat("[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"web\", \"util 1.0.0\"]\n\n")
+        .concat("[[package]]\nname = \"web\"\nversion = \"1.0.0\"\ndependencies = [\"http\", \"util 2.0.0\"]\n\n")
+        .concat("[[package]]\nname = \"http\"\nversion = \"0.5.0\"\ndependencies = [\"tls\"]\n\n")
+        .concat("[[package]]\nname = \"tls\"\nversion = \"0.2.0\"\ndependencies = [\"util 1.0.0\"]\n\n")
+        .concat("[[package]]\nname = \"util\"\nversion = \"1.0.0\"\n\n")
+        .concat("[[package]]\nname = \"util\"\nversion = \"2.0.0\"\n\n")
+        .concat("[[package]]\nname = \"util\"\nversion = \"1.10.0-alpha.1\"\n")
+}
+
+test "Cargo.lock why, impact, dups SemVer ordering, and Mermaid generation" {
+    let dg = parse_lockfile("Cargo.lock", sample_cargo_lock(), .Auto)?
+    assert dg.format == "cargo"
+
+    let sum = analyze_summary(dg)
+    assert sum.packages == 7
+    assert sum.unique_names == 5
+    assert sum.duplicate_names == 1
+    assert !sum.cyclic
+
+    // Shortest path from app -> tls is app -> web -> http -> tls (3 hops)
+    let why = match analyze_why(dg, "app", "tls", true) {
+        .Ok(r) => r,
+        .Err(m) => { assert false; return () },
+    }
+    assert why.found && why.hops == 3
+    assert why.path.len() == 4
+    assert why.path[0] == "app@0.1.0" && why.path[3] == "tls@0.2.0"
+    assert why.mermaid is .Some(_)
+    if why.mermaid is .Some(mm) {
+        assert mm.starts_with("flowchart LR\n") && mm.contains("-->")
+    }
+
+    // Impact of util@1.0.0: direct = app, tls; transitive = http, web
+    let imp = match analyze_impact(mut dg, "util@1.0.0", true) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return () },
+    }
+    assert imp.direct_dependents == 2
+    assert imp.transitive_dependents == 2
+    assert imp.affected_count == 4
+
+    // SemVer ordering: 1.0.0 < 1.10.0-alpha.1 < 2.0.0
+    let dups = analyze_dups(dg)
+    assert dups.duplicate_packages == 1
+    assert dups.groups[0].name == "util"
+    assert dups.groups[0].versions.len() == 3
+    assert dups.groups[0].versions[0] == "1.0.0"
+    assert dups.groups[0].versions[1] == "1.10.0-alpha.1"
+    assert dups.groups[0].versions[2] == "2.0.0"
+}
+
+test "Blood package.lock parser and Tarjan SCC cycle detection" {
+    let lock = "Lock {\n  deps: [\n"
+        .concat("    LockedDep { name: \"alpha\", version: \"0.1.0\", deps: [\"beta\"] }\n")
+        .concat("    LockedDep { name: \"beta\", version: \"0.1.0\", deps: [\"gamma\"] }\n")
+        .concat("    LockedDep { name: \"gamma\", version: \"0.1.0\", deps: [\"alpha\"] }\n")
+        .concat("    LockedDep { name: \"leaf\", version: \"0.2.0\" }\n")
+        .concat("  ]\n}\n")
+    let dg = parse_lockfile("package.lock", lock, .Auto)?
+    assert dg.format == "blood"
+    let cyc = analyze_cycles(dg)
+    assert cyc.cyclic && cyc.cycle_count == 1
+    assert cyc.cycles[0].len() == 3
+    assert cyc.cycles[0][0] == "alpha@0.1.0"
+}
+
+test "npm package-lock.json v3 nested node_modules resolution and dups" {
+    let npm = "{\"name\":\"demo\",\"version\":\"1.0.0\",\"lockfileVersion\":3,\"packages\":{"
+        .concat("\"\":{\"name\":\"demo\",\"version\":\"1.0.0\",\"dependencies\":{\"a\":\"^1.0.0\"}},")
+        .concat("\"node_modules/a\":{\"version\":\"1.0.0\",\"dependencies\":{\"shared\":\"^2.0.0\"}},")
+        .concat("\"node_modules/shared\":{\"version\":\"1.0.0\"},")
+        .concat("\"node_modules/a/node_modules/shared\":{\"version\":\"2.0.0\"}")
+        .concat("}}")
+    let dg = parse_lockfile("package-lock.json", npm, .Auto)?
+    assert dg.format == "npm"
+    let why = match analyze_why(dg, "demo", "shared@2.0.0", false) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return () },
+    }
+    assert why.found && why.hops == 2
+    assert why.path[1] == "a@1.0.0" && why.path[2] == "shared@2.0.0"
+    let dups = analyze_dups(dg)
+    assert dups.duplicate_packages == 1 && dups.groups[0].name == "shared"
+}
+
+test "npm v3 keeps distinct node_modules installations of identical name@version isolated" {
+    let npm = "{\"name\":\"app\",\"version\":\"1.0.0\",\"lockfileVersion\":3,\"packages\":{"
+        .concat("\"\":{\"name\":\"app\",\"version\":\"1.0.0\",\"dependencies\":{\"a\":\"1\",\"b\":\"1\"}},")
+        .concat("\"node_modules/a\":{\"version\":\"1.0.0\",\"dependencies\":{\"shared\":\"1\"}},")
+        .concat("\"node_modules/b\":{\"version\":\"1.0.0\",\"dependencies\":{\"shared\":\"1\"}},")
+        .concat("\"node_modules/a/node_modules/shared\":{\"version\":\"1.0.0\",\"dependencies\":{\"leaf\":\"1\"}},")
+        .concat("\"node_modules/b/node_modules/shared\":{\"version\":\"1.0.0\",\"dependencies\":{\"leaf\":\"2\"}},")
+        .concat("\"node_modules/a/node_modules/leaf\":{\"version\":\"1.0.0\"},")
+        .concat("\"node_modules/b/node_modules/leaf\":{\"version\":\"2.0.0\"}")
+        .concat("}}")
+    let dg = parse_lockfile("package-lock.json", npm, .Npm)?
+
+    // 1. why b -> leaf@2.0.0 finds b@1.0.0 -> shared@1.0.0 -> leaf@2.0.0
+    let w_b2 = match analyze_why(dg, "b", "leaf@2.0.0", false) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return () },
+    }
+    assert w_b2.found && w_b2.hops == 2 && w_b2.path.len() == 3
+    assert w_b2.path[0] == "b@1.0.0" && w_b2.path[1] == "shared@1.0.0" && w_b2.path[2] == "leaf@2.0.0"
+
+    // 2. why b -> leaf@1.0.0 MUST be false (no cross-branch leakage through shared@1.0.0)
+    let w_b1 = match analyze_why(dg, "b", "leaf@1.0.0", false) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return () },
+    }
+    assert !w_b1.found && w_b1.path.is_empty()
+
+    // 3. impact leaf@2.0.0 includes b and shared (and app), NOT a
+    let imp2 = match analyze_impact(mut dg, "leaf@2.0.0", false) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return () },
+    }
+    let names2: Vec<str> = []
+    for nd in imp2.affected { names2.push(nd.name.clone()) }
+    assert names2.contains("b") && names2.contains("shared") && !names2.contains("a")
+
+    // 4. impact leaf@1.0.0 includes a and shared (and app), NOT b
+    let imp1 = match analyze_impact(mut dg, "leaf@1.0.0", false) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return () },
+    }
+    let names1: Vec<str> = []
+    for nd in imp1.affected { names1.push(nd.name.clone()) }
+    assert names1.contains("a") && names1.contains("shared") && !names1.contains("b")
+}
+
+test "CLI contract: info/inspect aliases, malformed lockfile CliErrorJson, version, and budgets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let td = std.r#test.TempDir.with_prefix("bdeps-test-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cargo_p = std.path.join(td.path(), "Cargo.lock")
+        std.sys.write_text(cargo_p, sample_cargo_lock())?
+
+        assert run_cli(["info", cargo_p.clone(), "--json"]) == 0
+        let c1 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert c1.field("packages")?.as_u64()? == 7
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["inspect", cargo_p.clone(), "--lines", "2", "--json"]) == 0
+        let c2 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert c2.field("shown_hubs")?.as_u64()? == 2
+        assert c2.field("truncated")?.as_bool()?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Malformed lockfile -> CliErrorJson parse_error
+        let bad_p = std.path.join(td.path(), "bad.lock")
+        std.sys.write_text(bad_p, "<<< not a lockfile >>>")?
+        assert run_cli(["summary", bad_p, "--format", "cargo", "--json"]) == 1
+        let ecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !ecur.field("ok")?.as_bool()? && ecur.field("code")?.as_str()? == "parse_error"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --version --json
+        assert run_cli(["--version", "--json"]) == 0
+        let vcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vcur.field("name")?.as_str()? == "bdeps"
+        assert vcur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+    }
+}

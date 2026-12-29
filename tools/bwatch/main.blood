@@ -1,0 +1,174 @@
+/// CLI entry point for `bwatch`: bounded one-shot filesystem waiter.
+namespace bwatch
+
+priv struct CliConfig {
+    priv help: bool,
+    priv watch_cfg: Option<WatchConfig>,
+    priv as_json: bool,
+    priv budget: bcore.OutputBudget,
+}
+
+@cold
+priv fn help_text() -> str {
+    "bwatch - bounded one-shot filesystem waiter with debounce coalescing and gitignore support\n\n"
+        .concat("USAGE:\n")
+        .concat("  bwatch [--once] [--timeout MS] [--debounce MS] [--ignore GLOB]... [--no-gitignore] [--json] <PATH...>\n\n")
+        .concat("OPTIONS:\n")
+        .concat("  --once            Exit after first coalesced event batch (default: true)\n")
+        .concat("  --timeout MS      Wait timeout in ms (default: 5000, range: 1..300000)\n")
+        .concat("  --debounce MS     Coalesce window in ms (default: 50, range: 0..60000)\n")
+        .concat("  --ignore GLOB     Ignore pattern in gitignore syntax (repeatable)\n")
+        .concat("  --no-gitignore    Disable loading .gitignore and .ignore files\n")
+        .concat("  --json            Emit compact JSON output\n")
+        .concat("  --lines N         Cap output lines (0 = unlimited)\n")
+        .concat("  --max-bytes N     Cap output bytes (0 = unlimited)\n")
+        .concat("  --quiet           Suppress non-error notices\n")
+        .concat("  -V, --version     Print version information\n")
+        .concat("  -h, --help        Show this help message\n")
+}
+
+priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
+    if args.is_empty() {
+        fail bcore.FlagError { msg: "missing target <PATH...>" }
+    }
+    let cur = bcore.ArgCursor.new(args)
+    let once = true
+    let timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+    let debounce_ms: u64 = DEFAULT_DEBOUNCE_MS
+    let ignores: Vec<str> = []
+    let no_gitignore = false
+    let targets: Vec<str> = []
+    let as_json = false
+    let budget = bcore.OutputBudget.default()
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline)?
+                    return CliConfig { help: true, watch_cfg: .None, as_json: false, budget: bcore.OutputBudget.default() }
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline)?
+                } else if name == "--once" {
+                    once = bcore.parse_bool_flag("--once", move inline)?
+                } else if name == "--no-gitignore" {
+                    no_gitignore = bcore.parse_bool_flag("--no-gitignore", move inline)?
+                } else if name == "--timeout" {
+                    timeout_ms = cur.take_u64("--timeout", move inline)?
+                } else if name == "--debounce" {
+                    debounce_ms = cur.take_u64("--debounce", move inline)?
+                } else if name == "--ignore" {
+                    ignores.push(cur.take_value("--ignore", move inline)?)
+                } else if budget.parse_flag(mut cur, name, inline.clone())? {
+                    ()
+                } else {
+                    fail bcore.FlagError { msg: "unknown option '$name'" }
+                }
+            },
+            .Pos { value, .. } => {
+                targets.push(move value)
+            },
+        }
+    }
+
+    if !once {
+        fail bcore.FlagError { msg: "bwatch is bounded one-shot only (--once=false is not supported)" }
+    }
+    if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+        fail bcore.FlagError { msg: "--timeout must be between 1 and $MAX_TIMEOUT_MS ms" }
+    }
+    if debounce_ms > MAX_DEBOUNCE_MS {
+        fail bcore.FlagError { msg: "--debounce must be <= $MAX_DEBOUNCE_MS ms" }
+    }
+    if targets.is_empty() {
+        fail bcore.FlagError { msg: "missing target <PATH...>" }
+    }
+    CliConfig {
+        help: false,
+        watch_cfg: .Some(WatchConfig {
+            targets,
+            once,
+            timeout_ms,
+            debounce_ms,
+            ignores,
+            no_gitignore,
+        }),
+        as_json,
+        budget,
+    }
+}
+
+priv fn compute_exit_code(r: WatchReport) -> u8 {
+    if r.overflow {
+        return 1u8
+    }
+    if !r.events.is_empty() {
+        return 0u8
+    }
+    if r.timed_out {
+        return 124u8
+    }
+    1u8
+}
+
+/// Executes `bwatch` with explicit arguments (excluding argv[0]).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bwatch", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bwatch", bcore.format_version_output("bwatch", bcore.TOOLKIT_VERSION, vjson))
+    }
+
+    let cfg = parse_args(args) catch {
+        e => return bio.emit_cli_error("bwatch", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if cfg.help {
+        return bio.write_stdout("bwatch", help_text())
+    }
+    let .Some(wcfg) = cfg.watch_cfg else {
+        return bio.emit_cli_error("bwatch", cfg.as_json, "usage_error", "missing watch configuration", .None, 2u8)
+    }
+
+    let report = run_watch(wcfg) catch {
+        we => match we {
+            .TargetNotFound { path, msg } => return bio.emit_cli_error(
+                "bwatch", cfg.as_json, "io_not_found", msg, .Some(path), 2u8,
+            ),
+            .TargetIo { kind, path, msg } => return bio.emit_cli_error(
+                "bwatch", cfg.as_json, bcore.io_error_code(kind), msg, .Some(path), 1u8,
+            ),
+            .WatchFailed { path, msg } => return bio.emit_cli_error(
+                "bwatch", cfg.as_json, "watch_error", msg, path, 1u8,
+            ),
+        },
+    }
+
+    let exit_code = compute_exit_code(report)
+    if cfg.as_json {
+        match format_watch_json(report, cfg.budget) {
+            .Ok(s) => {
+                let wr = bio.write_stdout("bwatch", s)
+                if wr != 0u8 { return wr }
+                return exit_code
+            },
+            .Err(msg) => return bio.emit_cli_error("bwatch", true, "io_limit", msg, .None, 2u8),
+        }
+    }
+    let (bounded, _) = cfg.budget.apply_text(format_watch_text(report))
+    let wr = bio.write_stdout("bwatch", bounded)
+    if wr != 0u8 { return wr }
+    if report.overflow && !cfg.budget.quiet {
+        std.sys.Stdio.eprintln("bwatch: watch queue overflow (rescan required)")
+    } else if report.timed_out && !cfg.budget.quiet {
+        std.sys.Stdio.eprintln("bwatch: timed out with 0 events")
+    }
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc } {
+        run_cli(std.os.args())
+    }
+}

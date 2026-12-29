@@ -2,6 +2,7 @@
 // Each validator returns "" on success or a failure reason. `bsql_snap` is cross-checked field by
 // field against the system `sqlite3` CLI (header, ordered columns, indexes, sample row values).
 import { spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -72,7 +73,7 @@ export function verifySelfCheck(id: string, outText: string, j: any, outBytes: B
       return "";
     }
     case "byq_services":
-      if (j.ok !== true || j.complete !== true || j.total_services !== 202 || j.matched_services !== 202) return "byq_services count mismatch";
+      if (j.ok !== true || j.complete !== false || j.total_services !== 202 || j.matched_services !== 202 || j.shown_services !== 20 || j.truncated !== true || !Array.isArray(j.services) || j.services.length !== 20) return "byq_services count/cap mismatch";
       if (outText.includes("COMPOSE_BENCH_CANARY_")) return "byq_services secret leak";
       return "";
     case "bbin_inspect": {
@@ -81,7 +82,7 @@ export function verifySelfCheck(id: string, outText: string, j: any, outBytes: B
       return "";
     }
     case "benv_check":
-      if (j.ok !== true || j.total_keys !== 200 || !Array.isArray(j.files?.[0]?.entries) || j.files[0].entries.length !== 200) return "benv_check schema mismatch";
+      if (j.ok !== true || j.total_keys !== 200 || j.shown_entries !== 20 || j.truncated !== true || !Array.isArray(j.files?.[0]?.entries) || j.files[0].entries.length !== 20 || j.files[0].truncated !== true) return "benv_check schema/cap mismatch";
       if (outText.includes("opaque_bench_token_")) return "benv_check secret value leak";
       return "";
     case "bdoc_toc":
@@ -96,4 +97,84 @@ export function verifySelfCheck(id: string, outText: string, j: any, outBytes: B
     default:
       return `no semantic self_check validator registered for ${id}`;
   }
+}
+
+function runCliSelfCheck(): void {
+  let binDir = "bin";
+  let corpusDir = "/tmp/busyblood-bench";
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--bin-dir" && i + 1 < argv.length) binDir = argv[++i];
+    else if (argv[i] === "--corpus-dir" && i + 1 < argv.length) corpusDir = argv[++i];
+  }
+  const tmpDir = join(corpusDir, "selfcheck-tmp");
+  mkdirSync(tmpDir, { recursive: true });
+  const svgOut = join(tmpDir, "out.png");
+  const cases: Array<{ id: string; bin: string; args: string[]; outFile?: string }> = [
+    { id: "blog_diagnostics", bin: "blog", args: ["diagnostics", join(corpusDir, "cargo-diag.ndjson"), "--top", "20", "--json"] },
+    { id: "bmap_focus", bin: "bmap", args: [join(corpusDir, "bmap-repo"), "--focus", "process_", "--json"] },
+    { id: "bimg_svg_convert", bin: "bimg", args: ["convert", join(corpusDir, "sample.svg"), "-o", svgOut, "-w", "256", "--json"], outFile: svgOut },
+    { id: "byq_services", bin: "byq", args: ["services", join(corpusDir, "compose-services.yml"), "--json"] },
+    { id: "bbin_inspect", bin: "bbin", args: ["inspect", join(binDir, "bdiff"), "--json"] },
+    { id: "benv_check", bin: "benv", args: ["check", join(corpusDir, "sample.env"), "--json"] },
+    { id: "bdoc_toc", bin: "bdoc", args: ["toc", join(corpusDir, "sample-doc.md"), "--json"] },
+    { id: "barc_inspect", bin: "barc", args: ["inspect", join(corpusDir, "sample.tar.gz"), "--json"] },
+    { id: "bsql_snap", bin: "bsql", args: ["snap", join(corpusDir, "bench.db"), "--sample", "3", "--max-cell", "120", "--json"] },
+  ];
+
+  let failed = 0;
+  for (const c of cases) {
+    if (c.outFile) rmSync(c.outFile, { force: true });
+    const r = spawnSync(join(binDir, c.bin), c.args, { maxBuffer: 64 * 1024 * 1024 });
+    const outText = (r.stdout ?? Buffer.alloc(0)).toString("utf8");
+    let errMsg = "";
+    if (r.error || r.status !== 0) {
+      errMsg = `nonzero exit status=${r.status ?? "err"}`;
+    } else {
+      try {
+        const j = JSON.parse(outText);
+        const outBytes = c.outFile ? readFileSync(c.outFile) : null;
+        errMsg = verifySelfCheck(c.id, outText, j, outBytes, corpusDir);
+      } catch (e) {
+        errMsg = `invalid JSON: ${e}`;
+      }
+    }
+    if (errMsg) {
+      console.error(`FAIL ${c.id}: ${errMsg}`);
+      failed++;
+    } else {
+      console.log(`PASS ${c.id}`);
+    }
+  }
+
+  // --all recall checks for default-capped commands
+  const byqAll = spawnSync(join(binDir, "byq"), ["services", join(corpusDir, "compose-services.yml"), "--all", "--json"], { maxBuffer: 64 * 1024 * 1024 });
+  let byqAllOk = false;
+  if (!byqAll.error && byqAll.status === 0) {
+    try {
+      const j = JSON.parse((byqAll.stdout ?? Buffer.alloc(0)).toString("utf8"));
+      byqAllOk = j.total_services === 202 && j.shown_services === 202 && j.truncated === false && j.complete === true && Array.isArray(j.services) && j.services.length === 202;
+    } catch { byqAllOk = false; }
+  }
+  if (!byqAllOk) { console.error("FAIL byq_services_all: expected 202/202 untruncated services"); failed++; }
+  else console.log("PASS byq_services_all");
+
+  const benvAll = spawnSync(join(binDir, "benv"), ["check", join(corpusDir, "sample.env"), "--all", "--json"], { maxBuffer: 64 * 1024 * 1024 });
+  let benvAllOk = false;
+  if (!benvAll.error && benvAll.status === 0) {
+    try {
+      const s = (benvAll.stdout ?? Buffer.alloc(0)).toString("utf8");
+      const j = JSON.parse(s);
+      benvAllOk = j.ok === true && j.total_keys === 200 && j.shown_entries === 200 && j.truncated === false && j.files?.[0]?.entries?.length === 200 && !s.includes("opaque_bench_token_");
+    } catch { benvAllOk = false; }
+  }
+  if (!benvAllOk) { console.error("FAIL benv_check_all: expected 200/200 untruncated entries with zero leaks"); failed++; }
+  else console.log("PASS benv_check_all");
+
+  rmSync(tmpDir, { recursive: true, force: true });
+  if (failed > 0) process.exit(1);
+}
+
+if (import.meta.main) {
+  runCliSelfCheck();
 }

@@ -24,24 +24,31 @@ pub struct CliArgs {
     pub new_path: str
     pub context: u64
     pub stat_only: bool
+    pub porcelain: bool
     pub json: bool
     pub no_color: bool
     pub force_color: bool
+    pub budget: bcore.OutputBudget
 }
 
 /// Builds usage help text for `bdiff`.
 pub fn usage_text() -> str {
     let s: str = "bdiff - fast structured diff, stat, and patch analyzer for AI agents\n\n"
     s.push("Usage:\n")
-    s.push("  bdiff [diff] <OLD> <NEW> [--context N] [--stat] [--json] [--no-color]\n")
-    s.push("  bdiff stat <OLD> <NEW> [--context N] [--json]\n")
-    s.push("  bdiff check <OLD> <NEW>\n\n")
+    s.push("  bdiff [diff] <OLD> <NEW> [--context N] [--stat] [--porcelain] [--json] [--no-color]\n")
+    s.push("  bdiff stat <OLD> <NEW> [--context N] [--porcelain] [--json]\n")
+    s.push("  bdiff check <OLD> <NEW> [--json]\n\n")
     s.push("Options:\n")
     s.push("  --context N, -U N   Context lines around changes (default: 3)\n")
-    s.push("  --stat              Emit compact addition/deletion/hunk summary\n")
+    s.push("  --stat              Emit tab-separated stat line (added, removed, hunks, old, new)\n")
+    s.push("  --porcelain         Emit tab-separated stat line (added, removed, hunks, old, new)\n")
     s.push("  --json              Emit deterministic structured JSON\n")
+    s.push("  --lines N           Cap output lines/hunks (`0` = unlimited)\n")
+    s.push("  --max-bytes N       Cap output bytes (`0` = unlimited)\n")
+    s.push("  --quiet             Suppress non-error informational warnings\n")
     s.push("  --no-color          Disable ANSI color output\n")
     s.push("  --color             Force ANSI color output\n")
+    s.push("  -V, --version       Print version information\n")
     s.push("  --                  End of options; treat remaining args as file paths\n")
     s.push("  -h, --help          Show this help message\n\n")
     s.push("Exit codes:\n")
@@ -64,10 +71,12 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
     let cmd: Subcmd = .Diff
     let cmd_explicit = false
     let context: u64 = DEFAULT_CONTEXT
-    let stat_only = false
+    let stat_flag = false
+    let porcelain_flag = false
     let json = false
     let no_color = false
     let force_color = false
+    let budget = bcore.OutputBudget.default()
     let help = false
     let positionals: Vec<str> = []
 
@@ -78,9 +87,13 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
                     bcore.reject_flag_value(name, inline)?
                     help = true
                 } else if name == "--stat" {
-                    stat_only = bcore.parse_bool_flag("--stat", move inline)?
+                    stat_flag = bcore.parse_bool_flag("--stat", move inline)?
+                } else if name == "--porcelain" {
+                    porcelain_flag = bcore.parse_bool_flag("--porcelain", move inline)?
                 } else if name == "--json" {
                     json = bcore.parse_bool_flag("--json", move inline)?
+                } else if budget.parse_flag(mut cur, name, inline.clone())? {
+                    ()
                 } else if name == "--no-color" {
                     let v = bcore.parse_bool_flag("--no-color", move inline)?
                     no_color = v
@@ -115,6 +128,8 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
         }
     }
 
+    let stat_only = (cmd is .Stat) || stat_flag || porcelain_flag
+    let porcelain = stat_flag || porcelain_flag
     if help || cmd is .Help {
         return CliArgs {
             cmd: .Help,
@@ -122,9 +137,11 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
             new_path: "",
             context,
             stat_only,
+            porcelain,
             json,
             no_color,
             force_color,
+            budget,
         }
     }
     if positionals.len() < 2 {
@@ -133,18 +150,17 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
     if positionals.len() > 2 {
         fail bcore.FlagError { msg: "unexpected extra argument '${positionals[2]}'" }
     }
-    if cmd is .Stat {
-        stat_only = true
-    }
     CliArgs {
         cmd,
         old_path: positionals[0].clone(),
         new_path: positionals[1].clone(),
         context,
         stat_only,
+        porcelain,
         json,
         no_color,
         force_color,
+        budget,
     }
 }
 
@@ -157,75 +173,90 @@ pub fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
     }
 }
 
-/// Maps an already-opened `fd` via `bfile.map_opened_fd_bounded`, formatting limit/IO errors cleanly.
-priv fn map_opened_fd(fd: std.os.Fd, st: std.sys.Stat, path: str, max_stream_bytes: u64) -> Result<std.ReadMap, str> needs { std.sys.Fs } {
+priv struct OpenErr {
+    priv code: str,
+    priv msg: str,
+    priv path: str,
+}
+
+/// Maps an already-opened `fd` via `bio.map_opened_fd_bounded`, formatting limit/IO errors cleanly.
+priv fn map_opened_fd_typed(fd: std.os.Fd, st: std.sys.Stat, path: str, max_stream_bytes: u64) -> std.ReadMap needs { std.sys.Fs } fails { OpenErr } {
+    bio.map_opened_fd_bounded(fd, st, path, max_stream_bytes) catch {
+        bcore.StreamLimitError { max_bytes } => fail OpenErr {
+            code: "io_limit",
+            msg: "${path}: stream exceeds maximum allowed size (${max_bytes} bytes)",
+            path: path.clone(),
+        },
+        e => fail OpenErr {
+            code: bcore.io_error_code(e.kind),
+            msg: bcore.format_io_error_with_path(e, path),
+            path: path.clone(),
+        },
+    }
+}
+
+/// Maps `path` read-only via `bio.open_ro_map_bounded` (handles zero-size pseudo-files and non-regular streams).
+priv fn open_file_map_with_limit(path: str, max_stream_bytes: u64) -> Result<std.ReadMap, str> needs { std.sys.Fs } {
     try {
-        .Ok(bfile.map_opened_fd_bounded(fd, st, path, max_stream_bytes)?)
+        .Ok(bio.open_ro_map_bounded(path, max_stream_bytes)?)
     } catch {
         bcore.StreamLimitError { max_bytes } => .Err("${path}: stream exceeds maximum allowed size (${max_bytes} bytes)"),
         e => .Err(bcore.format_io_error_with_path(e, path)),
     }
 }
 
-/// Maps `path` read-only via `bfile.open_ro_map_bounded` (handles zero-size pseudo-files and non-regular streams).
-pub fn open_file_map_with_limit(path: str, max_stream_bytes: u64) -> Result<std.ReadMap, str> needs { std.sys.Fs } {
-    try {
-        .Ok(bfile.open_ro_map_bounded(path, max_stream_bytes)?)
-    } catch {
-        bcore.StreamLimitError { max_bytes } => .Err("${path}: stream exceeds maximum allowed size (${max_bytes} bytes)"),
-        e => .Err(bcore.format_io_error_with_path(e, path)),
+priv fn open_file_map_typed(path: str, max_stream_bytes: u64) -> std.ReadMap needs { std.sys.Fs } fails { OpenErr } {
+    bio.open_ro_map_bounded(path, max_stream_bytes) catch {
+        bcore.StreamLimitError { max_bytes } => fail OpenErr {
+            code: "io_limit",
+            msg: "${path}: stream exceeds maximum allowed size (${max_bytes} bytes)",
+            path: path.clone(),
+        },
+        e => fail OpenErr {
+            code: bcore.io_error_code(e.kind),
+            msg: bcore.format_io_error_with_path(e, path),
+            path: path.clone(),
+        },
     }
 }
 
 /// Fast metadata-first check with bounded stream/pseudo-file cap: returns `0` if identical, `1` if different, `2` on I/O or limit error.
-pub fn run_check_with_limit(old_path: str, new_path: str, max_stream_bytes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let old_fd = try {
-        std.sys.Fs.open(old_path, .Read)?
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("bdiff: ${bcore.format_io_error_with_path(e, old_path)}")
-            return 2u8
-        },
+priv fn run_check_with_limit(old_path: str, new_path: str, max_stream_bytes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_check_inner(old_path, new_path, max_stream_bytes, false, bcore.OutputBudget.default())
+}
+
+priv fn run_check_inner(
+    old_path: str,
+    new_path: str,
+    max_stream_bytes: u64,
+    json_mode: bool,
+    budget: bcore.OutputBudget,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let old_fd = std.sys.Fs.open(old_path, .Read) catch {
+        e => return bio.emit_cli_error("bdiff", json_mode, bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, old_path), .Some(old_path.clone()), 2u8),
     }
     defer std.sys.Fs.close_quiet(move old_fd)
-    let old_st = try {
-        std.sys.Fs.stat_fd(old_fd)?
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("bdiff: ${bcore.format_io_error_with_path(e, old_path)}")
-            return 2u8
-        },
+    let old_st = std.sys.Fs.stat_fd(old_fd) catch {
+        e => return bio.emit_cli_error("bdiff", json_mode, bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, old_path), .Some(old_path.clone()), 2u8),
     }
     if old_st.kind == .Dir {
-        std.sys.Stdio.eprintln("bdiff: ${old_path}: is a directory")
-        return 2u8
+        return bio.emit_cli_error("bdiff", json_mode, "io_is_dir", "${old_path}: is a directory", .Some(old_path.clone()), 2u8)
     }
 
-    let new_fd = try {
-        std.sys.Fs.open(new_path, .Read)?
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("bdiff: ${bcore.format_io_error_with_path(e, new_path)}")
-            return 2u8
-        },
+    let new_fd = std.sys.Fs.open(new_path, .Read) catch {
+        e => return bio.emit_cli_error("bdiff", json_mode, bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, new_path), .Some(new_path.clone()), 2u8),
     }
     defer std.sys.Fs.close_quiet(move new_fd)
-    let new_st = try {
-        std.sys.Fs.stat_fd(new_fd)?
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("bdiff: ${bcore.format_io_error_with_path(e, new_path)}")
-            return 2u8
-        },
+    let new_st = std.sys.Fs.stat_fd(new_fd) catch {
+        e => return bio.emit_cli_error("bdiff", json_mode, bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, new_path), .Some(new_path.clone()), 2u8),
     }
     if new_st.kind == .Dir {
-        std.sys.Stdio.eprintln("bdiff: ${new_path}: is a directory")
-        return 2u8
+        return bio.emit_cli_error("bdiff", json_mode, "io_is_dir", "${new_path}: is a directory", .Some(new_path.clone()), 2u8)
     }
 
     // Only short-circuit by metadata when BOTH files are non-empty regular files;
     // zero-size regular files may be readable pseudo-files (such as /proc/version).
-    if old_st.kind == .File && new_st.kind == .File && old_st.len > 0 && new_st.len > 0 {
+    if !json_mode && old_st.kind == .File && new_st.kind == .File && old_st.len > 0 && new_st.len > 0 {
         if old_st.inode != 0 && old_st.file_id() == new_st.file_id() {
             return 0u8
         }
@@ -234,82 +265,130 @@ pub fn run_check_with_limit(old_path: str, new_path: str, max_stream_bytes: u64)
         }
     }
 
-    let old_map = match map_opened_fd(old_fd, old_st, old_path, max_stream_bytes) {
-        .Ok(m) => move m,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("bdiff: ${msg}")
-            return 2u8
-        },
+    let old_map = map_opened_fd_typed(old_fd, old_st, old_path, max_stream_bytes) catch {
+        OpenErr { code, msg, path } => return bio.emit_cli_error("bdiff", json_mode, code, msg, .Some(path), 2u8),
     }
     defer bcore.close_read_map_quiet(move old_map)
 
-    let new_map = match map_opened_fd(new_fd, new_st, new_path, max_stream_bytes) {
-        .Ok(m) => move m,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("bdiff: ${msg}")
-            return 2u8
-        },
+    let new_map = map_opened_fd_typed(new_fd, new_st, new_path, max_stream_bytes) catch {
+        OpenErr { code, msg, path } => return bio.emit_cli_error("bdiff", json_mode, code, msg, .Some(path), 2u8),
     }
     defer bcore.close_read_map_quiet(move new_map)
 
-    if bytes_identical(old_map.view_of(), new_map.view_of()) { 0u8 } else { 1u8 }
+    let same = bytes_identical(old_map.view_of(), new_map.view_of())
+    if json_mode {
+        let summary = compute_summary(old_map.view_of(), new_map.view_of(), DEFAULT_CONTEXT)
+        let emit_trunc = budget.lines > 0 || budget.max_bytes > 0
+        let out = format_stat_json_budget(old_path, new_path, summary, emit_trunc, false)
+        if budget.max_bytes > 0 && out.len() > budget.max_bytes {
+            return bio.emit_cli_error("bdiff", true, "io_limit", "JSON output exceeds --max-bytes (${budget.max_bytes} bytes)", .None, 2u8)
+        }
+        let wrc = bio.write_stdout_bytes("bdiff", out.view_of())
+        if wrc != 0u8 { return 2u8 }
+    }
+    if same { 0u8 } else { 1u8 }
 }
 
-/// Fast metadata-first check: returns `0` if identical, `1` if different, `2` on I/O error.
-priv fn run_check(old_path: str, new_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    run_check_with_limit(old_path, new_path, MAX_STREAM_BYTES)
+/// Applies `--lines` and `--max-bytes` cleanly to text/raw byte output.
+@cold
+priv fn apply_raw_text_budget(raw: [u8], lines: u64, max_bytes: u64) -> std.bytes.Bytes {
+    if lines == 0 && max_bytes == 0 {
+        let out = std.bytes.Bytes.with_capacity(raw.len)
+        out.push_bytes(raw)
+        return out
+    }
+    match (try std.text.from_utf8_slice(raw)) {
+        .Ok(s) => {
+            let (bounded, _) = bcore.apply_text_budget(s, lines, max_bytes)
+            let b: [u8] = bounded
+            let out = std.bytes.Bytes.with_capacity(b.len)
+            out.push_bytes(b)
+            out
+        },
+        .Err(_) => {
+            let end = raw.len
+            if lines > 0 {
+                let lc: u64 = 0
+                for i in 0..raw.len {
+                    if raw[i] == '\n' {
+                        lc += 1
+                        if lc == lines {
+                            if i + 1 < raw.len { end = i + 1 }
+                            break
+                        }
+                    }
+                }
+            }
+            if max_bytes > 0 && end > max_bytes { end = max_bytes }
+            let out = std.bytes.Bytes.with_capacity(end)
+            out.push_bytes(raw[0..end])
+            out
+        },
+    }
 }
 
 /// Executes `bdiff` with the provided arguments.
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let parsed = match parse_args(args) {
-        .Ok(c) => c,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln(msg)
-            return 2u8
-        },
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bdiff", json_hint, "usage_error", e.msg, .None, 2u8),
     }
-    if parsed.cmd is .Help {
-        return bstdio.write_stdout("bdiff", usage_text())
-    }
-    if parsed.cmd is .Check {
-        return run_check(parsed.old_path, parsed.new_path)
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bdiff", bcore.format_version_output("bdiff", bcore.TOOLKIT_VERSION, vjson))
     }
 
-    let old_map = match open_file_map_with_limit(parsed.old_path, MAX_STREAM_BYTES) {
-        .Ok(m) => move m,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("bdiff: ${msg}")
-            return 1u8
-        },
+    let parsed = parse_args_inner(args) catch {
+        e => return bio.emit_cli_error("bdiff", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if parsed.cmd is .Help {
+        return bio.write_stdout("bdiff", usage_text())
+    }
+    if parsed.cmd is .Check {
+        return run_check_inner(parsed.old_path, parsed.new_path, MAX_STREAM_BYTES, parsed.json, parsed.budget)
+    }
+
+    let old_map = open_file_map_typed(parsed.old_path, MAX_STREAM_BYTES) catch {
+        OpenErr { code, msg, path } => return bio.emit_cli_error("bdiff", parsed.json, code, msg, .Some(path), 1u8),
     }
     defer bcore.close_read_map_quiet(move old_map)
 
-    let new_map = match open_file_map_with_limit(parsed.new_path, MAX_STREAM_BYTES) {
-        .Ok(m) => move m,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("bdiff: ${msg}")
-            return 1u8
-        },
+    let new_map = open_file_map_typed(parsed.new_path, MAX_STREAM_BYTES) catch {
+        OpenErr { code, msg, path } => return bio.emit_cli_error("bdiff", parsed.json, code, msg, .Some(path), 1u8),
     }
     defer bcore.close_read_map_quiet(move new_map)
 
     let a = old_map.view_of()
     let b = new_map.view_of()
+    let budget_active = parsed.budget.lines > 0 || parsed.budget.max_bytes > 0
 
     if parsed.stat_only {
         let summary = compute_summary(a, b, parsed.context)
-        let out = if parsed.json {
-            format_stat_json(parsed.old_path, parsed.new_path, summary)
+        if parsed.json {
+            let out = format_stat_json_budget(parsed.old_path, parsed.new_path, summary, budget_active, false)
+            if parsed.budget.max_bytes > 0 && out.len() > parsed.budget.max_bytes {
+                return bio.emit_cli_error("bdiff", true, "io_limit", "JSON output exceeds --max-bytes (${parsed.budget.max_bytes} bytes)", .None, 2u8)
+            }
+            return bio.write_stdout_bytes("bdiff", out.view_of())
+        }
+        let raw_out = if parsed.porcelain {
+            format_stat_porcelain(parsed.old_path, parsed.new_path, summary)
         } else {
             format_stat_text(parsed.old_path, parsed.new_path, summary)
         }
-        return bstdio.write_stdout_bytes("bdiff", out.view_of())
+        let out = apply_raw_text_budget(raw_out.view_of(), parsed.budget.lines, parsed.budget.max_bytes)
+        return bio.write_stdout_bytes("bdiff", out.view_of())
     }
 
     if parsed.json {
-        let out = format_diff_json(a, b, parsed.old_path, parsed.new_path, parsed.context)
-        return bstdio.write_stdout_bytes("bdiff", out.view_of())
+        let out = format_diff_json_budget(
+            a, b, parsed.old_path, parsed.new_path, parsed.context,
+            parsed.budget.lines, parsed.budget.max_bytes,
+        ) catch {
+            bcore.StreamLimitError { max_bytes } => {
+                return bio.emit_cli_error("bdiff", true, "io_limit", "JSON output exceeds --max-bytes (${max_bytes} bytes)", .None, 2u8)
+            },
+        }
+        return bio.write_stdout_bytes("bdiff", out.view_of())
     }
 
     let use_color = if parsed.no_color {
@@ -319,8 +398,9 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     } else {
         std.sys.Stdio.is_tty(1)
     }
-    let out = format_diff_text(a, b, parsed.old_path, parsed.new_path, parsed.context, use_color)
-    bstdio.write_stdout_bytes("bdiff", out.view_of())
+    let raw_out = format_diff_text(a, b, parsed.old_path, parsed.new_path, parsed.context, use_color)
+    let out = apply_raw_text_budget(raw_out.view_of(), parsed.budget.lines, parsed.budget.max_bytes)
+    bio.write_stdout_bytes("bdiff", out.view_of())
 }
 
 pub fn main() -> u8 {

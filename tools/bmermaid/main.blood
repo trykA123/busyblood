@@ -5,9 +5,9 @@ priv const USAGE: str = """
 bmermaid - native Mermaid diagram to static SVG renderer and linter
 
 Usage:
-  bmermaid [render] [FILE|-] [-o OUT.svg] [--theme light|dark] [--bare] [--include-svg] [--json]
-  bmermaid check [FILE|-] [--theme light|dark] [--json]
-  bmermaid extract-md FILE.md --out-dir DIR [--theme light|dark] [--check-only] [--json]
+  bmermaid [render] [FILE|-] [-o OUT.svg] [--theme light|dark] [--bare] [--include-svg] [--deterministic] [--json]
+  bmermaid check [FILE|-] [--theme light|dark] [--deterministic] [--json]
+  bmermaid extract-md FILE.md --out-dir DIR [--theme light|dark] [--check-only] [--deterministic] [--json]
 
 Subcommands:
   render       Parse, lay out, and render Mermaid diagram to SVG 1.1 (default)
@@ -15,14 +15,19 @@ Subcommands:
   extract-md   Extract and validate/render fenced ```mermaid blocks from Markdown
 
 Options:
-  -o, --out PATH       Output SVG path (for render) or directory (for extract-md)
-  --out-dir DIR        Output directory for extract-md (writes diagram-01.svg, ...)
-  --theme light|dark   Theme palette (default: light)
-  --bare               Emit bare <svg> fragment without background rect
-  --include-svg        Include raw svg string in render --json output
-  --check-only         Validate extracted Markdown blocks without writing SVG files
-  --json               Emit machine-readable JSON output
-  -h, --help           Show this help message
+  -o, --out PATH              Output SVG path (for render) or directory (for extract-md)
+  --out-dir DIR               Output directory for extract-md (writes diagram-01.svg, ...)
+  --theme light|dark          Theme palette (default: light)
+  --bare                      Emit bare <svg> fragment without background rect
+  --include-svg               Include raw svg string in render --json output
+  --check-only                Validate extracted Markdown blocks without writing SVG files
+  --deterministic[=true|false] Strip dir prefixes from input/file and omit/strip output dir paths in JSON
+  --json                      Emit machine-readable JSON output
+  --lines N                   Cap output lines/items (`0` = unlimited)
+  --max-bytes N               Cap output bytes (`0` = unlimited)
+  --quiet                     Suppress non-error informational warnings
+  -V, --version               Print version information
+  -h, --help                  Show this help message
 """
 
 @derive(Copy, Eq)
@@ -40,30 +45,51 @@ priv struct SubcmdOpts {
     priv bare: bool,
     priv include_svg: bool,
     priv check_only: bool,
+    priv deterministic: bool,
     priv json_mode: bool,
+    priv budget: bcore.OutputBudget,
+}
+
+priv struct ReadErr {
+    priv code: str,
+    priv msg: str,
+    priv path: Option<str>,
 }
 
 priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
-    bstdio.write_stdout("bmermaid", text) == 0u8
+    bio.write_stdout("bmermaid", text) == 0u8
+}
+
+priv fn emit_cli_err(
+    json_mode: bool,
+    code: str,
+    message: str,
+    path_opt: Option<str>,
+    line: Option<u32>,
+    col: Option<u32>,
+    exit_code: u8,
+) -> u8 needs { std.sys.Stdio } {
+    bio.emit_cli_error_full(
+        "bmermaid",
+        json_mode,
+        bjson.CliErrorJson {
+            code: code.clone(),
+            message: message.clone(),
+            path: path_opt.clone(),
+            line,
+            col,
+            legacy_error_field: true,
+        },
+        exit_code,
+    )
 }
 
 priv fn emit_error(json_mode: bool, message: str, line: Option<u32>, col: Option<u32>) -> u8 needs { std.sys.Stdio } {
-    if json_mode {
-        let _ = write_stdout(error_json(message, line, col))
-    } else {
-        std.sys.Stdio.eprintln("error: ${message}")
-    }
-    1
+    emit_cli_err(json_mode, "parse_error", message, .None, line, col, 1u8)
 }
 
 priv fn emit_usage_error(json_mode: bool, message: str) -> u8 needs { std.sys.Stdio } {
-    if json_mode {
-        let _ = write_stdout(error_json(message, .None, .None))
-    } else {
-        std.sys.Stdio.eprintln("error: ${message}")
-        std.sys.Stdio.eprintln("run 'bmermaid --help' for usage")
-    }
-    2
+    emit_cli_err(json_mode, "usage_error", message, .None, .None, .None, 2u8)
 }
 
 priv fn parse_subcmd_opts(mode: Mode, args: Vec<str>, start: u64) -> SubcmdOpts fails { bcore.UsageError } {
@@ -74,7 +100,9 @@ priv fn parse_subcmd_opts(mode: Mode, args: Vec<str>, start: u64) -> SubcmdOpts 
     let bare = false
     let include_svg = false
     let check_only = false
+    let deterministic = false
     let json_mode = false
+    let budget = bcore.OutputBudget.default()
 
     while cur.next() is .Some(item) {
         match item {
@@ -89,10 +117,16 @@ priv fn parse_subcmd_opts(mode: Mode, args: Vec<str>, start: u64) -> SubcmdOpts 
                         bare: false,
                         include_svg: false,
                         check_only: false,
+                        deterministic: false,
                         json_mode: false,
+                        budget: bcore.OutputBudget.default(),
                     }
                 } else if name == "--json" {
                     json_mode = bcore.parse_bool_flag("--json", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--deterministic" {
+                    deterministic = bcore.parse_bool_flag("--deterministic", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if budget.parse_flag(mut cur, name, inline.clone()) catch { e => fail bcore.UsageError { msg: e.msg } } {
+                    ()
                 } else if name == "--theme" || name == "-t" {
                     let val = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
                     let .Some(parsed) = Theme.from_str(val) else {
@@ -133,83 +167,134 @@ priv fn parse_subcmd_opts(mode: Mode, args: Vec<str>, start: u64) -> SubcmdOpts 
         bare,
         include_svg,
         check_only,
+        deterministic,
         json_mode,
+        budget,
     }
 }
 
-priv fn read_input_text(path: Option<str>, max_bytes: u64) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn read_input_text(path: Option<str>, max_bytes: u64, deterministic: bool) -> (str, str) needs { std.sys.Fs, std.sys.Stdio } fails { ReadErr } {
     let label = match path {
         .None => "<stdin>",
         .Some(p) => if p == "-" { "<stdin>" } else { p.clone() },
     }
-    let rmap = try {
-        binput.open_input_map(path, max_bytes)?
-    } catch {
+    let display_label = if deterministic { deterministic_basename(label) } else { label.clone() }
+    let rmap = bio.open_input_map(path, max_bytes) catch {
         bcore.TtyInputError {} => {
-            return .Err("no input file provided and stdin is a terminal (pass FILE, '-', or pipe stdin)")
+            fail ReadErr {
+                code: "tty_input",
+                msg: "no input file provided and stdin is a terminal (pass FILE, '-', or pipe stdin)",
+                path: if label == "<stdin>" { .None } else { .Some(display_label) },
+            }
         },
-        e => return .Err(bcore.format_io_error(e)),
+        e => {
+            let p_raw = if e.path.is_empty() { label.clone() } else { e.path.clone() }
+            let p_out = if deterministic { deterministic_basename(p_raw) } else { p_raw }
+            let msg = if deterministic {
+                "${display_label}: ${bcore.format_io_kind(e.kind)}"
+            } else {
+                bcore.format_io_error_with_path(e, label)
+            }
+            fail ReadErr {
+                code: bcore.io_error_code(e.kind),
+                msg,
+                path: if label == "<stdin>" { .None } else { .Some(p_out) },
+            }
+        },
     }
     defer bcore.close_read_map_quiet(move rmap)
-    match try std.text.from_utf8_slice(rmap.view_of()) {
-        .Ok(text) => .Ok((move label, move text)),
-        .Err(_) => .Err("invalid UTF-8 in ${label}"),
+    match (try std.text.from_utf8_slice(rmap.view_of())) {
+        .Ok(text) => (move label, move text),
+        .Err(_) => fail ReadErr {
+            code: "malformed_input",
+            msg: "invalid UTF-8 in ${display_label}",
+            path: if label == "<stdin>" { .None } else { .Some(display_label) },
+        },
     }
 }
 
+priv fn write_text_budget(text: str, budget: bcore.OutputBudget) -> bool needs { std.sys.Stdio } {
+    let (bounded, _) = budget.apply_text(text)
+    write_stdout(bounded)
+}
+
 priv fn execute_mode(mode: Mode, opts: SubcmdOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let budget_active = opts.budget.lines > 0 || opts.budget.max_bytes > 0
     match mode {
         .Render => {
             let read_cap = mermaid.MAX_INPUT_BYTES_CEILING + 1
-            let (label, src) = match read_input_text(opts.input_path, read_cap) {
-                .Ok(pair) => move pair,
-                .Err(msg) => return emit_error(opts.json_mode, msg, .None, .None),
+            let (label, src) = read_input_text(opts.input_path, read_cap, opts.deterministic) catch {
+                ReadErr { code, msg, path } => return emit_cli_err(opts.json_mode, code, msg, path, .None, .None, 1u8),
             }
+            let display_label = if opts.deterministic { deterministic_basename(label) } else { label.clone() }
             let res = match try render_source(src, opts.theme, opts.bare) {
                 .Ok(r) => move r,
                 .Err(err) => {
-                    let msg = "${label}:${err.line()}:${err.col()}: ${format_mermaid_error(err)}"
-                    return emit_error(opts.json_mode, msg, .Some(err.line()), .Some(err.col()))
+                    let msg = "${display_label}:${err.line()}:${err.col()}: ${format_mermaid_error(err)}"
+                    let p_opt: Option<str> = if label == "<stdin>" { .None } else { .Some(display_label) }
+                    return emit_cli_err(opts.json_mode, "parse_error", msg, p_opt, .Some(err.line()), .Some(err.col()), 1u8)
                 },
             }
             match opts.out_path {
                 .Some(dest) => {
                     match try std.sys.Fs.write_atomic(dest, res.svg) {
                         .Ok(()) => {},
-                        .Err(err) => return emit_error(opts.json_mode, bcore.format_io_error(err), .None, .None),
+                        .Err(err) => {
+                            let p_raw = if err.path.is_empty() { dest.clone() } else { err.path.clone() }
+                            let p_out = if opts.deterministic { deterministic_basename(p_raw) } else { p_raw }
+                            let msg = if opts.deterministic {
+                                "${p_out}: ${bcore.format_io_kind(err.kind)}"
+                            } else {
+                                bcore.format_io_error_with_path(err, dest)
+                            }
+                            return emit_cli_err(opts.json_mode, bcore.io_error_code(err.kind), msg, .Some(p_out), .None, .None, 1u8)
+                        },
                     }
                     if opts.json_mode {
-                        return if write_stdout(render_json(res, .Some(dest.clone()), opts.theme, opts.include_svg)) { 0 } else { 1 }
+                        let out = render_json_opts(res, .Some(dest.clone()), opts.theme, opts.include_svg, opts.deterministic, budget_active)
+                        if opts.budget.max_bytes > 0 && out.len() > opts.budget.max_bytes {
+                            return emit_cli_err(true, "io_limit", "JSON output exceeds --max-bytes (${opts.budget.max_bytes} bytes)", .None, .None, .None, 2u8)
+                        }
+                        return if write_stdout(out) { 0 } else { 1 }
                     }
                     let line = "ok: ${res.kind} ${format_dim(res.width)}x${format_dim(res.height)} (${res.svg_bytes} bytes) -> ${dest}\n"
-                    if write_stdout(line) { 0 } else { 1 }
+                    if write_text_budget(line, opts.budget) { 0 } else { 1 }
                 },
                 .None => {
                     if opts.json_mode {
-                        return if write_stdout(render_json(res, .None, opts.theme, opts.include_svg)) { 0 } else { 1 }
+                        let out = render_json_opts(res, .None, opts.theme, opts.include_svg, opts.deterministic, budget_active)
+                        if opts.budget.max_bytes > 0 && out.len() > opts.budget.max_bytes {
+                            return emit_cli_err(true, "io_limit", "JSON output exceeds --max-bytes (${opts.budget.max_bytes} bytes)", .None, .None, .None, 2u8)
+                        }
+                        return if write_stdout(out) { 0 } else { 1 }
                     }
-                    if write_stdout(res.svg) { 0 } else { 1 }
+                    if write_text_budget(res.svg, opts.budget) { 0 } else { 1 }
                 },
             }
         },
         .Check => {
             let read_cap = mermaid.MAX_INPUT_BYTES_CEILING + 1
-            let (label, src) = match read_input_text(opts.input_path, read_cap) {
-                .Ok(pair) => move pair,
-                .Err(msg) => return emit_error(opts.json_mode, msg, .None, .None),
+            let (label, src) = read_input_text(opts.input_path, read_cap, opts.deterministic) catch {
+                ReadErr { code, msg, path } => return emit_cli_err(opts.json_mode, code, msg, path, .None, .None, 1u8),
             }
+            let display_label = if opts.deterministic { deterministic_basename(label) } else { label.clone() }
             let res = match try check_source(src, opts.theme) {
                 .Ok(r) => move r,
                 .Err(err) => {
-                    let msg = "${label}:${err.line()}:${err.col()}: ${format_mermaid_error(err)}"
-                    return emit_error(opts.json_mode, msg, .Some(err.line()), .Some(err.col()))
+                    let msg = "${display_label}:${err.line()}:${err.col()}: ${format_mermaid_error(err)}"
+                    let p_opt: Option<str> = if label == "<stdin>" { .None } else { .Some(display_label) }
+                    return emit_cli_err(opts.json_mode, "parse_error", msg, p_opt, .Some(err.line()), .Some(err.col()), 1u8)
                 },
             }
             if opts.json_mode {
-                return if write_stdout(check_json(label, res)) { 0 } else { 1 }
+                let out = check_json_opts(label, res, opts.deterministic, budget_active)
+                if opts.budget.max_bytes > 0 && out.len() > opts.budget.max_bytes {
+                    return emit_cli_err(true, "io_limit", "JSON output exceeds --max-bytes (${opts.budget.max_bytes} bytes)", .None, .None, .None, 2u8)
+                }
+                return if write_stdout(out) { 0 } else { 1 }
             }
             let line = "ok: ${label} (${res.kind}, ${format_dim(res.width)}x${format_dim(res.height)}, ${res.nodes} nodes, ${res.edges} edges)\n"
-            if write_stdout(line) { 0 } else { 1 }
+            if write_text_budget(line, opts.budget) { 0 } else { 1 }
         },
         .ExtractMd => {
             let .Some(md_path) = opts.input_path else {
@@ -218,17 +303,41 @@ priv fn execute_mode(mode: Mode, opts: SubcmdOpts) -> u8 needs { std.sys.Fs, std
             if !opts.check_only && opts.out_path is .None {
                 return emit_usage_error(opts.json_mode, "extract-md requires --out-dir DIR unless --check-only is set")
             }
-            let (label, md_text) = match read_input_text(.Some(md_path.clone()), 16_777_216) {
-                .Ok(pair) => move pair,
-                .Err(msg) => return emit_error(opts.json_mode, msg, .None, .None),
+            let (label, md_text) = read_input_text(.Some(md_path.clone()), 16_777_216, opts.deterministic) catch {
+                ReadErr { code, msg, path } => return emit_cli_err(opts.json_mode, code, msg, path, .None, .None, 1u8),
             }
             let report = match try process_markdown(label, md_text, opts.out_path, opts.theme, opts.check_only) {
                 .Ok(rep) => move rep,
-                .Err(err) => return emit_error(opts.json_mode, bcore.format_io_error(err), .None, .None),
+                .Err(err) => {
+                    let p_raw = if err.path.is_empty() { label.clone() } else { err.path.clone() }
+                    let p_out = if opts.deterministic { deterministic_basename(p_raw) } else { p_raw }
+                    let msg = if opts.deterministic {
+                        "${p_out}: ${bcore.format_io_kind(err.kind)}"
+                    } else {
+                        bcore.format_io_error_with_path(err, label)
+                    }
+                    return emit_cli_err(opts.json_mode, bcore.io_error_code(err.kind), msg, .Some(p_out), .None, .None, 1u8)
+                },
             }
             if opts.json_mode {
-                if !write_stdout(extract_json(report)) { return 1 }
-                return if report.failed == 0 { 0 } else { 1 }
+                let trunc = false
+                if opts.budget.lines > 0 && report.diagrams.len() > opts.budget.lines {
+                    report.diagrams.truncate(opts.budget.lines)
+                    trunc = true
+                }
+                loop {
+                    let out = extract_json_opts(report, opts.deterministic, budget_active || trunc, trunc)
+                    if opts.budget.max_bytes == 0 || out.len() <= opts.budget.max_bytes {
+                        if !write_stdout(out) { return 1 }
+                        return if report.failed == 0 { 0 } else { 1 }
+                    }
+                    if report.diagrams.is_empty() {
+                        return emit_cli_err(true, "io_limit", "JSON output exceeds --max-bytes (${opts.budget.max_bytes} bytes)", .None, .None, .None, 2u8)
+                    }
+                    report.diagrams.truncate(report.diagrams.len() - 1)
+                    trunc = true
+                }
+                return 2
             }
             let out = std.bytes.Bytes.new()
             for j in 0..report.diagrams.len() {
@@ -250,7 +359,7 @@ priv fn execute_mode(mode: Mode, opts: SubcmdOpts) -> u8 needs { std.sys.Fs, std
                 .Ok(s) => move s,
                 .Err(_) => return 1,
             }
-            if !write_stdout(summary_text) { return 1 }
+            if !write_text_budget(summary_text, opts.budget) { return 1 }
             if report.failed == 0 { 0 } else { 1 }
         },
     }
@@ -258,6 +367,14 @@ priv fn execute_mode(mode: Mode, opts: SubcmdOpts) -> u8 needs { std.sys.Fs, std
 
 /// Runs the bmermaid CLI given `args` (first element is the first argument, not argv[0]).
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let json_hint0 = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return emit_usage_error(json_hint0, e.msg),
+    }
+    if ver_opt is .Some(vjson) {
+        return if write_stdout(bcore.format_version_output("bmermaid", bcore.TOOLKIT_VERSION, vjson)) { 0 } else { 1 }
+    }
+
     let mode: Mode = .Render
     let start: u64 = 0
     if !args.is_empty() {

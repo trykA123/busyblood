@@ -1,6 +1,9 @@
 /// CLI entry point, strict flag parser, and format dispatcher for `barc`.
 namespace barc
 
+/// Default `--max-bytes` cap for `barc cat` (1 MiB).
+pub const DEFAULT_CAT_MAX_BYTES: u64 = 1_048_576
+
 /// Parsed CLI command for `barc`.
 @derive(Eq)
 pub enum Command {
@@ -8,8 +11,10 @@ pub enum Command {
     Inspect {
         archive: Option<str>,
         top_n: u64,
+        top_set: bool,
         prefix: Option<str>,
         json: bool,
+        budget: bcore.OutputBudget,
     }
     Audit {
         archive: Option<str>,
@@ -17,6 +22,15 @@ pub enum Command {
         max_total_mib: f64,
         max_total_bytes: u64,
         json: bool,
+        budget: bcore.OutputBudget,
+    }
+    Cat {
+        archive: str,
+        entry: str,
+        json: bool,
+        max_bytes: u64,
+        lines: u64,
+        quiet: bool,
     }
 }
 
@@ -24,8 +38,9 @@ pub enum Command {
 pub fn help_text() -> str {
     "barc - Read-only streaming archive inspector and security auditor\n\n"
         .concat("Usage:\n")
-        .concat("  barc inspect [ARCHIVE|-] [--top N] [--prefix PATH] [--json[=true|false]]\n")
+        .concat("  barc inspect|info [ARCHIVE|-] [--top N] [--prefix PATH] [--json[=true|false]]\n")
         .concat("  barc audit [ARCHIVE|-] [--max-ratio R] [--max-total-mib M] [--json[=true|false]]\n")
+        .concat("  barc cat <ARCHIVE|-> <ENTRY> [--max-bytes N] [--lines N] [--quiet] [--json[=true|false]]\n")
         .concat("  barc --help\n\n")
         .concat("Formats:\n")
         .concat("  tar (USTAR, PAX, GNU, V7), tar.gz / tgz, tar.zst, zip (Stored, Deflated, ZIP64)\n\n")
@@ -34,11 +49,15 @@ pub fn help_text() -> str {
         .concat("  --prefix PATH      Filter inspect summary to entries matching PATH prefix\n")
         .concat("  --max-ratio R      Max uncompressed/compressed ratio in audit (default: 100)\n")
         .concat("  --max-total-mib M  Max total unpacked MiB in audit (default: 1024)\n")
+        .concat("  --lines N          Cap output lines/entries (`0` = unlimited)\n")
+        .concat("  --max-bytes N      Cap output bytes (`cat` default: 1048576; `0` = unlimited)\n")
+        .concat("  --quiet            Suppress non-error informational warnings\n")
         .concat("  --json[=BOOL]      Emit compact JSON output (true or false; default: false)\n")
+        .concat("  -V, --version      Print version information\n")
         .concat("  --                 Terminate option parsing; following args are positional\n\n")
         .concat("Exit codes:\n")
-        .concat("  0  Success (inspect ok, or audit safe with 0 hazards)\n")
-        .concat("  1  Audit hazard detected (structured findings emitted)\n")
+        .concat("  0  Success (inspect ok, cat ok, or audit safe with 0 hazards)\n")
+        .concat("  1  Audit hazard detected, or `cat` entry not found\n")
         .concat("  2  Usage, I/O, or malformed/unsupported archive error\n")
 }
 
@@ -64,7 +83,7 @@ priv fn mib_to_bytes_checked(mib: f64) -> u64 fails { Error } {
 /// Honors `--` option termination strictly (`barc -- --help` treats `--help` as an operand).
 pub fn parse_args(args: Vec<str>) -> Command fails { Error } {
     if args.is_empty() {
-        fail .Usage { msg: "missing subcommand ('inspect' or 'audit')" }
+        fail .Usage { msg: "missing subcommand ('inspect', 'info', 'audit', or 'cat')" }
     }
 
     let cur = bcore.ArgCursor.new(args)
@@ -73,18 +92,24 @@ pub fn parse_args(args: Vec<str>) -> Command fails { Error } {
         if first == "help" || first == "--help" || first == "-h" {
             return .Help
         }
-        if first == "inspect" || first == "audit" {
+        if first == "inspect" || first == "info" {
+            sub = "inspect"
+            cur.advance()
+        } else if first == "audit" || first == "cat" {
             sub = move first
             cur.advance()
         }
     }
 
-    let archive: Option<str> = .None
+    let positionals: Vec<str> = []
     let top_n: u64 = 10
+    let top_set = false
     let prefix: Option<str> = .None
     let max_ratio: f64 = 100.0
     let max_total_mib: f64 = 1024.0
     let json = false
+    let budget = bcore.OutputBudget.default()
+    let max_bytes_set = false
 
     while cur.next() is .Some(item) {
         match item {
@@ -94,11 +119,17 @@ pub fn parse_args(args: Vec<str>) -> Command fails { Error } {
                     return .Help
                 } else if name == "--json" {
                     json = bcore.parse_bool_flag("--json", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if name == "--max-bytes" {
+                    budget.max_bytes = cur.take_u64("--max-bytes", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    max_bytes_set = true
+                } else if budget.parse_flag(mut cur, name, inline.clone()) catch { e => fail .Usage { msg: e.msg } } {
+                    ()
                 } else if name == "--top" {
                     if sub != "inspect" {
                         fail .Usage { msg: "--top is only valid for 'inspect'" }
                     }
                     top_n = cur.take_u64("--top", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    top_set = true
                 } else if name == "--prefix" {
                     if sub != "inspect" {
                         fail .Usage { msg: "--prefix is only valid for 'inspect'" }
@@ -122,19 +153,39 @@ pub fn parse_args(args: Vec<str>) -> Command fails { Error } {
                 }
             },
             .Pos { value, after_dd: _ } => {
-                if archive is .Some(_) {
-                    fail .Usage { msg: "unexpected extra positional argument '$value'" }
-                }
-                archive = .Some(move value)
+                positionals.push(move value)
             },
         }
     }
 
+    if sub == "cat" {
+        if positionals.len() < 2 {
+            fail .Usage { msg: "cat requires <ARCHIVE|-> and <ENTRY>" }
+        }
+        if positionals.len() > 2 {
+            fail .Usage { msg: "unexpected extra positional argument '${positionals[2]}'" }
+        }
+        let max_b = if max_bytes_set { budget.max_bytes } else { DEFAULT_CAT_MAX_BYTES }
+        return .Cat {
+            archive: positionals[0].clone(),
+            entry: positionals[1].clone(),
+            json,
+            max_bytes: max_b,
+            lines: budget.lines,
+            quiet: budget.quiet,
+        }
+    }
+
+    if positionals.len() > 1 {
+        fail .Usage { msg: "unexpected extra positional argument '${positionals[1]}'" }
+    }
+    let archive: Option<str> = if positionals.len() == 1 { .Some(positionals[0].clone()) } else { .None }
+
     if sub == "inspect" {
-        .Inspect { archive, top_n, prefix, json }
+        .Inspect { archive, top_n, top_set, prefix, json, budget }
     } else {
         let max_total_bytes = mib_to_bytes_checked(max_total_mib)?
-        .Audit { archive, max_ratio, max_total_mib, max_total_bytes, json }
+        .Audit { archive, max_ratio, max_total_mib, max_total_bytes, json, budget }
     }
 }
 
@@ -193,7 +244,8 @@ priv fn read_stream_zip_all(
 }
 
 priv fn io_err_with_path(e: std.sys.IoError, fallback: str) -> Error {
-    .Io { msg: bcore.format_io_error_with_path(e, fallback) }
+    let p = if e.path.is_empty() { fallback.clone() } else { e.path.clone() }
+    .IoTyped { code: bcore.io_error_code(e.kind), msg: bcore.format_io_error_with_path(e, fallback), path: p }
 }
 
 priv fn run_tar_or_compressed(
@@ -245,7 +297,7 @@ priv fn acquire_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { 
 }
 
 priv fn execute_on_stdin(mode: ExecMode, reject_tty: bool) -> ExecOut needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Error } {
-    if reject_tty && bstdio.stdin_is_tty() {
+    if reject_tty && bio.stdin_is_tty() {
         fail .Usage { msg: "missing ARCHIVE path (or pipe an archive on stdin / pass '-')" }
     }
     let head = read_stdin_prefix(512)?
@@ -281,7 +333,7 @@ priv fn execute_on_file(path: str, mode: ExecMode) -> ExecOut needs { std.sys.Fs
     defer std.sys.Fs.close_quiet(move fd)
     let fst = std.sys.Fs.stat_fd(fd) catch { e => fail io_err_with_path(e, path) }
     if fst.kind == .Dir {
-        fail .Io { msg: "$path: is a directory" }
+        fail .IoTyped { code: "io_is_dir", msg: "$path: is a directory", path: path.clone() }
     }
     let seekable = fst.kind == .File && fst.len > 0
     let head = std.bytes.Bytes.with_capacity(512)
@@ -341,45 +393,231 @@ priv fn execute_mode(archive: Option<str>, mode: ExecMode) -> ExecOut needs { st
     }
 }
 
-/// Runs `barc` against parsed `args`, returning exit code `0`, `1` (audit hazard), or `2` (error).
+@cold
+priv fn execute_cat(archive: str, entry: str, max_bytes: u64, lines: u64) -> CatReport needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let target_norm = validate_cat_target(entry)?
+    let eff_max = if max_bytes == 0 { 67_108_864 } else { max_bytes }
+
+    let rep = if archive == "-" {
+        let head = read_stdin_prefix(512)?
+        let .Some(fmt) = detect_format(head.view_of()) else {
+            fail .Malformed { msg: "-: unrecognized or truncated archive format" }
+        }
+        if fmt is .Zip {
+            let ssrc = StreamSource { kind: .Stdin, path: "-", fd: .None, foff: 0, mem: b"", mem_off: 0 }
+            let all = read_stream_zip_all(mut ssrc, move head)?
+            let view = all.view_of()
+            let rsrc = RangeSource { use_mem: true, mem: view, fd: .None, path: "-", total_len: view.len }
+            cat_zip(rsrc, target_norm, eff_max)?
+        } else {
+            let ssrc = StreamSource { kind: .Stdin, path: "-", fd: .None, foff: 0, mem: b"", mem_off: 0 }
+            cat_tar_stream(fmt, mut ssrc, head.view_of(), target_norm, eff_max)?
+        }
+    } else {
+        let fd = std.sys.Fs.open(archive, .Read) catch { e => fail io_err_with_path(e, archive) }
+        defer std.sys.Fs.close_quiet(move fd)
+        let fst = std.sys.Fs.stat_fd(fd) catch { e => fail io_err_with_path(e, archive) }
+        if fst.kind == .Dir {
+            fail .IoTyped { code: "io_is_dir", msg: "$archive: is a directory", path: archive.clone() }
+        }
+        let seekable = fst.kind == .File && fst.len > 0
+        let head = std.bytes.Bytes.with_capacity(512)
+        if seekable {
+            let want = if fst.len < 512 { fst.len } else { 512 }
+            let _ = std.sys.Fs.read_at(fd, 0, want, mut head) catch { e => fail io_err_with_path(e, archive) }
+        } else {
+            while head.len() < 512 {
+                let got = std.sys.Fs.read_some(fd, mut head) catch { e => fail io_err_with_path(e, archive) }
+                if got == 0 { break }
+            }
+        }
+        let .Some(fmt) = detect_format(head.view_of()) else {
+            fail .Malformed { msg: "$archive: unrecognized or truncated archive format" }
+        }
+        if fmt is .Zip {
+            if seekable {
+                let rsrc = RangeSource { use_mem: false, mem: b"", fd: .Some(fd), path: archive.clone(), total_len: fst.len }
+                cat_zip(rsrc, target_norm, eff_max)?
+            } else {
+                let ssrc = StreamSource { kind: .FdSeq, path: archive.clone(), fd: .Some(fd), foff: 0, mem: b"", mem_off: 0 }
+                let all = read_stream_zip_all(mut ssrc, move head)?
+                let view = all.view_of()
+                let rsrc = RangeSource { use_mem: true, mem: view, fd: .None, path: archive.clone(), total_len: view.len }
+                cat_zip(rsrc, target_norm, eff_max)?
+            }
+        } else {
+            let ssrc = StreamSource {
+                kind: if seekable { .FdPread } else { .FdSeq },
+                path: archive.clone(),
+                fd: .Some(fd),
+                foff: 0,
+                mem: b"",
+                mem_off: 0,
+            }
+            let init_slice: [u8] = if seekable { b"" } else { head.view_of() }
+            cat_tar_stream(fmt, mut ssrc, init_slice, target_norm, eff_max)?
+        }
+    }
+
+    if lines > 0 && !rep.binary {
+        let end = rep.data.len()
+        let lc: u64 = 0
+        for i in 0..rep.data.len() {
+            if rep.data[i] == '\n' {
+                lc += 1
+                if lc == lines {
+                    if i + 1 < rep.data.len() {
+                        end = i + 1
+                        rep.truncated = true
+                    }
+                    break
+                }
+            }
+        }
+        if end < rep.data.len() {
+            let trimmed: Vec<u8> = Vec.with_capacity(end)
+            trimmed.push_bytes(rep.data[0..end])
+            rep.data = move trimmed
+            rep.shown_bytes = rep.data.len()
+        }
+    }
+    rep
+}
+
+@cold
+priv fn inject_json_truncated(raw: str, truncated: bool) -> str {
+    if raw.ends_with("}\n") {
+        let prefix = raw[0..raw.len() - 2]
+        if truncated { "${prefix},\"truncated\":true}\n" } else { "${prefix},\"truncated\":false}\n" }
+    } else {
+        raw.clone()
+    }
+}
+
+/// Runs `barc` against parsed `args`, returning exit code `0`, `1` (audit hazard / missing cat entry), or `2` (error).
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("barc", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("barc", bcore.format_version_output("barc", bcore.TOOLKIT_VERSION, vjson))
+    }
+
     let cmd = parse_args(args) catch {
-        e => return bstdio.fail_usage("barc", e.message()),
+        e => return bio.emit_cli_error("barc", json_hint, "usage_error", e.message(), .None, 2u8),
     }
     match cmd {
-        .Help => bstdio.write_stdout("barc", help_text()),
-        .Inspect { archive, top_n, prefix, json } => {
-            let res = execute_mode(archive, .DoInspect { opts: InspectOpts { top_n, prefix } }) catch {
+        .Help => bio.write_stdout("barc", help_text()),
+        .Inspect { archive, top_n, top_set, prefix, json, budget } => {
+            let res = execute_mode(archive.clone(), .DoInspect { opts: InspectOpts { top_n, prefix } }) catch {
                 e => {
-                    std.sys.Stdio.eprintln("barc: ${e.message()}")
-                    return 2u8
+                    let (rc, code, msg, p_opt) = e.cli_parts(archive)
+                    return bio.emit_cli_error("barc", json, code, msg, p_opt, rc)
                 },
             }
             match res {
                 .InspectOut { report } => {
-                    let out = if json { format_inspect_json(report) } else { format_inspect_text(report) }
-                    bstdio.write_stdout("barc", out)
+                    let budget_active = budget.lines > 0 || budget.max_bytes > 0
+                    let emit_truncated = top_set || budget_active
+                    if !json {
+                        let out = format_inspect_text(report)
+                        if budget_active {
+                            let (bounded, _) = budget.apply_text(out)
+                            out = bounded
+                        }
+                        return bio.write_stdout("barc", out)
+                    }
+                    let non_dir_matched = report.files + report.symlinks + report.other
+                    let truncated = report.top_entries.len() < non_dir_matched
+                    if budget.lines > 0 && report.top_entries.len() > budget.lines {
+                        while report.top_entries.len() > budget.lines {
+                            let _ = try { let _ = report.top_entries.pop()?; true } catch { std.NotFound { .. } => false }
+                        }
+                        truncated = true
+                    }
+                    loop {
+                        let out = format_inspect_json(report)
+                        if emit_truncated { out = inject_json_truncated(out, truncated) }
+                        if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+                            return bio.write_stdout("barc", out)
+                        }
+                        if report.top_entries.is_empty() && report.extensions.is_empty() {
+                            return bio.emit_cli_error("barc", true, "io_limit", "JSON output exceeds --max-bytes (${budget.max_bytes} bytes)", .None, 2u8)
+                        }
+                        if !report.top_entries.is_empty() {
+                            let _ = try { let _ = report.top_entries.pop()?; true } catch { std.NotFound { .. } => false }
+                        } else {
+                            let _ = try { let _ = report.extensions.pop()?; true } catch { std.NotFound { .. } => false }
+                        }
+                        truncated = true
+                    }
                 },
                 .AuditOut { .. } => 2u8,
             }
         },
-        .Audit { archive, max_ratio, max_total_mib, max_total_bytes, json } => {
+        .Audit { archive, max_ratio, max_total_mib, max_total_bytes, json, budget } => {
             let res = execute_mode(archive, .DoAudit { opts: AuditOpts { max_ratio, max_total_mib, max_total_bytes } }) catch {
                 e => {
-                    std.sys.Stdio.eprintln("barc: ${e.message()}")
-                    return 2u8
+                    let (rc, code, msg, p_opt) = e.cli_parts(archive)
+                    return bio.emit_cli_error("barc", json, code, msg, p_opt, rc)
                 },
             }
             match res {
                 .AuditOut { report } => {
                     let is_safe = report.safe
-                    let out = if json { format_audit_json(report) } else { format_audit_text(report) }
-                    let wrc = bstdio.write_stdout("barc", out)
+                    let budget_active = budget.lines > 0 || budget.max_bytes > 0
+                    if !json {
+                        let out = format_audit_text(report)
+                        if budget_active {
+                            let (bounded, _) = budget.apply_text(out)
+                            out = bounded
+                        }
+                        let wrc = bio.write_stdout("barc", out)
+                        if wrc != 0u8 { return 2u8 }
+                        return if is_safe { 0u8 } else { 1u8 }
+                    }
+                    let truncated = false
+                    if budget.lines > 0 && report.findings.len() > budget.lines {
+                        while report.findings.len() > budget.lines {
+                            let _ = try { let _ = report.findings.pop()?; true } catch { std.NotFound { .. } => false }
+                        }
+                        report.findings_truncated = true
+                        truncated = true
+                    }
+                    let out = loop {
+                        let s = format_audit_json(report)
+                        if budget_active { s = inject_json_truncated(s, truncated) }
+                        if budget.max_bytes == 0 || s.len() <= budget.max_bytes {
+                            break s
+                        }
+                        if report.findings.is_empty() {
+                            return bio.emit_cli_error("barc", true, "io_limit", "JSON output exceeds --max-bytes (${budget.max_bytes} bytes)", .None, 2u8)
+                        }
+                        let _ = try { let _ = report.findings.pop()?; true } catch { std.NotFound { .. } => false }
+                        report.findings_truncated = true
+                        truncated = true
+                    }
+                    let wrc = bio.write_stdout("barc", out)
                     if wrc != 0u8 { return 2u8 }
                     if is_safe { 0u8 } else { 1u8 }
                 },
                 .InspectOut { .. } => 2u8,
             }
+        },
+        .Cat { archive, entry, json, max_bytes, lines, quiet } => {
+            let _ = quiet
+            let rep = execute_cat(archive, entry, max_bytes, lines) catch {
+                e => {
+                    let (rc, code, msg, p_opt) = e.cli_parts(.Some(archive))
+                    return bio.emit_cli_error("barc", json, code, msg, p_opt, rc)
+                },
+            }
+            if json {
+                let js = format_cat_json(rep)
+                return bio.write_stdout("barc", js)
+            }
+            bio.write_stdout_bytes("barc", rep.data.view_of())
         },
     }
 }

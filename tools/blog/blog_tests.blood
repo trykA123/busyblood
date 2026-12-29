@@ -945,3 +945,42 @@ test "regression r2: malformed nested refusal 'why' rejects the whole Blood reco
     assert g.malformed_lines == 0
     assert g.summary.total_diagnostics == 1
 }
+
+test "blog M3 CLI contract: --version, --lines, --max-bytes, --quiet, and CliErrorJson" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        assert run_cli(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("blog ${bcore.TOOLKIT_VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["-V", "--json"]) == 0
+        let vcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vcur.field("name")?.as_str()? == "blog"
+        assert vcur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["--version=bad", "--json"]) == 2
+        let vecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vecur.field("code")?.as_str()? == "usage_error"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["/nope.log", "--json"]) == 1
+        let ecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !ecur.field("ok")?.as_bool()?
+        assert ecur.field("code")?.as_str()? == "io_not_found"
+        assert ecur.field("path")?.as_str()? == "/nope.log"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.write_text("/multi.log", "ERROR a\nERROR b\nERROR c\n")?
+        assert run_cli(["triage", "/multi.log", "--lines", "1", "--json"]) == 0
+        let lcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert lcur.field("truncated")?.as_bool()? == true
+        assert lcur.field("summary")?.field("shown")?.as_u64()? == 1
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["triage", "/multi.log", "--max-bytes", "8", "--json"]) == 2
+        let mcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert mcur.field("code")?.as_str()? == "io_limit"
+    }
+}

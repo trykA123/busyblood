@@ -1,0 +1,155 @@
+/// npm `package-lock.json` (v1 `dependencies` and v2/v3 `packages`) parser and resolver for `bdeps`.
+namespace bdeps
+
+priv fn npm_pkg_name_from_path(p: str) -> str {
+    let marker = "node_modules/"
+    let last_pos: u64 = 0
+    let found = false
+    let mlen = marker.len()
+    if p.len() >= mlen {
+        for i in 0..(p.len() - mlen + 1) {
+            if p[i..i + mlen] == marker {
+                last_pos = i + mlen
+                found = true
+            }
+        }
+    }
+    if found && last_pos < p.len() { p[last_pos..p.len()].clone() } else { p.clone() }
+}
+
+priv fn collect_json_dep_keys(obj: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    if obj.kind()? != .Object { return () }
+    let c = obj
+    while c.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        if !out.contains(k) { out.push(move k) }
+    }
+}
+
+priv fn walk_npm_v1_deps(deps_obj: std.json.Cursor, mut out: Vec<PkgNode>, depth: u64) fails { std.json.Bad } {
+    if depth > 32 || deps_obj.kind()? != .Object { return () }
+    let c = deps_obj
+    while c.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if f.value.kind()? != .Object { continue }
+        let ver = f.value.opt_str("version")? ?? ""
+        let raw_deps: Vec<str> = []
+        if f.value.get_field("requires")? is .Some(req) {
+            collect_json_dep_keys(req, mut raw_deps)?
+        }
+        let nested_opt = f.value.get_field("dependencies")?
+        if nested_opt is .Some(nest) {
+            collect_json_dep_keys(nest, mut raw_deps)?
+            walk_npm_v1_deps(nest, mut out, depth + 1)?
+        }
+        let id = make_pkg_id(name, ver)
+        out.push(PkgNode { id, name, version: ver, raw_deps, npm_path: "" })
+    }
+}
+
+/// Parses an npm `package-lock.json` (v2/v3 `packages` and v1 `dependencies`) via `std.json.Cursor`.
+pub fn parse_npm_nodes(text: str) -> Vec<PkgNode> fails { ParseError } {
+    let raw: [u8] = text
+    let check = std.json.Cursor.new(raw)
+    let valid = try {
+        check.skip_value()?
+        for i in check.offset()..raw.len() {
+            if !is_ws(raw[i]) { break false }
+        } else {
+            true
+        }
+    } catch { std.json.Bad { .. } => false }
+    if !valid {
+        fail ParseError { msg: "invalid JSON in package-lock.json" }
+    }
+    let root = std.json.Cursor.new(raw)
+    let kind = root.kind() catch { std.json.Bad { .. } => fail ParseError { msg: "invalid JSON in package-lock.json" } }
+    if kind != .Object {
+        fail ParseError { msg: "package-lock.json root must be a JSON object" }
+    }
+    let root_name = (root.opt_str("name") catch { std.json.Bad { .. } => .None }) ?? "<root>"
+    let root_ver = (root.opt_str("version") catch { std.json.Bad { .. } => .None }) ?? "0.0.0"
+    let packages_opt = root.get_field("packages") catch { std.json.Bad { .. } => .None }
+    let deps_opt = root.get_field("dependencies") catch { std.json.Bad { .. } => .None }
+    let has_lv = (root.get_field("lockfileVersion") catch { std.json.Bad { .. } => .None }).is_some()
+    if packages_opt.is_none() && deps_opt.is_none() && !has_lv {
+        fail ParseError { msg: "JSON file does not look like an npm package-lock.json" }
+    }
+
+    let out: Vec<PkgNode> = []
+    if packages_opt is .Some(pkgs) {
+        let ok_walk = try {
+            if pkgs.kind()? == .Object {
+                let c = pkgs
+                while c.next_field()? is .Some(f) {
+                    let path_key = f.key_str()?
+                    if f.value.kind()? != .Object { continue }
+                    let name = if path_key.is_empty() {
+                        (f.value.opt_str("name")?) ?? root_name.clone()
+                    } else {
+                        (f.value.opt_str("name")?) ?? npm_pkg_name_from_path(path_key)
+                    }
+                    let ver = (f.value.opt_str("version")?) ?? (if path_key.is_empty() { root_ver.clone() } else { "" })
+                    let raw_deps: Vec<str> = []
+                    if f.value.get_field("dependencies")? is .Some(d1) { collect_json_dep_keys(d1, mut raw_deps)? }
+                    if f.value.get_field("devDependencies")? is .Some(d2) { collect_json_dep_keys(d2, mut raw_deps)? }
+                    if f.value.get_field("optionalDependencies")? is .Some(d3) { collect_json_dep_keys(d3, mut raw_deps)? }
+                    let id = make_pkg_id(name, ver)
+                    out.push(PkgNode { id, name, version: ver, raw_deps, npm_path: path_key })
+                }
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+        if !ok_walk { fail ParseError { msg: "malformed 'packages' map in package-lock.json" } }
+    } else if deps_opt is .Some(deps) {
+        let root_deps: Vec<str> = []
+        let ok_walk = try {
+            collect_json_dep_keys(deps, mut root_deps)?
+            out.push(PkgNode {
+                id: make_pkg_id(root_name, root_ver),
+                name: root_name,
+                version: root_ver,
+                raw_deps: root_deps,
+                npm_path: "",
+            })
+            walk_npm_v1_deps(deps, mut out, 0)?
+            true
+        } catch { std.json.Bad { .. } => false }
+        if !ok_walk { fail ParseError { msg: "malformed 'dependencies' map in package-lock.json" } }
+    }
+    out
+}
+
+/// Resolves an npm dependency name from `from_npm_path` by walking up nested `node_modules/` scopes.
+pub fn resolve_npm_dep_node(
+    from_path: str,
+    dep_name: str,
+    npm_path_map: std.SecureMap<str, graph.NodeId>,
+) -> Option<graph.NodeId> {
+    let prefix = from_path.clone()
+    loop {
+        let cand = if prefix.is_empty() {
+            "node_modules/$dep_name"
+        } else {
+            "$prefix/node_modules/$dep_name"
+        }
+        if npm_path_map.get_cloned_str(cand) is .Some(nid) {
+            return .Some(nid)
+        }
+        if prefix.is_empty() {
+            return .None
+        }
+        let cut: u64 = 0
+        let found = false
+        let marker = "/node_modules/"
+        if prefix.len() >= marker.len() {
+            for i in 0..(prefix.len() - marker.len() + 1) {
+                if prefix[i..i + marker.len()] == marker {
+                    cut = i
+                    found = true
+                }
+            }
+        }
+        prefix = if found { prefix[0..cut].clone() } else { "" }
+    }
+}

@@ -1,0 +1,251 @@
+/// CLI entry point for `bdeps`: lockfile dependency graph & blast-radius CLI.
+namespace bdeps
+
+priv const MAX_LOCKFILE_BYTES: u64 = 134_217_728
+
+@derive(Copy, Eq)
+priv enum Subcmd {
+    Summary,
+    Why,
+    Impact,
+    Dups,
+    Cycles,
+    Help,
+}
+
+priv struct CliConfig {
+    priv cmd: Subcmd,
+    priv lockfile: str,
+    priv arg1: str,
+    priv arg2: str,
+    priv format: LockFormat,
+    priv mermaid: bool,
+    priv as_json: bool,
+    priv budget: bcore.OutputBudget,
+}
+
+@cold
+priv fn help_text() -> str {
+    "bdeps - lockfile dependency graph, why-chain, blast-radius, duplicates, and cycle analyzer\n\n"
+        .concat("USAGE:\n")
+        .concat("  bdeps summary <LOCKFILE> [--format auto|cargo|blood|npm] [--json]\n")
+        .concat("  bdeps why <LOCKFILE> <FROM> <TO> [--format ...] [--mermaid] [--json]\n")
+        .concat("  bdeps impact <LOCKFILE> <PKG> [--format ...] [--mermaid] [--json]\n")
+        .concat("  bdeps dups <LOCKFILE> [--format ...] [--json]\n")
+        .concat("  bdeps cycles <LOCKFILE> [--format ...] [--json]\n\n")
+        .concat("ALIASES:\n")
+        .concat("  info, inspect   Aliases for 'summary'\n\n")
+        .concat("OPTIONS:\n")
+        .concat("  --format FMT    Lockfile format: auto, cargo, blood, npm (default: auto)\n")
+        .concat("  --mermaid       Emit flowchart LR graph (compatible with bmermaid check)\n")
+        .concat("  --json          Emit compact JSON output\n")
+        .concat("  --lines N       Cap output lines (0 = unlimited)\n")
+        .concat("  --max-bytes N   Cap output bytes (0 = unlimited)\n")
+        .concat("  --quiet         Suppress non-error notices\n")
+        .concat("  -V, --version   Print version information\n")
+        .concat("  -h, --help      Show this help message\n")
+}
+
+priv fn parse_format(s: str) -> LockFormat fails { bcore.FlagError } {
+    if s == "auto" { return .Auto }
+    if s == "cargo" { return .Cargo }
+    if s == "blood" { return .Blood }
+    if s == "npm" { return .Npm }
+    fail bcore.FlagError { msg: "invalid --format '$s': expected auto, cargo, blood, or npm" }
+}
+
+priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
+    if args.is_empty() {
+        fail bcore.FlagError { msg: "missing subcommand (expected summary, why, impact, dups, or cycles)" }
+    }
+    let cur = bcore.ArgCursor.new(args)
+    let cmd: Subcmd = .Summary
+    let cmd_set = false
+    let pos: Vec<str> = []
+    let format: LockFormat = .Auto
+    let mermaid = false
+    let as_json = false
+    let budget = bcore.OutputBudget.default()
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline)?
+                    return CliConfig {
+                        cmd: .Help, lockfile: "", arg1: "", arg2: "",
+                        format: .Auto, mermaid: false, as_json: false,
+                        budget: bcore.OutputBudget.default(),
+                    }
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline)?
+                } else if name == "--mermaid" {
+                    mermaid = bcore.parse_bool_flag("--mermaid", move inline)?
+                } else if name == "--format" {
+                    format = parse_format(cur.take_value("--format", move inline)?)?
+                } else if budget.parse_flag(mut cur, name, inline.clone())? {
+                    ()
+                } else {
+                    fail bcore.FlagError { msg: "unknown option '$name'" }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && !cmd_set && pos.is_empty() {
+                    if value == "help" {
+                        return CliConfig {
+                            cmd: .Help, lockfile: "", arg1: "", arg2: "",
+                            format: .Auto, mermaid: false, as_json: false,
+                            budget: bcore.OutputBudget.default(),
+                        }
+                    } else if value == "summary" || value == "info" || value == "inspect" {
+                        cmd = .Summary; cmd_set = true; continue
+                    } else if value == "why" {
+                        cmd = .Why; cmd_set = true; continue
+                    } else if value == "impact" {
+                        cmd = .Impact; cmd_set = true; continue
+                    } else if value == "dups" {
+                        cmd = .Dups; cmd_set = true; continue
+                    } else if value == "cycles" {
+                        cmd = .Cycles; cmd_set = true; continue
+                    } else {
+                        fail bcore.FlagError { msg: "unknown subcommand '$value' (expected summary, why, impact, dups, or cycles)" }
+                    }
+                }
+                pos.push(move value)
+            },
+        }
+    }
+
+    if !cmd_set {
+        fail bcore.FlagError { msg: "missing subcommand (expected summary, why, impact, dups, or cycles)" }
+    }
+    let need_pos: u64 = match cmd {
+        .Summary | .Dups | .Cycles => 1,
+        .Impact => 2,
+        .Why => 3,
+        .Help => 0,
+    }
+    if pos.len() < need_pos {
+        fail bcore.FlagError { msg: "missing required positional argument(s)" }
+    }
+    if pos.len() > need_pos {
+        fail bcore.FlagError { msg: "unexpected extra argument '${pos[need_pos]}'" }
+    }
+    let lockfile = if pos.len() >= 1 { pos[0].clone() } else { "" }
+    let arg1 = if pos.len() >= 2 { pos[1].clone() } else { "" }
+    let arg2 = if pos.len() >= 3 { pos[2].clone() } else { "" }
+    CliConfig { cmd, lockfile, arg1, arg2, format, mermaid, as_json, budget }
+}
+
+priv fn emit_text(raw: str, budget: bcore.OutputBudget) -> u8 needs { std.sys.Stdio } {
+    let (bounded, _) = budget.apply_text(raw)
+    bio.write_stdout("bdeps", bounded)
+}
+
+/// Executes `bdeps` with explicit arguments (excluding argv[0]).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bdeps", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bdeps", bcore.format_version_output("bdeps", bcore.TOOLKIT_VERSION, vjson))
+    }
+
+    let cfg = parse_args(args) catch {
+        e => return bio.emit_cli_error("bdeps", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if cfg.cmd is .Help {
+        return bio.write_stdout("bdeps", help_text())
+    }
+
+    let raw_map = bio.open_ro_map_or_stream(cfg.lockfile, MAX_LOCKFILE_BYTES) catch {
+        ioe => {
+            let p: Option<str> = if !ioe.path.is_empty() { .Some(ioe.path.clone()) } else { .Some(cfg.lockfile.clone()) }
+            return bio.emit_cli_error(
+                "bdeps", cfg.as_json, bcore.io_error_code(ioe.kind),
+                bcore.format_io_error(ioe), p, 1u8,
+            )
+        },
+    }
+    defer bcore.close_read_map_quiet(move raw_map)
+
+    let text = std.text.from_utf8_slice(raw_map.view_of()) catch {
+        std.Malformed { .. } => return bio.emit_cli_error("bdeps", cfg.as_json, "parse_error", "lockfile is not valid UTF-8", .Some(cfg.lockfile), 1u8),
+    }
+
+    let dg = parse_lockfile(cfg.lockfile, text, cfg.format) catch {
+        pe => return bio.emit_cli_error("bdeps", cfg.as_json, "parse_error", pe.msg, .Some(cfg.lockfile), 1u8),
+    }
+
+    match cfg.cmd {
+        .Summary => {
+            let rep = analyze_summary(dg)
+            if cfg.as_json {
+                match format_summary_json(rep, cfg.budget) {
+                    .Ok(s) => bio.write_stdout("bdeps", s),
+                    .Err(msg) => bio.emit_cli_error("bdeps", true, "io_limit", msg, .Some(cfg.lockfile), 2u8),
+                }
+            } else {
+                emit_text(format_summary_text(rep), cfg.budget)
+            }
+        },
+        .Why => {
+            let rep = match analyze_why(dg, cfg.arg1, cfg.arg2, cfg.mermaid) {
+                .Ok(r) => r,
+                .Err(msg) => return bio.emit_cli_error("bdeps", cfg.as_json, "entry_not_found", msg, .Some(cfg.lockfile), 1u8),
+            }
+            if cfg.as_json {
+                match format_why_json(rep, cfg.budget) {
+                    .Ok(s) => bio.write_stdout("bdeps", s),
+                    .Err(msg) => bio.emit_cli_error("bdeps", true, "io_limit", msg, .Some(cfg.lockfile), 2u8),
+                }
+            } else {
+                emit_text(format_why_text(rep), cfg.budget)
+            }
+        },
+        .Impact => {
+            let rep = match analyze_impact(mut dg, cfg.arg1, cfg.mermaid) {
+                .Ok(r) => r,
+                .Err(msg) => return bio.emit_cli_error("bdeps", cfg.as_json, "entry_not_found", msg, .Some(cfg.lockfile), 1u8),
+            }
+            if cfg.as_json {
+                match format_impact_json(rep, cfg.budget) {
+                    .Ok(s) => bio.write_stdout("bdeps", s),
+                    .Err(msg) => bio.emit_cli_error("bdeps", true, "io_limit", msg, .Some(cfg.lockfile), 2u8),
+                }
+            } else {
+                emit_text(format_impact_text(rep), cfg.budget)
+            }
+        },
+        .Dups => {
+            let rep = analyze_dups(dg)
+            if cfg.as_json {
+                match format_dups_json(rep, cfg.budget) {
+                    .Ok(s) => bio.write_stdout("bdeps", s),
+                    .Err(msg) => bio.emit_cli_error("bdeps", true, "io_limit", msg, .Some(cfg.lockfile), 2u8),
+                }
+            } else {
+                emit_text(format_dups_text(rep), cfg.budget)
+            }
+        },
+        .Cycles => {
+            let rep = analyze_cycles(dg)
+            if cfg.as_json {
+                match format_cycles_json(rep, cfg.budget) {
+                    .Ok(s) => bio.write_stdout("bdeps", s),
+                    .Err(msg) => bio.emit_cli_error("bdeps", true, "io_limit", msg, .Some(cfg.lockfile), 2u8),
+                }
+            } else {
+                emit_text(format_cycles_text(rep), cfg.budget)
+            }
+        },
+        .Help => bio.write_stdout("bdeps", help_text()),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        run_cli(std.os.args())
+    }
+}

@@ -1,6 +1,26 @@
 /// Shared pure I/O error formatting helpers for `busyblood`.
 namespace bcore
 
+/// Maps a `std.sys.IoKind` to a stable snake_case machine error code for `--json` errors.
+@cold
+pub fn io_error_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "io_not_found",
+        .Denied => "io_denied",
+        .NotPermitted => "io_not_permitted",
+        .Exists => "io_exists",
+        .NotDir => "io_not_dir",
+        .IsDir => "io_is_dir",
+        .NotEmpty => "io_not_empty",
+        .Invalid => "io_invalid",
+        .TimedOut => "io_timed_out",
+        .BrokenPipe => "io_broken_pipe",
+        .UnexpectedEof => "io_eof",
+        .WouldBlock => "io_would_block",
+        .Other { .. } => "io_error",
+    }
+}
+
 /// Formats a `std.sys.IoKind` without path reflection or pulling the full 134-entry POSIX errno table.
 pub fn format_io_kind(kind: std.sys.IoKind) -> str {
     match kind {

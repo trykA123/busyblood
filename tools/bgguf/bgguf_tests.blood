@@ -531,3 +531,52 @@ test "bgguf honors -- option termination and uniform boolean flags" {
         assert run(["--", "--help"]) == 1u8
     }
 }
+
+test "bgguf M3 CLI contract: inspect alias, --version, --lines, --max-bytes, and CliErrorJson" {
+    let w: Vec<u8> = []
+    push_header(mut w, 3, 0, 2)
+    push_kv_head(mut w, "general.name", .String)
+    push_str(mut w, "demo")
+    push_kv_head(mut w, "general.architecture", .String)
+    push_str(mut w, "llama")
+    while w.len() % 32 != 0 {
+        w.push(0u8)
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/m.gguf", w)?
+
+        assert run(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("bgguf ${bcore.TOOLKIT_VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["-V", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("name")?.as_str()? == "bgguf"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["--version=bad", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "usage_error"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["inspect", "/m.gguf", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("name")?.as_str()? == "demo"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["kv", "/m.gguf", "--lines", "1", "--json"]) == 0
+        let kcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert kcur.field("truncated")?.as_bool()? == true
+        assert kcur.field("shown")?.as_u64()? == 1
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["inspect", "/nope.gguf", "--json"]) == 1
+        let ecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert ecur.field("code")?.as_str()? == "io_not_found"
+        assert ecur.field("path")?.as_str()? == "/nope.gguf"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["info", "/m.gguf", "--max-bytes", "8", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
+    }
+}

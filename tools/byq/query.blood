@@ -1252,25 +1252,57 @@ priv fn doc_keys_with_key(
 
 /// Format keys as bytes (single-pass pretty/compact JSON array or newline-delimited lines).
 priv fn format_keys_bytes(keys: Vec<str>, fmt: KeysFormat) -> std.bytes.Bytes {
+    format_keys_bytes_budget(keys, fmt, 0, 0) catch {
+        bcore.StreamLimitError { .. } => std.bytes.Bytes.new(),
+    }
+}
+
+/// Format keys as bytes honoring `--lines` and `--max-bytes` cleanly.
+@cold
+priv fn format_keys_bytes_budget(
+    keys: Vec<str>,
+    fmt: KeysFormat,
+    lines: u64,
+    max_bytes: u64,
+) -> std.bytes.Bytes fails { bcore.StreamLimitError } {
     if fmt.as_json {
-        let w = bjson.PrettyJson.new(fmt.pretty)
-        if keys.is_empty() {
-            w.empty_array()
-        } else {
-            w.begin_array()
-            for i in 0..keys.len() {
-                w.sep(i == 0)
-                w.str_val(keys[i])
-            }
-            w.end_array()
+        let keep = keys.len()
+        if lines > 0 && keep > lines {
+            keep = lines
         }
-        w.newline()
-        return bjson.PrettyJson.into_bytes(move w)
+        loop {
+            let w = bjson.PrettyJson.new(fmt.pretty)
+            if keep == 0 {
+                w.empty_array()
+            } else {
+                w.begin_array()
+                for i in 0..keep {
+                    w.sep(i == 0)
+                    w.str_val(keys[i])
+                }
+                w.end_array()
+            }
+            w.newline()
+            let b = bjson.PrettyJson.into_bytes(move w)
+            if max_bytes == 0 || b.len() <= max_bytes {
+                return b
+            }
+            if keep == 0 {
+                fail bcore.StreamLimitError { max_bytes }
+            }
+            keep = keep / 2
+        }
     }
     let out = std.bytes.Bytes.new()
     for k in keys {
         out.push_str(k)
         out.push_byte('\n')
+    }
+    if lines > 0 || max_bytes > 0 {
+        let (bounded, _) = bcore.apply_text_budget(out.into_str_lossy(), lines, max_bytes)
+        let res = std.bytes.Bytes.with_capacity(bounded.len())
+        res.push_str(bounded)
+        return res
     }
     out
 }
@@ -1286,6 +1318,21 @@ priv fn doc_all_to_json_bytes_with_key(
     opts: DocsOptions,
     sip_key: std.crypto.SipKey,
 ) -> std.bytes.Bytes fails { yaml.Error, QueryError } {
+    doc_all_to_json_bytes_budget(input, opts, 0, 0, sip_key) catch {
+        bcore.StreamLimitError { max_bytes } => fail QueryError { msg: "output exceeds --max-bytes ($max_bytes bytes)" },
+        e => fail e,
+    }
+}
+
+/// Convert all YAML documents in a multi-document stream with record-safe `--lines` and `--max-bytes` budgets.
+@inline(never)
+pub fn doc_all_to_json_bytes_budget(
+    input: [u8],
+    opts: DocsOptions,
+    lines: u64,
+    max_bytes: u64,
+    sip_key: std.crypto.SipKey,
+) -> std.bytes.Bytes fails { yaml.Error, QueryError, bcore.StreamLimitError } {
     let scratch = yaml.ParseScratch.new()
     let doc = yaml.Doc.new()
     yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
@@ -1294,26 +1341,45 @@ priv fn doc_all_to_json_bytes_with_key(
     let cap_hint = if opts.pretty { input.len() + 64 } else { (input.len() >> 1) + 64 }
 
     if opts.ndjson {
-        let w = bjson.PrettyJson.with_capacity(cap_hint, false)
+        let out = std.bytes.Bytes.with_capacity(if max_bytes > 0 && max_bytes < cap_hint { max_bytes } else { cap_hint })
+        let emitted: u64 = 0
         for i in 0..count {
-            match doc.doc_root(i) {
-                .Some(root) => write_node_json_core(doc, input, true, root, mut w, mut ctx, 0)?,
-                .None => w.null_val(),
+            if lines > 0 && emitted >= lines {
+                break
             }
-            w.newline()
+            let rw = bjson.PrettyJson.with_capacity(64, false)
+            match doc.doc_root(i) {
+                .Some(root) => write_node_json_core(doc, input, true, root, mut rw, mut ctx, 0)?,
+                .None => rw.null_val(),
+            }
+            rw.newline()
+            let rec = bjson.PrettyJson.into_bytes(move rw)
+            if max_bytes > 0 && out.len() + rec.len() > max_bytes {
+                if emitted == 0 {
+                    fail bcore.StreamLimitError { max_bytes }
+                }
+                break
+            }
+            out.push_bytes(rec.view_of())
+            emitted += 1
         }
-        return bjson.PrettyJson.into_bytes(move w)
+        return out
     }
 
+    let keep = if lines > 0 && lines < count { lines } else { count }
     let w = bjson.PrettyJson.with_capacity(cap_hint, opts.pretty)
-    if count == 0 {
+    if keep == 0 {
         w.empty_array()
         w.newline()
-        return bjson.PrettyJson.into_bytes(move w)
+        let out0 = bjson.PrettyJson.into_bytes(move w)
+        if max_bytes > 0 && out0.len() > max_bytes {
+            fail bcore.StreamLimitError { max_bytes }
+        }
+        return out0
     }
 
     w.begin_array()
-    for i in 0..count {
+    for i in 0..keep {
         w.sep(i == 0)
         match doc.doc_root(i) {
             .Some(root) => write_node_json_core(doc, input, true, root, mut w, mut ctx, 0)?,
@@ -1322,7 +1388,11 @@ priv fn doc_all_to_json_bytes_with_key(
     }
     w.end_array()
     w.newline()
-    bjson.PrettyJson.into_bytes(move w)
+    let out = bjson.PrettyJson.into_bytes(move w)
+    if max_bytes > 0 && out.len() > max_bytes {
+        fail bcore.StreamLimitError { max_bytes }
+    }
+    out
 }
 
 /// Format a `yaml.ErrorKind` as a concise label.
@@ -1464,8 +1534,14 @@ pub fn check_yaml(input: [u8], strict: bool) -> CheckResult {
 }
 
 /// Format a `CheckResult` as structured JSON.
-pub fn format_check_json(res: CheckResult) -> str {
-    let out = std.bytes.Bytes.with_capacity(128)
+priv fn format_check_json(res: CheckResult) -> str {
+    format_check_json_with_path(res, .None)
+}
+
+/// Format a `CheckResult` as structured JSON with an optional input `path`.
+@cold
+pub fn format_check_json_with_path(res: CheckResult, path_opt: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
     out.push_str("{\"ok\":")
     if res.ok { out.push_str("true") } else { out.push_str("false") }
     out.push_str(",\"strict\":")
@@ -1476,6 +1552,13 @@ pub fn format_check_json(res: CheckResult) -> str {
         out.push_str(",\"nodes\":")
         out.push_u64(res.nodes)
     } else {
+        out.push_str(",\"code\":\"parse_error\",\"message\":")
+        std.json.push_str(mut out, res.err_msg)
+        out.push_str(",\"path\":")
+        match path_opt {
+            .Some(p) => std.json.push_str(mut out, p),
+            .None => out.push_str("null"),
+        }
         out.push_str(",\"error\":{\"kind\":")
         std.json.push_str(mut out, res.err_kind)
         out.push_str(",\"line\":")

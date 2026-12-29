@@ -90,11 +90,16 @@ pub fn format_inspect_text(infos: [BinInfo]) -> str {
     out
 }
 
-/// Formats `bbin inspect` results as compact JSON (`{"files":[...]}`).
-pub fn format_inspect_json(infos: [BinInfo]) -> str {
+/// Formats `bbin inspect` results as compact JSON (`{"files":[...]}`), with optional `truncated` flag.
+priv fn format_inspect_json_budget(infos: [BinInfo], emit_truncated: bool, truncated: bool) -> str {
     let w = bjson.PrettyJson.with_capacity(64 + infos.len() * 320, false)
     w.begin_object()
-    w.key("files", true)
+    let first = true
+    if emit_truncated {
+        w.key("truncated", true); w.bool_val(truncated)
+        first = false
+    }
+    w.key("files", first)
     w.begin_array()
     for i in 0u64..infos.len() {
         w.sep(i == 0)
@@ -104,6 +109,11 @@ pub fn format_inspect_json(infos: [BinInfo]) -> str {
     w.end_object()
     w.newline()
     w.into_str()
+}
+
+/// Formats `bbin inspect` results as compact JSON (`{"files":[...]}`).
+pub fn format_inspect_json(infos: [BinInfo]) -> str {
+    format_inspect_json_budget(infos, false, false)
 }
 
 /// Formats `bbin check` results as compact plain text.
@@ -136,15 +146,18 @@ pub fn format_check_text(report: CheckReport) -> str {
     out
 }
 
-/// Formats `bbin check` results as compact structured JSON.
-pub fn format_check_json(report: CheckReport) -> str {
-    let w = bjson.PrettyJson.with_capacity(128 + report.files.len() * 360, false)
+/// Formats `bbin check` results as compact structured JSON, with optional `truncated` flag.
+priv fn format_check_json_parts(compliant: bool, files: [FileCheckResult], emit_truncated: bool, truncated: bool) -> str {
+    let w = bjson.PrettyJson.with_capacity(128 + files.len() * 360, false)
     w.begin_object()
-    w.key("compliant", true); w.bool_val(report.compliant)
+    w.key("compliant", true); w.bool_val(compliant)
+    if emit_truncated {
+        w.key("truncated", false); w.bool_val(truncated)
+    }
     w.key("files", false)
     w.begin_array()
-    for i in 0u64..report.files.len() {
-        let fr = report.files[i]
+    for i in 0u64..files.len() {
+        let fr = files[i]
         w.sep(i == 0)
         w.begin_object()
         w.key("path", true); w.str_val(fr.info.path)
@@ -180,6 +193,11 @@ pub fn format_check_json(report: CheckReport) -> str {
     w.into_str()
 }
 
+/// Formats `bbin check` results as compact structured JSON.
+pub fn format_check_json(report: CheckReport) -> str {
+    format_check_json_parts(report.compliant, report.files.view_of(), false, false)
+}
+
 priv fn fmt_signed_delta(d: i64) -> str {
     if d > 0 { "+$d" } else { "$d" }
 }
@@ -207,12 +225,15 @@ pub fn format_compare_text(r: CompareReport) -> str {
     out
 }
 
-/// Formats `bbin compare` delta as compact structured JSON.
-pub fn format_compare_json(r: CompareReport) -> str {
+/// Formats `bbin compare` delta as compact structured JSON, with optional `truncated` flag.
+priv fn format_compare_json_budget(r: CompareReport, emit_truncated: bool, truncated: bool) -> str {
     let w = bjson.PrettyJson.with_capacity(384, false)
     w.begin_object()
     w.key("path_a", true); w.str_val(r.path_a)
     w.key("path_b", false); w.str_val(r.path_b)
+    if emit_truncated {
+        w.key("truncated", false); w.bool_val(truncated)
+    }
     w.key("abi_changed", false); w.bool_val(r.abi_changed)
     w.key("size_a", false); w.u64_val(r.size_a)
     w.key("size_b", false); w.u64_val(r.size_b)
@@ -240,4 +261,9 @@ pub fn format_compare_json(r: CompareReport) -> str {
     w.end_object()
     w.newline()
     w.into_str()
+}
+
+/// Formats `bbin compare` delta as compact structured JSON.
+priv fn format_compare_json(r: CompareReport) -> str {
+    format_compare_json_budget(r, false, false)
 }

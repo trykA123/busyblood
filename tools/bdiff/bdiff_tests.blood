@@ -299,7 +299,7 @@ test "zero-size readable pseudo-files (/proc/version vs /proc/uptime) are read a
             let tmp = std.r#test.TempDir.with_prefix("bdiff-proc-")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let ver_copy = tmp.join("version.txt")?
-            let m = bfile.open_ro_map_or_stream("/proc/version", MAX_STREAM_BYTES)?
+            let m = bio.open_ro_map_or_stream("/proc/version", MAX_STREAM_BYTES)?
             defer bcore.close_read_map_quiet(move m)
             let copy_bytes: Vec<u8> = Vec.with_capacity(m.view_of().len())
             copy_bytes.push_bytes(m.view_of())
@@ -411,4 +411,66 @@ test "deterministic property test: stat hunks and line counts match diff and uni
         assert summary.removed == json_removed
         assert summary.removed == emitted_dels
     }
+}
+
+test "version flags, porcelain, unified json errors, and output budgets" {
+    let (v1, vo1, ve1) = run_with_memfs([], ["--version"])?
+    assert v1 == 0u8 && ve1 == "" && vo1.contains("bdiff ${bcore.TOOLKIT_VERSION}")
+
+    let (v2, vo2, ve2) = run_with_memfs([], ["-V", "--json"])?
+    assert v2 == 0u8 && ve2 == ""
+    let vcur = std.json.Cursor.new(vo2)
+    assert vcur.field("name")?.as_str()? == "bdiff"
+    assert vcur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+
+    let (v3, vo3, ve3) = run_with_memfs([], ["--version=1", "--json"])?
+    assert v3 == 2u8 && ve3 == ""
+    let ecur = std.json.Cursor.new(vo3)
+    assert !(ecur.field("ok")?.as_bool()?) && ecur.field("code")?.as_str()? == "usage_error"
+
+    let files: Vec<(str, Vec<u8>)> = [
+        ("a.txt", std.bytes.of_str("a\nb\nc\nd\ne\n")),
+        ("b.txt", std.bytes.of_str("A\nb\nc\nd\nE\n")),
+    ]
+    let (pc, po, pe) = run_with_memfs(files, ["--porcelain", "a.txt", "b.txt"])?
+    assert pc == 0u8 && pe == "" && po == "2\t2\t1\ta.txt\tb.txt\n"
+
+    // --stat emits the same machine-readable 5-column TSV as --porcelain; `bdiff stat` keeps human text
+    let (sc1, so1, se1) = run_with_memfs(files, ["--stat", "a.txt", "b.txt"])?
+    assert sc1 == 0u8 && se1 == "" && so1 == "2\t2\t1\ta.txt\tb.txt\n"
+    let (sc2, so2, se2) = run_with_memfs(files, ["diff", "a.txt", "b.txt", "--stat"])?
+    assert sc2 == 0u8 && se2 == "" && so2 == "2\t2\t1\ta.txt\tb.txt\n"
+    let (sc3, so3, se3) = run_with_memfs(files, ["stat", "a.txt", "b.txt"])?
+    assert sc3 == 0u8 && se3 == "" && so3 == "a.txt -> b.txt: +2 -2 (1 hunk)\n"
+
+    // Invalid --json=<bad> alongside --version fails with rc=2
+    let (vb, _, vbe) = run_with_memfs([], ["--version", "--json=bad"])?
+    assert vb == 2u8 && !vbe.is_empty()
+
+    // Missing file with --json emits unified CliErrorJson on stdout, empty stderr, preserving exit codes
+    let (mc1, mo1, me1) = run_with_memfs(files, ["diff", "a.txt", "nope.txt", "--json"])?
+    assert mc1 == 1u8 && me1 == ""
+    let mcur1 = std.json.Cursor.new(mo1)
+    assert !(mcur1.field("ok")?.as_bool()?) && mcur1.field("code")?.as_str()? == "io_not_found"
+    assert mcur1.field("path")?.as_str()? == "nope.txt"
+
+    let (mc2, mo2, me2) = run_with_memfs(files, ["check", "a.txt", "nope.txt", "--json"])?
+    assert mc2 == 2u8 && me2 == ""
+    let mcur2 = std.json.Cursor.new(mo2)
+    assert mcur2.field("code")?.as_str()? == "io_not_found"
+
+    // Budget caps: --lines and --max-bytes
+    let (bc1, bo1, _) = run_with_memfs(files, ["diff", "a.txt", "b.txt", "--context=0", "--json", "--lines", "1"])?
+    assert bc1 == 0u8
+    let bcur = std.json.Cursor.new(bo1)
+    assert bcur.field("truncated")?.as_bool()? == true
+    assert bcur.field("hunk_count")?.as_u64()? == 2
+
+    let (bc2, bo2, be2) = run_with_memfs(files, ["diff", "a.txt", "b.txt", "--json", "--max-bytes", "10"])?
+    assert bc2 == 2u8 && be2 == ""
+    let lcur = std.json.Cursor.new(bo2)
+    assert lcur.field("code")?.as_str()? == "io_limit"
+
+    let (tc, to, _) = run_with_memfs(files, ["diff", "a.txt", "b.txt", "--no-color", "--lines", "2", "--quiet"])?
+    assert tc == 0u8 && to.lines().len() <= 2
 }

@@ -24,8 +24,10 @@ priv struct CliConfig {
     priv diag_format: DiagFormat,
     priv as_json: bool,
     priv keep_ansi: bool,
+    priv budget: bcore.OutputBudget,
 }
 
+@cold
 priv fn help_config() -> CliConfig {
     CliConfig {
         mode: .Help,
@@ -36,14 +38,16 @@ priv fn help_config() -> CliConfig {
         diag_format: .Auto,
         as_json: false,
         keep_ansi: false,
+        budget: bcore.OutputBudget.default(),
     }
 }
 
+@cold
 priv fn help_text() -> str {
-    "blog - ANSI-stripping structured log triage, error deduplicator, and compiler diagnostics parser\n\nUSAGE:\n  blog [triage] [FILE|-] [--top N] [--min-level all|warn|error] [--json] [--keep-ansi]\n  blog strip [FILE|-] [--json]\n  blog diagnostics [FILE|-] [--format auto|cargo|blood] [--min-level error|warn|all] [--top N] [--json]\n\nOPTIONS:\n  --format FORMAT      Diagnostics format: auto, cargo, blood (default: auto)\n  --top N              Max deduplicated groups/diagnostics to show (default: 20)\n  --min-level LEVEL    Minimum severity (triage: all|warn|error; diagnostics: error|warn|note|help|all)\n  --json               Emit structured JSON output\n  --keep-ansi          Preserve ANSI escape sequences instead of stripping (triage only)\n  -h, --help           Show this help message\n\nINPUT:\n  Pass a file path, '-' for stdin, or pipe data directly on stdin.\n"
+    "blog - ANSI-stripping structured log triage, error deduplicator, and compiler diagnostics parser\n\nUSAGE:\n  blog [triage] [FILE|-] [--top N] [--min-level all|warn|error] [--json] [--keep-ansi]\n  blog strip [FILE|-] [--json]\n  blog diagnostics [FILE|-] [--format auto|cargo|blood] [--min-level error|warn|all] [--top N] [--json]\n\nOPTIONS:\n  --format FORMAT      Diagnostics format: auto, cargo, blood (default: auto)\n  --top N              Max deduplicated groups/diagnostics to show (default: 20)\n  --min-level LEVEL    Minimum severity (triage: all|warn|error; diagnostics: error|warn|note|help|all)\n  --json               Emit structured JSON output\n  --keep-ansi          Preserve ANSI escape sequences instead of stripping (triage only)\n  --lines N            Cap output lines/items (`0` = unlimited)\n  --max-bytes N        Cap output bytes (`0` = unlimited)\n  --quiet              Suppress non-error informational warnings\n  -V, --version        Print version information\n  -h, --help           Show this help message\n\nINPUT:\n  Pass a file path, '-' for stdin, or pipe data directly on stdin.\n"
 }
 
-@inline(never)
+@cold
 priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.UsageError } {
     let cur = bcore.ArgCursor.new(args)
     let mode: Mode = .Triage
@@ -55,6 +59,7 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.UsageError } {
     let format_set = false
     let as_json = false
     let keep_ansi = false
+    let budget = bcore.OutputBudget.default()
 
     while cur.next() is .Some(item) {
         match item {
@@ -68,6 +73,8 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.UsageError } {
                     keep_ansi = bcore.parse_bool_flag("--keep-ansi", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
                 } else if name == "--top" {
                     top = cur.take_u64("--top", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if budget.parse_flag(mut cur, name, inline.clone()) catch { e => fail bcore.UsageError { msg: e.msg } } {
+                    ()
                 } else if name == "--format" {
                     let v = cur.take_value("--format", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
                     let .Some(fmt) = parse_diag_format(v) else {
@@ -143,6 +150,7 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.UsageError } {
         diag_format,
         as_json,
         keep_ansi,
+        budget,
     }
 }
 
@@ -181,31 +189,127 @@ priv fn write_stripped_stream(raw: [u8]) needs { std.sys.Stdio } fails { std.sys
     }
 }
 
+@cold
+priv fn emit_io_limit(max_bytes: u64, path_opt: Option<str>) -> u8 needs { std.sys.Stdio } {
+    bio.emit_cli_error("blog", true, "io_limit", "JSON output exceeds --max-bytes ($max_bytes bytes)", path_opt, 2u8)
+}
+
+@cold
+priv fn emit_io_err(json_mode: bool, e: std.sys.IoError, path_opt: Option<str>) -> u8 needs { std.sys.Stdio } {
+    let p_opt: Option<str> = if !e.path.is_empty() { .Some(e.path.clone()) } else { path_opt }
+    bio.emit_cli_error("blog", json_mode, bcore.io_error_code(e.kind), bcore.format_io_error(e), p_opt, 1u8)
+}
+
+@cold
+priv fn emit_rand_err(json_mode: bool, e: std.os.Errno, path_opt: Option<str>) -> u8 needs { std.sys.Stdio } {
+    bio.emit_cli_error("blog", json_mode, "io_error", bseed.format_random_error(e), path_opt, 1u8)
+}
+
+@cold
+priv fn check_version_flag(args: [str], json_hint: bool) -> Option<u8> needs { std.sys.Stdio } {
+    let ver_opt = bcore.scan_version_flag(args, 0) catch {
+        e => return .Some(bio.emit_cli_error("blog", json_hint, "usage_error", e.msg, .None, 2u8)),
+    }
+    if ver_opt is .Some(vjson) {
+        return .Some(bio.write_stdout("blog", bcore.format_version_output("blog", bcore.TOOLKIT_VERSION, vjson)))
+    }
+    .None
+}
+
+@cold
+priv fn emit_triage_budget_json(mut report: TriageReport, budget: bcore.OutputBudget) -> u8 needs { std.sys.Stdio } {
+    if budget.lines > 0 && budget.lines < report.groups.len() {
+        report.groups.truncate(budget.lines)
+        report.summary.shown = report.groups.len()
+    }
+    loop {
+        let out = format_report_json(report)
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+            return bio.write_stdout("blog", out)
+        }
+        if report.groups.is_empty() {
+            return emit_io_limit(budget.max_bytes, .None)
+        }
+        report.groups.truncate(report.groups.len() - 1)
+        report.summary.shown = report.groups.len()
+    }
+    2u8
+}
+
+@cold
+priv fn emit_diag_budget_json(mut diag_report: DiagReport, budget: bcore.OutputBudget, has_malformed: bool) -> u8 needs { std.sys.Stdio } {
+    if budget.lines > 0 && budget.lines < diag_report.diagnostics.len() {
+        diag_report.diagnostics.truncate(budget.lines)
+        diag_report.summary.shown = diag_report.diagnostics.len()
+        diag_report.truncated = true
+        diag_report.complete = false
+    }
+    loop {
+        let out = format_diag_json(diag_report)
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+            let wrc = bio.write_stdout("blog", out)
+            if wrc != 0 { return wrc }
+            return if has_malformed { 1u8 } else { 0u8 }
+        }
+        if diag_report.diagnostics.is_empty() {
+            return emit_io_limit(budget.max_bytes, .None)
+        }
+        diag_report.diagnostics.truncate(diag_report.diagnostics.len() - 1)
+        diag_report.summary.shown = diag_report.diagnostics.len()
+        diag_report.truncated = true
+        diag_report.complete = false
+    }
+    2u8
+}
+
+@cold
+priv fn emit_text_with_budget(text: str, budget: bcore.OutputBudget) -> u8 needs { std.sys.Stdio } {
+    let (bounded, _) = budget.apply_text(text)
+    bio.write_stdout("blog", bounded)
+}
+
+@cold
+priv fn emit_strip_budget(raw: [u8], cfg: CliConfig) -> u8 needs { std.sys.Stdio } {
+    if cfg.as_json {
+        let stripped = strip_ansi_bytes(raw)
+        let json = format_strip_json(raw.len(), stripped.view_of())
+        if cfg.budget.max_bytes > 0 && json.len() > cfg.budget.max_bytes {
+            return emit_io_limit(cfg.budget.max_bytes, cfg.input_path)
+        }
+        return bio.write_stdout("blog", json)
+    }
+    let stripped = strip_ansi_bytes(raw)
+    let txt = std.text.from_utf8_lossy(stripped.view_of())
+    emit_text_with_budget(txt, cfg.budget)
+}
+
 /// Run the `blog` CLI with explicit arguments (testable under virtual `Fs`/`Stdio`/`Random`/`Tasks` layers).
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    if check_version_flag(args.view_of(), json_hint) is .Some(vrc) {
+        return vrc
+    }
+
     let cfg = try {
         parse_args(args)?
     } catch {
         bcore.UsageError { msg } => {
-            std.sys.Stdio.eprintln("blog: $msg")
-            return 2
+            return bio.emit_cli_error("blog", json_hint, "usage_error", msg, .None, 2u8)
         },
     }
 
     if cfg.mode is .Help {
-        return bstdio.write_stdout("blog", help_text())
+        return bio.write_stdout("blog", help_text())
     }
 
     let raw_map = try {
-        binput.open_input_map(cfg.input_path, MAX_STDIN_BYTES)?
+        bio.open_input_map(cfg.input_path, MAX_STDIN_BYTES)?
     } catch {
         bcore.TtyInputError {} => {
-            std.sys.Stdio.eprintln("blog: no input file and stdin is a TTY (pass a file, '-', or pipe stdin; use --help)")
-            return 2
+            return bio.emit_cli_error("blog", cfg.as_json, "tty_input", "no input file and stdin is a TTY (pass a file, '-', or pipe stdin; use --help)", cfg.input_path, 2u8)
         },
         e => {
-            std.sys.Stdio.eprintln("blog: ${bcore.format_io_error(e)}")
-            return 1
+            return emit_io_err(cfg.as_json, e, cfg.input_path)
         },
     }
     defer bcore.close_read_map_quiet(move raw_map)
@@ -216,21 +320,17 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         std.os.Errno { .. } => false,
     }
 
+    let has_budget = cfg.budget.lines > 0 || cfg.budget.max_bytes > 0
+
     if cfg.mode is .Strip {
-        if cfg.as_json {
-            let raw = raw_map.view_of()
-            let stripped = strip_ansi_bytes(raw)
-            let json = format_strip_json(raw.len(), stripped.view_of())
-            return bstdio.write_stdout("blog", json)
+        if cfg.as_json || has_budget {
+            return emit_strip_budget(raw_map.view_of(), cfg)
         }
         return try {
             write_stripped_stream(raw_map.view_of())?
             0
         } catch {
-            e => {
-                std.sys.Stdio.eprintln("blog: ${bcore.format_io_error(e)}")
-                1
-            },
+            e => emit_io_err(false, e, cfg.input_path),
         }
     }
 
@@ -243,18 +343,23 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         let diag_report = try {
             diagnostics_bytes(raw_map.view_of(), diag_opts)?
         } catch {
-            e => {
-                std.sys.Stdio.eprintln("blog: ${bseed.format_random_error(e)}")
-                return 1
-            },
+            e => return emit_rand_err(cfg.as_json, e, cfg.input_path),
         }
         let has_malformed = diag_report.malformed_lines > 0
-        let output = if cfg.as_json {
-            format_diag_json(diag_report)
-        } else {
-            format_diag_text(diag_report)
+        if cfg.as_json {
+            if has_budget {
+                return emit_diag_budget_json(mut diag_report, cfg.budget, has_malformed)
+            }
+            let wrc = bio.write_stdout("blog", format_diag_json(diag_report))
+            if wrc != 0 { return wrc }
+            return if has_malformed { 1 } else { 0 }
         }
-        let wrc = bstdio.write_stdout("blog", output)
+        let output = format_diag_text(diag_report)
+        let wrc = if has_budget {
+            emit_text_with_budget(output, cfg.budget)
+        } else {
+            bio.write_stdout("blog", output)
+        }
         if wrc != 0 {
             return wrc
         }
@@ -269,18 +374,21 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let report = try {
         triage_bytes(raw_map.view_of(), opts)?
     } catch {
-        e => {
-            std.sys.Stdio.eprintln("blog: ${bseed.format_random_error(e)}")
-            return 1
-        },
+        e => return emit_rand_err(cfg.as_json, e, cfg.input_path),
     }
 
-    let output = if cfg.as_json {
-        format_report_json(report)
-    } else {
-        format_report_text(report)
+    if cfg.as_json {
+        if has_budget {
+            return emit_triage_budget_json(mut report, cfg.budget)
+        }
+        return bio.write_stdout("blog", format_report_json(report))
     }
-    bstdio.write_stdout("blog", output)
+    let output = format_report_text(report)
+    if has_budget {
+        emit_text_with_budget(output, cfg.budget)
+    } else {
+        bio.write_stdout("blog", output)
+    }
 }
 
 pub fn main() -> u8 {

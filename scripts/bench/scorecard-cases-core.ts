@@ -178,16 +178,19 @@ export function buildScorecardCasesPart1(binDir: string, corpusDir: string): Wor
       strongCmd: `yq '.services | to_entries | map({"name":.key,"image":.value.image,"ports":.value.ports,"depends_on":.value.depends_on})' ${q(c("compose-services.yml"))}`,
       bloodLabel: "byq services --json",
       bloodCmd: `${bin("byq")} services ${q(c("compose-services.yml"))} --json`,
-      verifyRecall: (out) => {
+      verifyRecall: (out, bdir, cdir) => {
         const j = JSON.parse(out);
         const app0 = j.services?.find((s: any) => s.name === "app_0");
+        const allR = runSh(`${q(join(bdir, "byq"))} services ${q(join(cdir, "compose-services.yml"))} --all --json`);
+        const allJ = allR.rc === 0 ? JSON.parse(allR.stdout) : null;
         const checks = [
-          j.total_services === 202,
+          j.total_services === 202 && j.matched_services === 202 && j.shown_services === 20 && j.truncated === true && Array.isArray(j.services) && j.services.length === 20,
           Boolean(app0 && app0.image === "ghcr.io/org/app-0:1.0"),
           Boolean(app0 && Array.isArray(app0.depends_on) && app0.depends_on.includes("postgres")),
           Boolean(app0 && Array.isArray(app0.ports) && app0.ports.length === 1),
+          Boolean(allJ && allJ.shown_services === 202 && allJ.truncated === false && Array.isArray(allJ.services) && allJ.services.length === 202),
         ];
-        return makeRes(checks.filter(Boolean).length, checks.length, "202 services + image/ports/depends_on parity");
+        return makeRes(checks.filter(Boolean).length, checks.length, "top-20 cap + 202 services (--all) + image/ports/depends_on parity");
       },
       verifyPrecision: (out) => makeRes(!out.includes("COMPOSE_BENCH_CANARY_") ? 1 : 0, 1, "0/0 secret env values leaked"),
     },

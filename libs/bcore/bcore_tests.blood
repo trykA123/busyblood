@@ -156,3 +156,115 @@ test "fmt_fixed2, fmt_bytes_human, fmt_duration_ms, and hex_encode work" {
     push_hex(mut hex_buf, sample)
     assert hex_buf.into_str_lossy() == "000afeff"
 }
+
+test "version helpers expose 0.2.0, 0.0.26, host_arch, and --version/--json scanning" {
+    assert TOOLKIT_VERSION == "0.2.0"
+    assert BLOOD_TOOLCHAIN_VERSION == "0.0.26"
+    let arch = host_arch()
+    assert arch == "x86_64" || arch == "aarch64" || arch == "unknown"
+
+    let vt = format_version_text("bgit", TOOLKIT_VERSION)
+    assert vt == "bgit 0.2.0 (blood 0.0.26; blood; $arch)\n"
+
+    let vj = format_version_json("bgit", TOOLKIT_VERSION)
+    assert vj.ends_with("\n")
+    let cur = std.json.Cursor.new(vj)
+    assert cur.field("name")?.as_str()? == "bgit"
+    assert cur.field("version")?.as_str()? == "0.2.0"
+    assert cur.field("blood")?.as_str()? == "0.0.26"
+    assert cur.field("impl")?.as_str()? == "blood"
+    assert cur.field("arch")?.as_str()? == arch
+
+    assert format_version_output("bgit", "0.2.0", false) == vt
+    assert format_version_output("bgit", "0.2.0", true) == vj
+
+    let v_none: Vec<str> = ["--help", "--", "--version"]
+    assert scan_version_flag(v_none.view_of(), 0)? == .None
+
+    let v_text: Vec<str> = ["-V"]
+    assert scan_version_flag(v_text.view_of(), 0)? == .Some(false)
+
+    let v_json: Vec<str> = ["--json", "--version"]
+    assert scan_version_flag(v_json.view_of(), 0)? == .Some(true)
+
+    let v_json_rev: Vec<str> = ["-V", "--json=true"]
+    assert scan_version_flag(v_json_rev.view_of(), 0)? == .Some(true)
+
+    let v_bad1: Vec<str> = ["--version=1"]
+    assert (try scan_version_flag(v_bad1.view_of(), 0)).is_err()
+
+    let v_bad2: Vec<str> = ["-V=1"]
+    assert (try scan_version_flag(v_bad2.view_of(), 0)).is_err()
+
+    let v_bad_json1: Vec<str> = ["--version", "--json=bad"]
+    assert (try scan_version_flag(v_bad_json1.view_of(), 0)).is_err()
+
+    let v_bad_json2: Vec<str> = ["--json=maybe", "-V"]
+    assert (try scan_version_flag(v_bad_json2.view_of(), 0)).is_err()
+
+    let v_bad_json3: Vec<str> = ["-V", "--json="]
+    assert (try scan_version_flag(v_bad_json3.view_of(), 0)).is_err()
+
+    let v_bad_json4: Vec<str> = ["--json=bad", "--version", "--json=true"]
+    assert (try scan_version_flag(v_bad_json4.view_of(), 0)).is_err()
+
+    let v_json_false: Vec<str> = ["--json=true", "--version", "--json=false"]
+    assert scan_version_flag(v_json_false.view_of(), 0)? == .Some(false)
+
+    let v_after_dd: Vec<str> = ["--version", "--", "--json=bad"]
+    assert scan_version_flag(v_after_dd.view_of(), 0)? == .Some(false)
+
+    let v_no_ver_bad_json: Vec<str> = ["--json=bad", "info"]
+    assert scan_version_flag(v_no_ver_bad_json.view_of(), 0)? == .None
+}
+
+test "OutputBudget and apply_text_budget cap lines and UTF-8 bytes cleanly" {
+    let b = OutputBudget.default()
+    assert b.lines == 0 && b.max_bytes == 0 && !b.quiet
+
+    let cur = ArgCursor.new(["--lines", "2", "--max-bytes=16", "--quiet", "--other"])
+    while cur.next() is .Some(item) {
+        if item is .Flag { name, inline } {
+            if !b.parse_flag(mut cur, name, move inline)? {
+                assert name == "--other"
+            }
+        }
+    }
+    assert b.lines == 2 && b.max_bytes == 16 && b.quiet
+
+    let sample = "line1\nline2\nline3\n"
+    let (s_unlim, t_unlim) = apply_text_budget(sample, 0, 0)
+    assert s_unlim == sample && !t_unlim
+
+    let (s_l2, t_l2) = apply_text_budget(sample, 2, 0)
+    assert s_l2 == "line1\nline2\n" && t_l2
+
+    let (s_l3, t_l3) = apply_text_budget(sample, 3, 0)
+    assert s_l3 == sample && !t_l3
+
+    let (s_b, t_b) = b.apply_text(sample)
+    assert s_b == "line1\nline2\n" && t_b
+
+    // Multi-byte UTF-8 boundary: 4-byte rocket emojis must never be split
+    let rockets = "\u{1F680}\u{1F680}\u{1F680}"
+    let (s_u, t_u) = apply_text_budget(rockets, 0, 6)
+    assert s_u == "\u{1F680}" && s_u.len() == 4 && t_u
+    let (s_u3, t_u3) = apply_text_budget(rockets, 0, 3)
+    assert s_u3 == "" && t_u3
+}
+
+test "io_error_code maps every IoKind variant to stable snake_case code" {
+    assert io_error_code(.NotFound) == "io_not_found"
+    assert io_error_code(.Denied) == "io_denied"
+    assert io_error_code(.NotPermitted) == "io_not_permitted"
+    assert io_error_code(.Exists) == "io_exists"
+    assert io_error_code(.NotDir) == "io_not_dir"
+    assert io_error_code(.IsDir) == "io_is_dir"
+    assert io_error_code(.NotEmpty) == "io_not_empty"
+    assert io_error_code(.Invalid) == "io_invalid"
+    assert io_error_code(.TimedOut) == "io_timed_out"
+    assert io_error_code(.BrokenPipe) == "io_broken_pipe"
+    assert io_error_code(.UnexpectedEof) == "io_eof"
+    assert io_error_code(.WouldBlock) == "io_would_block"
+    assert io_error_code(.Other { code: 5 }) == "io_error"
+}

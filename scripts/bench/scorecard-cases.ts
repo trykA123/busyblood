@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildScorecardCasesPart1 } from "./scorecard-cases-core.ts";
 import { buildScorecardCasesPart2 } from "./scorecard-cases-ext.ts";
+import { buildScorecardCasesV020 } from "./scorecard-cases-v020.ts";
 
 export interface EvalResult {
   passed: number;
@@ -76,5 +77,6 @@ export function buildScorecardCases(binDir: string, corpusDir: string): Workflow
   return [
     ...buildScorecardCasesPart1(binDir, corpusDir),
     ...buildScorecardCasesPart2(binDir, corpusDir),
+    ...buildScorecardCasesV020(binDir, corpusDir),
   ];
 }

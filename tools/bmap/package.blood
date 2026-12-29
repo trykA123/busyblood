@@ -7,7 +7,8 @@ Package {
     test_caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
-        Dep { name: "bstdio", source: .Path { path: "../../libs/bstdio" }, caps: [.Stdio] }
+        Dep { name: "bjson", source: .Path { path: "../../libs/bjson" }, caps: [] }
+        Dep { name: "bio", source: .Path { path: "../../libs/bio" }, caps: [.Fs, .Stdio] }
         Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "syntax", source: .Blood, caps: [] }
     ]

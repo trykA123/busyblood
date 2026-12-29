@@ -16,6 +16,10 @@ Options:
   --pretty, -p           Pretty-print JSON output (for json subcommand)
   --attr NAME, -a NAME   Extract decoded attribute value in query
   --json                 Emit compact JSON output
+  --lines N              Cap output lines/items (`0` = unlimited)
+  --max-bytes N          Cap output bytes (`0` = unlimited)
+  --quiet                Suppress non-error informational notices
+  -V, --version          Print version information
   -h, --help             Show this help message
 """
 
@@ -34,18 +38,19 @@ priv struct CliConfig {
     priv as_json: bool,
     priv attr_opt: Option<str>,
     priv pos: Vec<str>,
+    priv budget: bcore.OutputBudget,
 }
 
 priv fn help_config() -> CliConfig {
-    CliConfig { mode: .Help, pretty: false, as_json: false, attr_opt: .None, pos: [] }
+    CliConfig { mode: .Help, pretty: false, as_json: false, attr_opt: .None, pos: [], budget: bcore.OutputBudget.default() }
 }
 
 priv fn write_help() -> u8 needs { std.sys.Stdio } {
-    bstdio.write_stdout("bxml", "$USAGE\n")
+    bio.write_stdout("bxml", "$USAGE\n")
 }
 
-priv fn fail_usage(msg: str) -> u8 needs { std.sys.Stdio } {
-    bstdio.fail_usage("bxml", msg)
+priv fn fail_usage(json_mode: bool, msg: str) -> u8 needs { std.sys.Stdio } {
+    bio.emit_cli_error("bxml", json_mode, "usage_error", msg, .None, 2u8)
 }
 
 priv fn mode_name(m: Mode) -> str {
@@ -64,6 +69,7 @@ priv fn parse_subcmd(mode: Mode, args: [str]) -> CliConfig fails { bcore.UsageEr
     let as_json = false
     let attr_opt: Option<str> = .None
     let pos: Vec<str> = []
+    let budget = bcore.OutputBudget.default()
 
     while cur.next() is .Some(item) {
         match item {
@@ -73,6 +79,8 @@ priv fn parse_subcmd(mode: Mode, args: [str]) -> CliConfig fails { bcore.UsageEr
                     return help_config()
                 } else if name == "--json" {
                     as_json = bcore.parse_bool_flag("--json", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if budget.parse_flag(mut cur, name, inline.clone()) catch { e => fail bcore.UsageError { msg: e.msg } } {
+                    ()
                 } else if (name == "--pretty" || name == "-p") && (mode is .Json) {
                     pretty = bcore.parse_bool_flag(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
                 } else if (name == "--attr" || name == "-a") && (mode is .Query) {
@@ -98,19 +106,45 @@ priv fn parse_subcmd(mode: Mode, args: [str]) -> CliConfig fails { bcore.UsageEr
         },
         .Help => {},
     }
-    CliConfig { mode, pretty, as_json, attr_opt: move attr_opt, pos: move pos }
+    CliConfig { mode, pretty, as_json, attr_opt: move attr_opt, pos: move pos, budget }
+}
+
+priv fn apply_raw_text_budget(raw: [u8], budget: bcore.OutputBudget) -> std.bytes.Bytes {
+    if budget.lines == 0 && budget.max_bytes == 0 {
+        let out = std.bytes.Bytes.with_capacity(raw.len)
+        out.push_bytes(raw)
+        return out
+    }
+    match (try std.text.from_utf8_slice(raw)) {
+        .Ok(s) => {
+            let (bounded, _) = budget.apply_text(s)
+            let b: [u8] = bounded
+            let out = std.bytes.Bytes.with_capacity(b.len)
+            out.push_bytes(b)
+            out
+        },
+        .Err(_) => {
+            let end = raw.len
+            if budget.max_bytes > 0 && end > budget.max_bytes { end = budget.max_bytes }
+            let out = std.bytes.Bytes.with_capacity(end)
+            out.push_bytes(raw[0..end])
+            out
+        },
+    }
 }
 
 priv fn run_streaming_stats(
     file_opt: Option<str>,
     as_json: bool,
+    budget: bcore.OutputBudget,
     sip_key: std.crypto.SipKey,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let out = try {
-        let stats = match file_opt {
+    let budget_active = budget.lines > 0 || budget.max_bytes > 0
+    let stats = try {
+        match file_opt {
             .None => {
                 if std.sys.Stdio.is_tty(0) {
-                    return fail_usage("no input file and stdin is a TTY (pass a file, '-', or pipe stdin)")
+                    return bio.emit_cli_error("bxml", as_json, "tty_input", "no input file and stdin is a TTY (pass a file, '-', or pipe stdin)", .None, 2u8)
                 }
                 let total_in: u64 = 0
                 stream_stats_from_chunks(sip_key, { mut buf =>
@@ -155,18 +189,36 @@ priv fn run_streaming_stats(
                 }
             },
         }
-        format_stats_bytes(stats, as_json)
     } catch {
         std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("bxml: ${bcore.format_io_error(std.sys.IoError { kind, path })}")
-            return 1
+            let p_opt: Option<str> = if path.is_empty() { file_opt.clone() } else { .Some(path.clone()) }
+            return bio.emit_cli_error("bxml", as_json, bcore.io_error_code(kind), bcore.format_io_error(std.sys.IoError { kind, path }), p_opt, 1u8)
         },
         e => {
-            std.sys.Stdio.eprintln("bxml: ${format_tool_error(e)}")
-            return 1
+            return bio.emit_cli_error("bxml", as_json, "parse_error", format_tool_error(e), file_opt, 1u8)
         },
     }
-    bstdio.write_stdout_bytes("bxml", out.view_of())
+    if !as_json {
+        let out = apply_raw_text_budget(format_stats_bytes(stats, false).view_of(), budget)
+        return bio.write_stdout_bytes("bxml", out.view_of())
+    }
+    let trunc = false
+    if budget.lines > 0 && stats.tags.len() > budget.lines {
+        stats.tags.truncate(budget.lines)
+        trunc = true
+    }
+    loop {
+        let out = format_stats_bytes_budget(stats, true, budget_active || trunc, trunc)
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+            return bio.write_stdout_bytes("bxml", out.view_of())
+        }
+        if stats.tags.is_empty() {
+            return bio.emit_cli_error("bxml", true, "io_limit", "JSON output exceeds --max-bytes (${budget.max_bytes} bytes)", file_opt, 2u8)
+        }
+        stats.tags.truncate(stats.tags.len() - 1)
+        trunc = true
+    }
+    2u8
 }
 
 /// Runs the `bxml` CLI with explicit argv (excluding program name).
@@ -176,6 +228,14 @@ pub fn run_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Ra
             return write_help()
         }
     }
+    let json_hint = bcore.prescan_json(args, 0)
+    let ver_opt = bcore.scan_version_flag(args, 0) catch {
+        e => return fail_usage(json_hint, e.msg),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bxml", bcore.format_version_output("bxml", bcore.TOOLKIT_VERSION, vjson))
+    }
+
     let mode: Mode = .Json
     let sub_args = args
     if !args.is_empty() {
@@ -198,10 +258,11 @@ pub fn run_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Ra
         }
     }
 
+    let sub_json_hint = bcore.prescan_json(sub_args, 0)
     let cfg = try {
         parse_subcmd(mode, sub_args)?
     } catch {
-        bcore.UsageError { msg } => return fail_usage(msg),
+        bcore.UsageError { msg } => return fail_usage(sub_json_hint, msg),
     }
 
     if cfg.mode is .Help {
@@ -213,12 +274,12 @@ pub fn run_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Ra
             bseed.random_sip_key()?
         } catch {
             e => {
-                std.sys.Stdio.eprintln("bxml: ${bseed.format_random_error(e)}")
-                return 1
+                let fopt: Option<str> = if cfg.pos.len() == 1 { .Some(cfg.pos[0].clone()) } else { .None }
+                return bio.emit_cli_error("bxml", cfg.as_json, "io_error", bseed.format_random_error(e), fopt, 1u8)
             },
         }
         let file_opt: Option<str> = if cfg.pos.len() == 1 { .Some(cfg.pos[0].clone()) } else { .None }
-        return run_streaming_stats(file_opt, cfg.as_json, sip_key)
+        return run_streaming_stats(file_opt, cfg.as_json, cfg.budget, sip_key)
     }
 
     let file_opt: Option<str> = match cfg.mode {
@@ -226,32 +287,61 @@ pub fn run_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Ra
         _ => if cfg.pos.len() == 1 { .Some(cfg.pos[0].clone()) } else { .None },
     }
     let rmap = try {
-        binput.open_input_map(file_opt, MAX_STDIN_BYTES)?
+        bio.open_input_map(file_opt, MAX_STDIN_BYTES)?
     } catch {
         bcore.TtyInputError {} => {
-            return fail_usage("no input file and stdin is a TTY (pass a file, '-', or pipe stdin)")
+            return bio.emit_cli_error("bxml", cfg.as_json, "tty_input", "no input file and stdin is a TTY (pass a file, '-', or pipe stdin)", file_opt, 2u8)
         },
         e => {
-            std.sys.Stdio.eprintln("bxml: ${bcore.format_io_error(e)}")
-            return 1
+            let p_opt: Option<str> = if !e.path.is_empty() { .Some(e.path.clone()) } else { file_opt.clone() }
+            return bio.emit_cli_error("bxml", cfg.as_json, bcore.io_error_code(e.kind), bcore.format_io_error(e), p_opt, 1u8)
         },
     }
     defer bcore.close_read_map_quiet(move rmap)
 
+    let budget_active = cfg.budget.lines > 0 || cfg.budget.max_bytes > 0
     let out = try {
         match cfg.mode {
-            .Json => stream_to_json_bytes(rmap.view_of(), cfg.pretty)?,
-            .Query => stream_query_bytes(rmap.view_of(), cfg.pos[0], cfg.attr_opt, cfg.as_json)?,
-            .Text => format_text_bytes(extract_text(rmap.view_of())?, cfg.as_json),
+            .Json => {
+                let jb = stream_to_json_bytes(rmap.view_of(), cfg.pretty)?
+                if cfg.budget.max_bytes > 0 && jb.len() > cfg.budget.max_bytes {
+                    return bio.emit_cli_error("bxml", cfg.as_json, "io_limit", "JSON output exceeds --max-bytes (${cfg.budget.max_bytes} bytes)", file_opt, 2u8)
+                }
+                jb
+            },
+            .Query => {
+                let qb = stream_query_bytes(rmap.view_of(), cfg.pos[0], cfg.attr_opt, cfg.as_json)?
+                if !cfg.as_json {
+                    apply_raw_text_budget(qb.view_of(), cfg.budget)
+                } else if budget_active {
+                    match trim_json_array_bytes(qb.view_of(), cfg.budget.lines, cfg.budget.max_bytes) {
+                        .Some(trimmed) => move trimmed,
+                        .None => return bio.emit_cli_error("bxml", true, "io_limit", "JSON output exceeds --max-bytes (${cfg.budget.max_bytes} bytes)", file_opt, 2u8),
+                    }
+                } else {
+                    qb
+                }
+            },
+            .Text => {
+                let txt = extract_text(rmap.view_of())?
+                if !cfg.as_json {
+                    apply_raw_text_budget(format_text_bytes(txt, false).view_of(), cfg.budget)
+                } else {
+                    let tb = format_text_bytes_budget(txt, true, budget_active)
+                    if cfg.budget.max_bytes > 0 && tb.len() > cfg.budget.max_bytes {
+                        return bio.emit_cli_error("bxml", true, "io_limit", "JSON output exceeds --max-bytes (${cfg.budget.max_bytes} bytes)", file_opt, 2u8)
+                    }
+                    tb
+                }
+            },
             .Stats | .Help => std.bytes.Bytes.new(),
         }
     } catch {
         e => {
-            std.sys.Stdio.eprintln("bxml: ${format_tool_error(e)}")
-            return 1
+            return bio.emit_cli_error("bxml", cfg.as_json, "parse_error", format_tool_error(e), file_opt, 1u8)
         },
     }
-    bstdio.write_stdout_bytes("bxml", out.view_of())
+    bio.write_stdout_bytes("bxml", out.view_of())
 }
 
 pub fn main() -> u8 {

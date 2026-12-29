@@ -186,3 +186,36 @@ test "bdoc strict CLI contract: -- terminator, --json=true|false, stdin, TTY rej
         assert rc_bp == 0u8
     }
 }
+
+test "bdoc M3 CLI contract: --version, --lines, --max-bytes, and CliErrorJson" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("m3.md", "# One\n\n## Two\n\n### Three\n")?
+
+        let (rc_v, out_v, err_v) = run_captured(["--version"], "", false)
+        assert rc_v == 0u8 && err_v.is_empty() && out_v.starts_with("bdoc ${bcore.TOOLKIT_VERSION}")
+
+        let (rc_vj, out_vj, _) = run_captured(["-V", "--json"], "", false)
+        assert rc_vj == 0u8
+        assert std.json.Cursor.new(out_vj).field("name")?.as_str()? == "bdoc"
+
+        let (rc_ve, out_ve, err_ve) = run_captured(["--version=bad", "--json"], "", false)
+        assert rc_ve == 2u8 && err_ve.is_empty()
+        assert std.json.Cursor.new(out_ve).field("code")?.as_str()? == "usage_error"
+
+        let (rc_miss, out_miss, err_miss) = run_captured(["toc", "/missing.md", "--json"], "", false)
+        assert rc_miss == 2u8 && err_miss.is_empty()
+        let mcur = std.json.Cursor.new(out_miss)
+        assert mcur.field("code")?.as_str()? == "io_not_found"
+        assert mcur.field("path")?.as_str()? == "/missing.md"
+
+        let (rc_lines, out_lines, _) = run_captured(["toc", "m3.md", "--lines", "1", "--json"], "", false)
+        assert rc_lines == 0u8
+        let lcur = std.json.Cursor.new(out_lines)
+        assert lcur.field("truncated")?.as_bool()? == true
+        assert lcur.field("heading_count")?.as_u64()? == 1
+
+        let (rc_lim, out_lim, _) = run_captured(["toc", "m3.md", "--max-bytes", "8", "--json"], "", false)
+        assert rc_lim == 2u8
+        assert std.json.Cursor.new(out_lim).field("code")?.as_str()? == "io_limit"
+    }
+}

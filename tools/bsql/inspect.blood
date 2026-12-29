@@ -13,6 +13,7 @@ pub enum QueryFormat {
 @derive(Eq, Show)
 pub enum BsqlError {
     Io { msg: str }
+    IoTyped { code: str, msg: str, path: str }
     Engine { err: bsqlite.Error }
     NotFound { msg: str }
     ReadOnly { msg: str }
@@ -22,15 +23,33 @@ pub enum BsqlError {
 pub fn format_error(e: BsqlError) -> str {
     match e {
         .Io { msg } => msg.clone(),
+        .IoTyped { msg, .. } => msg.clone(),
         .Engine { err } => bsqlite.error_text(err),
         .NotFound { msg } => msg.clone(),
         .ReadOnly { msg } => msg.clone(),
     }
 }
 
-/// Formats `std.sys.IoError` cleanly via `bcore.format_io_error_with_path`.
-pub fn format_io_error(e: std.sys.IoError, fallback_path: str) -> str {
-    bcore.format_io_error_with_path(e, fallback_path)
+/// Maps a `BsqlError` into `(code, message, path_opt)` for unified `--json` CLI error emission.
+@cold
+pub fn error_to_cli_parts(e: BsqlError, fallback_path: str) -> (str, str, Option<str>) {
+    let p_opt: Option<str> = if fallback_path.is_empty() { .None } else { .Some(fallback_path.clone()) }
+    match e {
+        .Io { msg } => ("io_error", msg.clone(), p_opt),
+        .IoTyped { code, msg, path } => (code.clone(), msg.clone(), if path.is_empty() { p_opt } else { .Some(path.clone()) }),
+        .NotFound { msg } => ("io_not_found", msg.clone(), p_opt),
+        .ReadOnly { msg } => ("read_only", msg.clone(), p_opt),
+        .Engine { err } => {
+            let code = match err {
+                .Sql { .. } | .InvalidHeader | .Corrupt | .Truncated => "parse_error",
+                .NotFound => "io_not_found",
+                .ResourceLimit | .Full => "io_limit",
+                .Usage => "usage_error",
+                _ => "io_error",
+            }
+            (code, bsqlite.error_text(err), p_opt)
+        },
+    }
 }
 
 /// Row estimate for one user table in `bsql info`.
@@ -114,18 +133,6 @@ pub fn quote_ident(name: str) -> str {
     "\"${escaped}\""
 }
 
-/// Appends raw bytes as a valid UTF-8 JSON string literal via `bjson.push_json_bytes_lossy`.
-@inline
-pub fn push_json_bytes(mut out: std.bytes.Bytes, raw: [u8]) {
-    bjson.push_json_bytes_lossy(mut out, raw)
-}
-
-/// Appends a UTF-8 `str` as a JSON string literal via `bjson.push_json_str_lossy`.
-@inline
-pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
-    bjson.push_json_str_lossy(mut out, s)
-}
-
 /// Lossy UTF-8 decoding for display text in `bsql`.
 priv fn bytes_to_str_lossy(raw: [u8]) -> str {
     match (try std.text.from_utf8_slice(raw)) {
@@ -188,16 +195,16 @@ pub fn push_json_val_capped(mut out: std.bytes.Bytes, v: bsqlite.OwnedVal, max_c
         },
         .Text(bytes) => {
             if max_cell == 0 {
-                push_json_bytes(mut out, bytes.view_of())
+                bjson.push_json_bytes_lossy(mut out, bytes.view_of())
                 false
             } else {
                 // Repair UTF-8 (lossy U+FFFD) BEFORE measuring so emitted bytes never exceed the cap.
                 let s = std.text.from_utf8_lossy(bytes.view_of())
                 if s.len() <= max_cell {
-                    push_json_str(mut out, s)
+                    bjson.push_json_str_lossy(mut out, s)
                     false
                 } else {
-                    push_json_str(mut out, bcore.cap_utf8(s, max_cell))
+                    bjson.push_json_str_lossy(mut out, bcore.cap_utf8(s, max_cell))
                     true
                 }
             }
@@ -294,16 +301,16 @@ priv fn open_readonly(
     path: str,
 ) -> (bsqlite.Database, u64, u64, Option<str>, std.crypto.SipKey) needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
     let st = std.sys.Fs.stat(path) catch {
-        e => fail .Io { msg: format_io_error(e, path) },
+        e => fail .IoTyped { code: bcore.io_error_code(e.kind), msg: bcore.format_io_error_with_path(e, path), path: path.clone() },
     }
     if st.kind == .Dir {
-        fail .Io { msg: "${path}: is a directory" }
+        fail .IoTyped { code: "io_is_dir", msg: "${path}: is a directory", path: path.clone() }
     }
     let wal_path = "${path}-wal"
     let wal_bytes: u64 = match (try std.sys.Fs.stat(wal_path)) {
         .Ok(wst) => {
             if wst.kind != .File {
-                fail .Io { msg: "${wal_path}: not a regular file" }
+                fail .IoTyped { code: "io_invalid", msg: "${wal_path}: not a regular file", path: wal_path.clone() }
             }
             wst.len
         },
@@ -311,7 +318,7 @@ priv fn open_readonly(
             if e.kind is .NotFound {
                 0
             } else {
-                fail .Io { msg: format_io_error(e, wal_path) }
+                fail .IoTyped { code: bcore.io_error_code(e.kind), msg: bcore.format_io_error_with_path(e, wal_path), path: wal_path.clone() }
             }
         },
     }
@@ -319,7 +326,17 @@ priv fn open_readonly(
         e => fail .Io { msg: bseed.format_random_error(e) },
     }
     let db = bsqlite.Database.open_with_key(path, sip_key) catch {
-        e => fail .Engine { err: e },
+        e => {
+            let fd = std.sys.Fs.open(path, .Read) catch {
+                io_e => fail .IoTyped {
+                    code: bcore.io_error_code(io_e.kind),
+                    msg: bcore.format_io_error_with_path(io_e, path),
+                    path: path.clone(),
+                },
+            }
+            std.sys.Fs.close_quiet(move fd)
+            fail .Engine { err: e }
+        },
     }
     (move db, st.len, wal_bytes, .None, sip_key)
 }
@@ -1115,6 +1132,25 @@ pub fn disambiguate_json_keys_with_key(col_names: [str], sip_key: std.crypto.Sip
     out
 }
 
+priv fn u64_dec_len(v: u64) -> u64 {
+    let n: u64 = 1
+    let x = v
+    while x >= 10 {
+        x /= 10
+        n += 1
+    }
+    n
+}
+
+priv fn query_json_footer_len(row_count: u64, truncated_rows: bool, truncated_cells: u64) -> u64 {
+    let any_trunc = truncated_rows || truncated_cells > 0
+    66u64
+        + u64_dec_len(row_count)
+        + (if any_trunc { 4u64 } else { 5u64 })
+        + (if truncated_rows { 4u64 } else { 5u64 })
+        + u64_dec_len(truncated_cells)
+}
+
 /// Executes a strictly read-only SQL query using `Database.prepare` + `Statement.step` with
 /// optional `--limit`/`--max-rows N` and `--max-cell N` (`0` = unlimited).
 pub fn execute_query(
@@ -1124,12 +1160,30 @@ pub fn execute_query(
     limit: Option<u64>,
     max_cell: u64,
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
+    execute_query_budgeted(path, sql, format, limit, max_cell, 0) catch {
+        bcore.StreamLimitError { max_bytes } => fail .IoTyped { code: "io_limit", msg: "output exceeds --max-bytes (${max_bytes} bytes)", path: "" },
+        e => fail e,
+    }
+}
+
+/// Executes a strictly read-only SQL query with an optional `--max-bytes` JSON budget (`0` = unlimited),
+/// fitting the maximal number of complete rows inside `max_bytes` before setting `truncated: true`,
+/// and failing with `StreamLimitError` only when even a 0-row envelope exceeds `max_bytes`.
+pub fn execute_query_budgeted(
+    path: str,
+    sql: str,
+    format: QueryFormat,
+    limit: Option<u64>,
+    max_cell: u64,
+    max_bytes: u64,
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Random } fails { BsqlError, bcore.StreamLimitError } {
     check_readonly_sql(sql)?
     let (db, _, _, _, sip_key) = open_readonly(path)?
     defer bsqlite.Database.close(move db)
 
     let st = db.prepare(sql) catch { e => fail .Engine { err: e } }
     let out = std.bytes.Bytes.with_capacity(1024)
+    let limit_exceeded = false
     let ran = try {
         let ncols = st.column_count()
         let col_names: Vec<str> = Vec.with_capacity(ncols.to_u64())
@@ -1153,7 +1207,7 @@ pub fn execute_query(
             out.push_str("{\"columns\":[")
             for c in 0..json_keys.len() {
                 if c > 0 { out.push_byte(',') }
-                push_json_str(mut out, json_keys[c])
+                bjson.push_json_str_lossy(mut out, json_keys[c])
             }
             out.push_str("],\"rows\":[")
         }
@@ -1161,6 +1215,8 @@ pub fn execute_query(
         let row_count: u64 = 0
         let truncated_rows = false
         let truncated_cells: u64 = 0
+        let row_buf = std.bytes.Bytes.with_capacity(256)
+        let row_marks: Vec<(u64, u64)> = []
         loop {
             let step = st.step(mut db) catch { e => fail .Engine { err: e } }
             if step is .Done { break }
@@ -1178,24 +1234,50 @@ pub fn execute_query(
                 }
                 out.push_byte('\n')
             } else if format is .Json {
-                if row_count > 0 { out.push_byte(',') }
-                out.push_byte('{')
-                for c in 0..ncols {
-                    if c > 0 { out.push_byte(',') }
-                    push_json_str(mut out, json_keys[c.to_u64()])
-                    out.push_byte(':')
-                    let cell = st.column(c) catch { e => fail .Engine { err: e } }
-                    if push_json_val_capped(mut out, cell.to_owned(), max_cell) {
-                        truncated_cells += 1
+                if max_bytes > 0 {
+                    row_buf.clear()
+                    let row_tc: u64 = 0
+                    row_buf.push_byte('{')
+                    for c in 0..ncols {
+                        if c > 0 { row_buf.push_byte(',') }
+                        bjson.push_json_str_lossy(mut row_buf, json_keys[c.to_u64()])
+                        row_buf.push_byte(':')
+                        let cell = st.column(c) catch { e => fail .Engine { err: e } }
+                        if push_json_val_capped(mut row_buf, cell.to_owned(), max_cell) {
+                            row_tc += 1
+                        }
                     }
+                    row_buf.push_byte('}')
+                    let comma: u64 = if row_count > 0 { 1u64 } else { 0u64 }
+                    let min_foot = query_json_footer_len(row_count + 1, true, truncated_cells + row_tc)
+                    if out.len() + comma + row_buf.len() + min_foot > max_bytes {
+                        truncated_rows = true
+                        break
+                    }
+                    row_marks.push((out.len(), truncated_cells))
+                    if row_count > 0 { out.push_byte(',') }
+                    out.push_bytes(row_buf.view_of())
+                    truncated_cells += row_tc
+                } else {
+                    if row_count > 0 { out.push_byte(',') }
+                    out.push_byte('{')
+                    for c in 0..ncols {
+                        if c > 0 { out.push_byte(',') }
+                        bjson.push_json_str_lossy(mut out, json_keys[c.to_u64()])
+                        out.push_byte(':')
+                        let cell = st.column(c) catch { e => fail .Engine { err: e } }
+                        if push_json_val_capped(mut out, cell.to_owned(), max_cell) {
+                            truncated_cells += 1
+                        }
+                    }
+                    out.push_byte('}')
                 }
-                out.push_byte('}')
             } else {
                 // Ndjson: one compact JSON object per line
                 out.push_byte('{')
                 for c in 0..ncols {
                     if c > 0 { out.push_byte(',') }
-                    push_json_str(mut out, json_keys[c.to_u64()])
+                    bjson.push_json_str_lossy(mut out, json_keys[c.to_u64()])
                     out.push_byte(':')
                     let cell = st.column(c) catch { e => fail .Engine { err: e } }
                     if push_json_val_capped(mut out, cell.to_owned(), max_cell) {
@@ -1208,16 +1290,33 @@ pub fn execute_query(
         }
 
         if format is .Json {
-            let any_trunc = truncated_rows || truncated_cells > 0
-            out.push_str("],\"row_count\":")
-            out.push_u64(row_count)
-            out.push_str(",\"truncated\":")
-            out.push_str(if any_trunc { "true" } else { "false" })
-            out.push_str(",\"truncated_rows\":")
-            out.push_str(if truncated_rows { "true" } else { "false" })
-            out.push_str(",\"truncated_cells\":")
-            out.push_u64(truncated_cells)
-            out.push_str("}\n")
+            if max_bytes > 0 {
+                while out.len() + query_json_footer_len(row_count, truncated_rows, truncated_cells) > max_bytes {
+                    if row_count == 0 {
+                        limit_exceeded = true
+                        break
+                    }
+                    let (prev_len, prev_tc) = row_marks.pop() ?? (0u64, 0u64)
+                    let trimmed = std.bytes.Bytes.with_capacity(prev_len + 96)
+                    trimmed.push_bytes(out.view_of()[0..prev_len])
+                    out = move trimmed
+                    row_count -= 1
+                    truncated_cells = prev_tc
+                    truncated_rows = true
+                }
+            }
+            if !limit_exceeded {
+                let any_trunc = truncated_rows || truncated_cells > 0
+                out.push_str("],\"row_count\":")
+                out.push_u64(row_count)
+                out.push_str(",\"truncated\":")
+                out.push_str(if any_trunc { "true" } else { "false" })
+                out.push_str(",\"truncated_rows\":")
+                out.push_str(if truncated_rows { "true" } else { "false" })
+                out.push_str(",\"truncated_cells\":")
+                out.push_u64(truncated_cells)
+                out.push_str("}\n")
+            }
         }
     }
 
@@ -1227,6 +1326,7 @@ pub fn execute_query(
         .Err(e) => fail e,
         .Ok(_) => {
             if finish_err is .Some(fe) { fail .Engine { err: fe } }
+            if limit_exceeded { fail bcore.StreamLimitError { max_bytes } }
             out
         },
     }
@@ -1287,7 +1387,7 @@ pub fn format_info_text(info: DbInfo) -> std.bytes.Bytes {
 pub fn format_info_json(info: DbInfo) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"path\":")
-    push_json_str(mut out, info.path)
+    bjson.push_json_str_lossy(mut out, info.path)
     out.push_str(",\"file_bytes\":")
     out.push_u64(info.file_bytes)
     out.push_str(",\"wal_bytes\":")
@@ -1296,7 +1396,7 @@ pub fn format_info_json(info: DbInfo) -> std.bytes.Bytes {
     out.push_str(if info.complete { "true" } else { "false" })
     if info.wal_stat_error is .Some(werr) {
         out.push_str(",\"wal_stat_error\":")
-        push_json_str(mut out, werr)
+        bjson.push_json_str_lossy(mut out, werr)
     }
     out.push_str(",\"page_size\":")
     out.push_i64(info.page_size)
@@ -1309,9 +1409,9 @@ pub fn format_info_json(info: DbInfo) -> std.bytes.Bytes {
     out.push_str(",\"user_version\":")
     out.push_i64(info.user_version)
     out.push_str(",\"journal_mode\":")
-    push_json_str(mut out, info.journal_mode)
+    bjson.push_json_str_lossy(mut out, info.journal_mode)
     out.push_str(",\"encoding\":")
-    push_json_str(mut out, info.encoding)
+    bjson.push_json_str_lossy(mut out, info.encoding)
     out.push_str(",\"table_count\":")
     out.push_u64(info.table_count)
     out.push_str(",\"view_count\":")
@@ -1326,7 +1426,7 @@ pub fn format_info_json(info: DbInfo) -> std.bytes.Bytes {
     for i in 0..info.tables.len() {
         if i > 0 { out.push_byte(',') }
         out.push_str("{\"name\":")
-        push_json_str(mut out, info.tables[i].name)
+        bjson.push_json_str_lossy(mut out, info.tables[i].name)
         out.push_str(",\"rows\":")
         out.push_u64(info.tables[i].rows)
         out.push_byte('}')
@@ -1363,7 +1463,7 @@ pub fn format_tables_text(rep: TablesReport) -> std.bytes.Bytes {
 pub fn format_tables_json(rep: TablesReport) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"path\":")
-    push_json_str(mut out, rep.path)
+    bjson.push_json_str_lossy(mut out, rep.path)
     out.push_str(",\"count\":")
     out.push_u64(rep.tables.len())
     out.push_str(",\"tables\":[")
@@ -1371,9 +1471,9 @@ pub fn format_tables_json(rep: TablesReport) -> std.bytes.Bytes {
         if i > 0 { out.push_byte(',') }
         let t = rep.tables[i]
         out.push_str("{\"name\":")
-        push_json_str(mut out, t.name)
+        bjson.push_json_str_lossy(mut out, t.name)
         out.push_str(",\"type\":")
-        push_json_str(mut out, t.kind)
+        bjson.push_json_str_lossy(mut out, t.kind)
         out.push_str(",\"columns\":")
         out.push_u64(t.column_count)
         out.push_str(",\"rows\":")
@@ -1404,7 +1504,7 @@ pub fn format_schema_text(rep: SchemaReport) -> std.bytes.Bytes {
 pub fn format_schema_json(rep: SchemaReport) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"path\":")
-    push_json_str(mut out, rep.path)
+    bjson.push_json_str_lossy(mut out, rep.path)
     out.push_str(",\"count\":")
     out.push_u64(rep.objects.len())
     out.push_str(",\"objects\":[")
@@ -1412,13 +1512,13 @@ pub fn format_schema_json(rep: SchemaReport) -> std.bytes.Bytes {
         if i > 0 { out.push_byte(',') }
         let o = rep.objects[i]
         out.push_str("{\"type\":")
-        push_json_str(mut out, o.kind)
+        bjson.push_json_str_lossy(mut out, o.kind)
         out.push_str(",\"name\":")
-        push_json_str(mut out, o.name)
+        bjson.push_json_str_lossy(mut out, o.name)
         out.push_str(",\"table\":")
-        push_json_str(mut out, o.tbl_name)
+        bjson.push_json_str_lossy(mut out, o.tbl_name)
         out.push_str(",\"sql\":")
-        push_json_str(mut out, o.sql)
+        bjson.push_json_str_lossy(mut out, o.sql)
         if !o.columns.is_empty() {
             out.push_str(",\"columns\":[")
             for k in 0..o.columns.len() {
@@ -1427,14 +1527,14 @@ pub fn format_schema_json(rep: SchemaReport) -> std.bytes.Bytes {
                 out.push_str("{\"cid\":")
                 out.push_i64(col.cid)
                 out.push_str(",\"name\":")
-                push_json_str(mut out, col.name)
+                bjson.push_json_str_lossy(mut out, col.name)
                 out.push_str(",\"type\":")
-                push_json_str(mut out, col.col_type)
+                bjson.push_json_str_lossy(mut out, col.col_type)
                 out.push_str(",\"not_null\":")
                 out.push_str(if col.not_null { "true" } else { "false" })
                 out.push_str(",\"default\":")
                 match col.default_value {
-                    .Some(dv) => push_json_str(mut out, dv),
+                    .Some(dv) => bjson.push_json_str_lossy(mut out, dv),
                     .None => out.push_str("null"),
                 }
                 out.push_str(",\"pk\":")

@@ -1,0 +1,726 @@
+/// Visual QA helpers (`dims`, `diff`, `sheet`, `contrast`, `--deterministic`) for `bimg`.
+namespace bimg
+
+pub struct DimsEntry {
+    pub ok: bool,
+    pub file: str,
+    pub format: str,
+    pub width: u32,
+    pub height: u32,
+    pub code: str,
+    pub error_msg: str,
+}
+
+pub struct ContrastResult {
+    pub ok: bool,
+    pub fg: str,
+    pub bg: str,
+    pub ratio: f64,
+    pub aa_normal: bool,
+    pub aa_large: bool,
+    pub aaa_normal: bool,
+    pub aaa_large: bool,
+    pub min_ratio: Option<f64>,
+    pub failure_msg: str,
+}
+
+pub struct DiffSummary {
+    pub ok: bool,
+    pub passed: bool,
+    pub expected: str,
+    pub actual: str,
+    pub width: u32,
+    pub height: u32,
+    pub tolerance: u8,
+    pub exact: u64,
+    pub within_tolerance: u64,
+    pub mismatched: u64,
+    pub max_delta: u8,
+    pub dirty: Option<image.Rect>,
+    pub mask_path: Option<str>,
+    pub partial: bool = false,
+    pub omitted_elements: Vec<str> = [],
+    pub expected_omitted_elements: Vec<str> = [],
+    pub actual_omitted_elements: Vec<str> = [],
+}
+
+pub struct SheetOpts {
+    pub cols: u32,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub pad: u32,
+    pub bg_rgba: u32,
+    pub bg_hex: str,
+    pub label: bool,
+    pub deterministic: bool,
+}
+
+pub fn basename_of(path: str) -> str {
+    let last_sep: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    match last_sep {
+        .Some(idx) => {
+            if idx + 1 < path.len() {
+                path[idx + 1..path.len()].clone()
+            } else {
+                path.clone()
+            }
+        },
+        .None => path.clone(),
+    }
+}
+
+pub fn deterministic_path(path: str, deterministic: bool) -> str {
+    if deterministic {
+        basename_of(path)
+    } else {
+        path.clone()
+    }
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn push_hex_byte_lower(mut out: str, v: u8) {
+    let hex = "0123456789abcdef"
+    let hi = ((v >> 4) & 15).to_u64()
+    let lo = (v & 15).to_u64()
+    out.push(hex[hi..hi + 1])
+    out.push(hex[lo..lo + 1])
+}
+
+pub fn format_hex_rgba_u32(bits: u32) -> str {
+    let out = "#"
+    push_hex_byte_lower(mut out, ((bits >> 24) & 255).to_u8())
+    push_hex_byte_lower(mut out, ((bits >> 16) & 255).to_u8())
+    push_hex_byte_lower(mut out, ((bits >> 8) & 255).to_u8())
+    let a = (bits & 255).to_u8()
+    if a != 255u8 {
+        push_hex_byte_lower(mut out, a)
+    }
+    out
+}
+
+pub fn parse_hex_color_u32(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let normalized = if s.byte(0) == '#' {
+        s
+    } else {
+        "#$s"
+    }
+    let hex_len = normalized.len() - 1
+    if hex_len != 3 && hex_len != 4 && hex_len != 6 && hex_len != 8 {
+        return .None
+    }
+    for i in 1..normalized.len() {
+        if !is_hex_digit(normalized.byte(i)) { return .None }
+    }
+    let bytes: [u8] = normalized
+    color.parse_hex(bytes)
+}
+
+pub fn format_ratio_str(val: f64) -> str {
+    if val <= 0.0 { return "0.0" }
+    let scaled = (val * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let out = "${whole}."
+    if frac < 10 {
+        out.push("0")
+    }
+    out.push("$frac")
+    out
+}
+
+priv fn compute_contrast(
+    fg_raw: str,
+    bg_raw: str,
+    min_ratio_opt: Option<f64>,
+    require_aa: bool,
+    require_aaa: bool,
+) -> Result<ContrastResult, str> {
+    let fg_u32 = match parse_hex_color_u32(fg_raw) {
+        .Some(v) => v,
+        .None => return .Err("invalid --fg hex color '$fg_raw' (expected #RGB, #RGBA, #RRGGBB, or #RRGGBBAA)"),
+    }
+    let bg_u32 = match parse_hex_color_u32(bg_raw) {
+        .Some(v) => v,
+        .None => return .Err("invalid --bg hex color '$bg_raw' (expected #RGB, #RGBA, #RRGGBB, or #RRGGBBAA)"),
+    }
+
+    let bg_r = color.from_srgb_u8(((bg_u32 >> 24) & 255).to_u8())
+    let bg_g = color.from_srgb_u8(((bg_u32 >> 16) & 255).to_u8())
+    let bg_b = color.from_srgb_u8(((bg_u32 >> 8) & 255).to_u8())
+    let bg_rgb = color.Rgb.new(bg_r, bg_g, bg_b)
+
+    let fg_r = color.from_srgb_u8(((fg_u32 >> 24) & 255).to_u8())
+    let fg_g = color.from_srgb_u8(((fg_u32 >> 16) & 255).to_u8())
+    let fg_b = color.from_srgb_u8(((fg_u32 >> 8) & 255).to_u8())
+    let fg_a_u8 = (fg_u32 & 255).to_u8()
+    let fg_rgb = if fg_a_u8 == 255u8 {
+        color.Rgb.new(fg_r, fg_g, fg_b)
+    } else {
+        let a = fg_a_u8.to_f32() / 255.0f32
+        let inv = 1.0f32 - a
+        color.Rgb.new(fg_r * a + bg_r * inv, fg_g * a + bg_g * inv, fg_b * a + bg_b * inv)
+    }
+
+    let ratio = color.contrast_ratio(fg_rgb, bg_rgb)
+    let aa_normal = ratio >= 4.5
+    let aa_large = ratio >= 3.0
+    let aaa_normal = ratio >= 7.0
+    let aaa_large = ratio >= 4.5
+
+    let req: f64 = 0.0
+    let has_req = false
+    if min_ratio_opt is .Some(r) {
+        req = r
+        has_req = true
+    }
+    if require_aa && (!has_req || 4.5 > req) {
+        req = 4.5
+        has_req = true
+    }
+    if require_aaa && (!has_req || 7.0 > req) {
+        req = 7.0
+        has_req = true
+    }
+
+    let passed = !has_req || ratio >= req
+    let req_opt: Option<f64> = if has_req { .Some(req) } else { .None }
+    let fg_hex = format_hex_rgba_u32(fg_u32)
+    let bg_hex = format_hex_rgba_u32(bg_u32)
+    let failure_msg = if passed {
+        ""
+    } else {
+        "contrast ratio ${format_ratio_str(ratio)} for $fg_hex on $bg_hex is below minimum ${format_ratio_str(req)}"
+    }
+
+    .Ok(ContrastResult {
+        ok: passed,
+        fg: fg_hex,
+        bg: bg_hex,
+        ratio: ratio,
+        aa_normal: aa_normal,
+        aa_large: aa_large,
+        aaa_normal: aaa_normal,
+        aaa_large: aaa_large,
+        min_ratio: req_opt,
+        failure_msg: failure_msg,
+    })
+}
+
+pub fn contrast_json(r: view ContrastResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":")
+    out.push_str(if r.ok { "true" } else { "false" })
+    if !r.ok {
+        out.push_str(",\"code\":\"contrast_fail\",\"message\":")
+        bjson.push_json_str_lossy(mut out, r.failure_msg)
+        out.push_str(",\"path\":null,\"error\":")
+        bjson.push_json_str_lossy(mut out, r.failure_msg)
+    }
+    out.push_str(",\"fg\":")
+    bjson.push_json_str_lossy(mut out, r.fg)
+    out.push_str(",\"bg\":")
+    bjson.push_json_str_lossy(mut out, r.bg)
+    out.push_str(",\"ratio\":${format_ratio_str(r.ratio)}")
+    if r.min_ratio is .Some(req) {
+        out.push_str(",\"min_ratio\":${format_ratio_str(req)}")
+    }
+    out.push_str(",\"aa_normal\":${r.aa_normal}")
+    out.push_str(",\"aa_large\":${r.aa_large}")
+    out.push_str(",\"aaa_normal\":${r.aaa_normal}")
+    out.push_str(",\"aaa_large\":${r.aaa_large}")
+    out.push_str("}\n")
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn contrast_text(r: view ContrastResult) -> str {
+    let status = if r.ok { "PASS" } else { "FAIL" }
+    let out = "contrast ${r.fg} on ${r.bg}: ${format_ratio_str(r.ratio)}:1 [$status] "
+    out.push("(AA normal=${r.aa_normal}, AA large=${r.aa_large}, AAA normal=${r.aaa_normal}, AAA large=${r.aaa_large})\n")
+    out
+}
+
+priv fn push_dims_entry_fields(mut out: std.bytes.Bytes, e: view DimsEntry, deterministic: bool) {
+    let fpath = deterministic_path(e.file, deterministic)
+    out.push_str("\"ok\":${e.ok},\"file\":")
+    bjson.push_json_str_lossy(mut out, fpath)
+    if e.ok {
+        out.push_str(",\"width\":${e.width},\"height\":${e.height},\"format\":")
+        bjson.push_json_str_lossy(mut out, e.format)
+    } else {
+        out.push_str(",\"code\":")
+        bjson.push_json_str_lossy(mut out, e.code)
+        out.push_str(",\"error\":")
+        bjson.push_json_str_lossy(mut out, e.error_msg)
+    }
+}
+
+pub fn dims_single_json(e: view DimsEntry, deterministic: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_dims_entry_fields(mut out, e, deterministic)
+    out.push_str("}\n")
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn dims_batch_json(
+    entries: view Vec<DimsEntry>,
+    deterministic: bool,
+    limit: u64,
+    extra_truncated: bool,
+) -> str {
+    let total = entries.len()
+    let succeeded: u64 = 0
+    let failed: u64 = 0
+    for i in 0..total {
+        if entries[i].ok {
+            succeeded += 1
+        } else {
+            failed += 1
+        }
+    }
+    let shown = if limit < total { limit } else { total }
+    let truncated = extra_truncated || shown < total
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":${failed == 0},\"total\":$total,\"succeeded\":$succeeded,\"failed\":$failed,\"truncated\":$truncated,\"files\":[")
+    for i in 0..shown {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{")
+        push_dims_entry_fields(mut out, entries[i], deterministic)
+        out.push_str("}")
+    }
+    out.push_str("]}\n")
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn dims_text(entries: view Vec<DimsEntry>, deterministic: bool) -> str {
+    let out = ""
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.ok {
+            let fpath = deterministic_path(e.file, deterministic)
+            out.push("${e.width}x${e.height} $fpath\n")
+        }
+    }
+    out
+}
+
+priv fn abs_u8_diff(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+pub fn build_diff_mask(expected: view image.Image, actual: view image.Image, tol: u8) -> image.Image {
+    let w = expected.w
+    let h = expected.h
+    let total = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0u8)
+    for idx in 0..total {
+        let off = idx * 4
+        let er = expected.pixels[off]
+        let eg = expected.pixels[off + 1]
+        let eb = expected.pixels[off + 2]
+        let ea = expected.pixels[off + 3]
+        let dr = abs_u8_diff(er, actual.pixels[off])
+        let dg = abs_u8_diff(eg, actual.pixels[off + 1])
+        let db = abs_u8_diff(eb, actual.pixels[off + 2])
+        let da = abs_u8_diff(ea, actual.pixels[off + 3])
+        let md = std.num.max(std.num.max(dr, dg), std.num.max(db, da))
+        if md > tol {
+            pixels[off] = 255u8
+            pixels[off + 1] = 32u8
+            pixels[off + 2] = 32u8
+            pixels[off + 3] = 255u8
+        } else {
+            pixels[off] = er / 4u8
+            pixels[off + 1] = eg / 4u8
+            pixels[off + 2] = eb / 4u8
+            pixels[off + 3] = 255u8
+        }
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+pub fn merge_omitted_tags(a: view Vec<str>, b: view Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..a.len() {
+        let s = a[i]
+        if !out.contains(s) {
+            out.push(s.clone())
+        }
+    }
+    for i in 0..b.len() {
+        let s = b[i]
+        if !out.contains(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn push_json_str_vec(mut out: std.bytes.Bytes, items: view Vec<str>) {
+    out.push_str("[")
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(",") }
+        bjson.push_json_str_lossy(mut out, items[i])
+    }
+    out.push_str("]")
+}
+
+pub fn diff_json(s: view DiffSummary, deterministic: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    out.push_str("\"ok\":${s.ok},\"passed\":${s.passed},\"expected\":")
+    bjson.push_json_str_lossy(mut out, deterministic_path(s.expected, deterministic))
+    out.push_str(",\"actual\":")
+    bjson.push_json_str_lossy(mut out, deterministic_path(s.actual, deterministic))
+    out.push_str(",\"width\":${s.width},\"height\":${s.height},\"tolerance\":${s.tolerance}")
+    out.push_str(",\"exact\":${s.exact},\"within_tolerance\":${s.within_tolerance}")
+    out.push_str(",\"mismatched\":${s.mismatched},\"max_delta\":${s.max_delta}")
+    out.push_str(",\"dirty_bbox\":")
+    match s.dirty {
+        .Some(r) => out.push_str("{\"x\":${r.x},\"y\":${r.y},\"w\":${r.w},\"h\":${r.h}}"),
+        .None => out.push_str("null"),
+    }
+    if s.mask_path is .Some(mp) {
+        out.push_str(",\"mask\":")
+        if deterministic {
+            out.push_str("null")
+        } else {
+            bjson.push_json_str_lossy(mut out, mp)
+        }
+    }
+    if s.partial {
+        out.push_str(",\"partial\":true,\"omitted_elements\":")
+        push_json_str_vec(mut out, s.omitted_elements)
+        out.push_str(",\"expected_omitted_elements\":")
+        push_json_str_vec(mut out, s.expected_omitted_elements)
+        out.push_str(",\"actual_omitted_elements\":")
+        push_json_str_vec(mut out, s.actual_omitted_elements)
+    }
+    out.push_str("}\n")
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn diff_text(s: view DiffSummary, deterministic: bool) -> str {
+    let exp = deterministic_path(s.expected, deterministic)
+    let act = deterministic_path(s.actual, deterministic)
+    let status = if s.passed { "PASS" } else { "FAIL" }
+    let out = "diff [$status] $exp vs $act (${s.width}x${s.height}, tol=${s.tolerance}): "
+    out.push("mismatched=${s.mismatched}, max_delta=${s.max_delta}")
+    if s.dirty is .Some(r) {
+        out.push(", dirty_bbox=${r.x},${r.y}+${r.w}x${r.h}")
+    }
+    if s.partial {
+        out.push(" (partial SVG; omitted: ${format_unsupported_svg_tags(s.omitted_elements)})")
+    }
+    out.push("\n")
+    out
+}
+
+priv fn glyph_5x7(ch: u8) -> [u8; 7] {
+    let c = if ch >= 'a' && ch <= 'z' { ch - 32u8 } else { ch }
+    match c {
+        '0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+        '1' => [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        '2' => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
+        '3' => [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
+        '4' => [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+        '5' => [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+        '6' => [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+        '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+        '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
+        'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+        'D' => [0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c],
+        'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+        'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
+        'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+        'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
+        'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+        'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
+        'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+        '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
+        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        ':' => [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        _ => [0x0e, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
+    }
+}
+
+priv fn draw_label_5x7(
+    mut pixels: [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    x0: u32,
+    y0: u32,
+    max_w: u32,
+    text: str,
+    fg_r: u8,
+    fg_g: u8,
+    fg_b: u8,
+) {
+    let cx = x0
+    for idx in 0..text.len() {
+        if cx + 5 > x0 + max_w || cx + 5 > canvas_w { break }
+        let rows = glyph_5x7(text.byte(idx))
+        for ry in 0u32..7u32 {
+            let py = y0 + ry
+            if py >= canvas_h { break }
+            let bits = rows[ry.to_u64()]
+            for rx in 0u32..5u32 {
+                let px = cx + rx
+                if ((bits >> (4u32 - rx).to_u8()) & 1u8) != 0u8 {
+                    let off = (py.to_u64() * canvas_w.to_u64() + px.to_u64()) * 4
+                    pixels[off] = fg_r
+                    pixels[off + 1] = fg_g
+                    pixels[off + 2] = fg_b
+                    pixels[off + 3] = 255u8
+                }
+            }
+        }
+        cx += 6
+    }
+}
+
+priv fn fit_aspect_dims(src_w: u32, src_h: u32, box_w: u32, box_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (1, 1)
+    }
+    let scale_w = box_w.to_f64() / src_w.to_f64()
+    let scale_h = box_h.to_f64() / src_h.to_f64()
+    let scale = if scale_w < scale_h { scale_w } else { scale_h }
+    let w = (src_w.to_f64() * scale + 0.5).to_u32()
+    let h = (src_h.to_f64() * scale + 0.5).to_u32()
+    let fw = if w < 1 { 1 } else if w > box_w { box_w } else { w }
+    let fh = if h < 1 { 1 } else if h > box_h { box_h } else { h }
+    (fw, fh)
+}
+
+priv fn blit_over(
+    mut dst: [u8],
+    dst_w: u32,
+    dx: u32,
+    dy: u32,
+    src: view image.Image,
+) {
+    for sy in 0u32..src.h {
+        let py = dy + sy
+        for sx in 0u32..src.w {
+            let px = dx + sx
+            let soff = (sy.to_u64() * src.w.to_u64() + sx.to_u64()) * 4
+            let doff = (py.to_u64() * dst_w.to_u64() + px.to_u64()) * 4
+            let sr = src.pixels[soff]
+            let sg = src.pixels[soff + 1]
+            let sb = src.pixels[soff + 2]
+            let sa = src.pixels[soff + 3]
+            if sa == 255u8 {
+                dst[doff] = sr
+                dst[doff + 1] = sg
+                dst[doff + 2] = sb
+                dst[doff + 3] = 255u8
+            } else if sa > 0u8 {
+                let a = sa.to_u32()
+                let inv = 255u32 - a
+                dst[doff] = ((sr.to_u32() * a + dst[doff].to_u32() * inv + 127u32) / 255u32).to_u8()
+                dst[doff + 1] = ((sg.to_u32() * a + dst[doff + 1].to_u32() * inv + 127u32) / 255u32).to_u8()
+                dst[doff + 2] = ((sb.to_u32() * a + dst[doff + 2].to_u32() * inv + 127u32) / 255u32).to_u8()
+                dst[doff + 3] = 255u8
+            }
+        }
+    }
+}
+
+pub fn build_contact_sheet(
+    images: view Vec<image.Image>,
+    names: view Vec<str>,
+    opts: SheetOpts,
+) -> (image.Image, u32, u32) fails { image.Error } {
+    let count = images.len().to_u32()
+    if count == 0 { fail image.Error.Unsupported }
+    let cols = if opts.cols < 1 { 1 } else if opts.cols > count { count } else { opts.cols }
+    let rows = (count + cols - 1) / cols
+    let label_h: u32 = if opts.label { 11 } else { 0 }
+    let cell_h = opts.thumb_h + label_h
+
+    let cw_u64 = opts.pad.to_u64() + cols.to_u64() * (opts.thumb_w.to_u64() + opts.pad.to_u64())
+    let ch_u64 = opts.pad.to_u64() + rows.to_u64() * (cell_h.to_u64() + opts.pad.to_u64())
+    if cw_u64 == 0 || ch_u64 == 0 || cw_u64 > 65535 || ch_u64 > 65535 {
+        fail image.Error.PixelLimit { w: 65535, h: 65535 }
+    }
+    let cw = cw_u64.to_u32()
+    let ch = ch_u64.to_u32()
+    let nbytes = image.pixel_bytes(cw, ch, image.DEFAULT_MAX_PIXELS)?
+    let total_pix = nbytes / 4
+
+    let bg_r = ((opts.bg_rgba >> 24) & 255).to_u8()
+    let bg_g = ((opts.bg_rgba >> 16) & 255).to_u8()
+    let bg_b = ((opts.bg_rgba >> 8) & 255).to_u8()
+    let bg_a = (opts.bg_rgba & 255).to_u8()
+
+    let pixels: Vec<u8> = Vec.filled(nbytes, 0u8)
+    for i in 0..total_pix {
+        let off = i * 4
+        pixels[off] = bg_r
+        pixels[off + 1] = bg_g
+        pixels[off + 2] = bg_b
+        pixels[off + 3] = bg_a
+    }
+
+    let bg_rgb = color.Rgb.from_srgb_u8(bg_r, bg_g, bg_b)
+    let white = color.Rgb.from_srgb_u8(245u8, 247u8, 250u8)
+    let black = color.Rgb.from_srgb_u8(16u8, 18u8, 22u8)
+    let use_white = color.contrast_ratio(white, bg_rgb) >= color.contrast_ratio(black, bg_rgb)
+    let fg_r: u8 = if use_white { 245u8 } else { 16u8 }
+    let fg_g: u8 = if use_white { 247u8 } else { 18u8 }
+    let fg_b: u8 = if use_white { 250u8 } else { 22u8 }
+
+    for idx in 0..images.len() {
+        let img = images[idx]
+        let col = (idx.to_u32()) % cols
+        let row = (idx.to_u32()) / cols
+        let tile_x = opts.pad + col * (opts.thumb_w + opts.pad)
+        let tile_y = opts.pad + row * (cell_h + opts.pad)
+        let (fw, fh) = fit_aspect_dims(img.w, img.h, opts.thumb_w, opts.thumb_h)
+        let thumb = if fw == img.w && fh == img.h {
+            image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+        } else {
+            image.resize(img, fw, fh)?
+        }
+        let off_x = (opts.thumb_w - fw) / 2
+        let off_y = (opts.thumb_h - fh) / 2
+        let dst_slice = pixels.view_of_mut()
+        blit_over(mut dst_slice, cw, tile_x + off_x, tile_y + off_y, thumb)
+
+        if opts.label && idx < names.len() {
+            let lbl = basename_of(names[idx])
+            let dst_lbl = pixels.view_of_mut()
+            draw_label_5x7(
+                mut dst_lbl,
+                cw,
+                ch,
+                tile_x + 2,
+                tile_y + opts.thumb_h + 2,
+                opts.thumb_w,
+                lbl,
+                fg_r,
+                fg_g,
+                fg_b,
+            )
+        }
+    }
+
+    (image.Image { w: cw, h: ch, pixels: move pixels }, cols, rows)
+}
+
+pub fn sheet_json(
+    out_path: str,
+    names: view Vec<str>,
+    cols: u32,
+    rows: u32,
+    w: u32,
+    h: u32,
+    opts: SheetOpts,
+) -> str {
+    let empty: Vec<str> = []
+    sheet_json_with_omitted(out_path, names, cols, rows, w, h, opts, empty, 0)
+}
+
+pub fn sheet_json_with_omitted(
+    out_path: str,
+    names: view Vec<str>,
+    cols: u32,
+    rows: u32,
+    w: u32,
+    h: u32,
+    opts: SheetOpts,
+    omitted_elements: view Vec<str>,
+    omitted_files: u64,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"output\":")
+    if opts.deterministic {
+        out.push_str("null")
+    } else {
+        bjson.push_json_str_lossy(mut out, out_path)
+    }
+    out.push_str(",\"count\":${names.len()},\"cols\":$cols,\"rows\":$rows,\"width\":$w,\"height\":$h")
+    out.push_str(",\"thumb_w\":${opts.thumb_w},\"thumb_h\":${opts.thumb_h},\"pad\":${opts.pad}")
+    out.push_str(",\"bg\":")
+    bjson.push_json_str_lossy(mut out, opts.bg_hex)
+    out.push_str(",\"label\":${opts.label},\"files\":[")
+    for i in 0..names.len() {
+        if i > 0 { out.push_str(",") }
+        bjson.push_json_str_lossy(mut out, deterministic_path(names[i], opts.deterministic))
+    }
+    out.push_str("]")
+    if !omitted_elements.is_empty() {
+        out.push_str(",\"partial\":true,\"omitted_files\":$omitted_files,\"omitted_elements\":")
+        push_json_str_vec(mut out, omitted_elements)
+    }
+    out.push_str("}\n")
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn sheet_text(
+    out_path: str,
+    count: u64,
+    cols: u32,
+    rows: u32,
+    w: u32,
+    h: u32,
+    deterministic: bool,
+) -> str {
+    let empty: Vec<str> = []
+    sheet_text_with_omitted(out_path, count, cols, rows, w, h, deterministic, empty)
+}
+
+pub fn sheet_text_with_omitted(
+    out_path: str,
+    count: u64,
+    cols: u32,
+    rows: u32,
+    w: u32,
+    h: u32,
+    deterministic: bool,
+    omitted_elements: view Vec<str>,
+) -> str {
+    let dest = if deterministic { basename_of(out_path) } else { out_path.clone() }
+    let note = if omitted_elements.is_empty() {
+        ""
+    } else {
+        " (partial SVG; omitted: ${format_unsupported_svg_tags(omitted_elements)})"
+    }
+    "sheet $dest: ${w}x${h} (${count} images, ${cols}x${rows} grid)${note}\n"
+}

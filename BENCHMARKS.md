@@ -3,9 +3,10 @@
 - **Toolchain:** 100% pure Blood `v0.0.26` (`#9278c48e`, store vintage `#33f2e756`): 13 binaries at `--opt 3 --lto thin` (`ld.lld`), `bdoc` and `bsql` at `--opt s --lto thin`, and `bxml` at `--opt 3 --lto off` (2.4x faster on streaming XML stats than `--lto thin`). Zero C files, zero FFI.
 - **Hardware:** Intel Core Ultra 5 245K (14 threads, AVX2/BMI2/VNNI, 30 GiB RAM, NVMe)
 - **Hardware Roofline Ceilings:** C `memcpy` = `25.17 GiB/s`; cached sequential `read()` = `10.2 GB/s`
-- **Immutable Verified Receipts (Release Build `v0.1.0`):**
-  - Suite receipt: 37/37 benchmarks PASS (`failed = 0`, `parity_failed = 0`, `corpus_sha256 = 3290f3e97f9db20387566e937878d2bb4afe08c977835fd40d047eb45dda9ba4`, `geomean = 1.855x` vs initial `v0.0.25` baseline).
-  - Scorecard receipt: 21/21 workflows PASS (`token_count_method = approx_bpe_heuristic_o200k_pretoken`).
+- **Immutable Verified Receipts (Code Commit `18b61a2241e7e72d620def8393eb311eb3feee04`):**
+  - Suite receipt: `results-iter7.json` (`receipt_sha256 = adaf1cee6846486b65bedfe1f1d1dd4618a180f9a8a07310115c0c1ac7bcd780`, `corpus_sha256 = 3290f3e97f9db20387566e937878d2bb4afe08c977835fd40d047eb45dda9ba4`, `total = 37`, `failed = 0`, `parity_failed = 0`, `geomean = 1.855x` vs pinned `iter0`).
+  - Scorecard receipt: `scorecard-v030.json` (`receipt_sha256 = 8c33aa3e8c102201abb5934c190de44ac7cce267dc5f33b109d1a4527ddd7605`, `token_count_method = approx_bpe_heuristic_o200k_pretoken`).
+  - Release gate receipt: `eval_report.json` (`verdict = GO`, `passed = 6/6`, `sabotage_verified = true`, `8/8` sabotage pairs verified).
 - **Fail-Closed Verification Gates:**
   - `scripts/verify-caps.sh`: **134/134** checks across all **23** workspace manifests (exact single top-level `Package.caps`, `Dep.caps` subset ceilings against target packages, full production `.blood` `std.sys.Host` ban, and exact Blood `service_wiring` `.Fs`/`.Net` negative compilation proofs).
   - `scripts/bench/ratchet-check.sh`: **150/150** checks in **~156 ms** across all 16 binaries (size caps, `--`/`--json` CLI contract, `byq` merge-bomb, `bxml` 513-depth, `bsql` read-only + `snap` + `diff`, `benv` zero-canary-leak + schema, `barc` Zip-Slip + ZIP64/data-descriptor validation, `bimg` SVG fail-closed, `byq services` secret omission, 0-byte & random garbage fuzz).

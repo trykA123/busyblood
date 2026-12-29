@@ -380,3 +380,48 @@ test "bxml stats fails closed under btest.FailingRandom and honors CLI flag cont
         assert rc_bad == 2u8
     }
 }
+
+test "bxml M3 CLI contract: --version, --lines, --max-bytes fail-closed on json, query array trim, CliErrorJson" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.write_text("/in.xml", "<root><item id=\"1\">a</item><item id=\"2\">b</item><item id=\"3\">c</item></root>")?
+
+        assert run_args(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("bxml ${bcore.TOOLKIT_VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_args(["-V", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("name")?.as_str()? == "bxml"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_args(["--version=bad", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "usage_error"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // bxml json --max-bytes N fails closed with exit 2 (io_limit)
+        assert run_args(["json", "/in.xml", "--max-bytes", "10", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // bxml query --json trims array cleanly
+        assert run_args(["query", "item", "/in.xml", "--lines", "2", "--json"]) == 0
+        let qcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert qcur.index(1)?.field("text")?.as_str()? == "b"
+        assert (try qcur.index(2)).is_err()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // bxml stats --lines 1 --json sets truncated=true
+        assert run_args(["stats", "/in.xml", "--lines", "1", "--json"]) == 0
+        let scur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert scur.field("truncated")?.as_bool()? == true
+        assert (try scur.field("tags")?.index(1)).is_err()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // missing file emits CliErrorJson
+        assert run_args(["stats", "/missing.xml", "--json"]) == 1
+        let ecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert ecur.field("code")?.as_str()? == "io_not_found"
+        assert ecur.field("path")?.as_str()? == "/missing.xml"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}

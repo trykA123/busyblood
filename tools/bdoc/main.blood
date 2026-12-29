@@ -21,15 +21,18 @@ priv struct CliConfig {
     priv no_children: bool,
     priv table_index: Option<u64>,
     priv root_dir: Option<str>,
+    priv budget: bcore.OutputBudget,
 }
 
 priv struct ReadError {
+    priv code: str,
     priv msg: str,
+    priv path: Option<str>,
 }
 
 @cold
 priv fn help_text() -> str {
-    "bdoc - surgical GFM Markdown TOC, slicer, table extractor, and offline auditor\n\nUSAGE:\n  bdoc toc [FILE|-] [--max-level N] [--json]\n  bdoc slice [FILE|-] --section <HEADING_OR_SLUG> [--no-children] [--json]\n  bdoc tables [FILE|-] [--section <HEADING_OR_SLUG>] [--index N] [--json]\n  bdoc check <FILE...> [--root DIR] [--json]\n\nOPTIONS:\n  --json[=true|false]          Emit structured JSON output\n  --max-level N                Maximum heading level 1..6 (toc)\n  --section <HEADING_OR_SLUG>  Target heading title or slug (slice, tables)\n  --no-children[=true|false]   Exclude child subsections (slice)\n  --index N                    Select 0-based table index (tables)\n  --root DIR                   Root directory for /abs links (check)\n  --                           Terminate option parsing\n  -h, --help                   Show this help message\n"
+    "bdoc - surgical GFM Markdown TOC, slicer, table extractor, and offline auditor\n\nUSAGE:\n  bdoc toc [FILE|-] [--max-level N] [--json]\n  bdoc slice [FILE|-] --section <HEADING_OR_SLUG> [--no-children] [--json]\n  bdoc tables [FILE|-] [--section <HEADING_OR_SLUG>] [--index N] [--json]\n  bdoc check <FILE...> [--root DIR] [--json]\n\nOPTIONS:\n  --json[=true|false]          Emit structured JSON output\n  --max-level N                Maximum heading level 1..6 (toc)\n  --section <HEADING_OR_SLUG>  Target heading title or slug (slice, tables)\n  --no-children[=true|false]   Exclude child subsections (slice)\n  --index N                    Select 0-based table index (tables)\n  --root DIR                   Root directory for /abs links (check)\n  --lines N                    Cap output lines/items (`0` = unlimited)\n  --max-bytes N                Cap output bytes (`0` = unlimited)\n  --quiet                      Suppress non-error informational notices\n  -V, --version                Print version information\n  --                           Terminate option parsing\n  -h, --help                   Show this help message\n"
 }
 
 @inline(never)
@@ -47,6 +50,7 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
     let no_children = false
     let table_index: Option<u64> = .None
     let root_dir: Option<str> = .None
+    let budget = bcore.OutputBudget.default()
 
     while cur.next() is .Some(item) {
         match item {
@@ -57,11 +61,14 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
                         mode: .Help, files: [], as_json: false,
                         max_level: .None, section: .None, no_children: false,
                         table_index: .None, root_dir: .None,
+                        budget: bcore.OutputBudget.default(),
                     }
                 } else if name == "--json" {
                     as_json = bcore.parse_bool_flag("--json", move inline)?
                 } else if name == "--no-children" {
                     no_children = bcore.parse_bool_flag("--no-children", move inline)?
+                } else if budget.parse_flag(mut cur, name, inline.clone())? {
+                    ()
                 } else if name == "--max-level" {
                     let v = cur.take_u64("--max-level", move inline)?
                     if v < 1 || v > 6 {
@@ -89,6 +96,7 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
                             mode: .Help, files: [], as_json: false,
                             max_level: .None, section: .None, no_children: false,
                             table_index: .None, root_dir: .None,
+                            budget: bcore.OutputBudget.default(),
                         }
                     }
                     if value == "toc" { mode = .Toc; mode_set = true; continue }
@@ -144,53 +152,77 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
         no_children,
         table_index,
         root_dir: move root_dir,
+        budget,
     }
-}
-
-@inline(never)
-priv fn eprint_err(msg: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln(cat2("bdoc: ", msg))
 }
 
 @inline(never)
 priv fn write_stdout_bytes(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
-    if bstdio.write_stdout_bytes("bdoc", bytes) != 0u8 { 2u8 } else { 0u8 }
+    if bio.write_stdout_bytes("bdoc", bytes) != 0u8 { 2u8 } else { 0u8 }
+}
+
+@inline(never)
+priv fn write_text_budget(bytes: [u8], budget: bcore.OutputBudget) -> u8 needs { std.sys.Stdio } {
+    if budget.lines == 0 && budget.max_bytes == 0 {
+        return write_stdout_bytes(bytes)
+    }
+    let s = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => {
+            let end = if budget.max_bytes > 0 && budget.max_bytes < bytes.len { budget.max_bytes } else { bytes.len }
+            return write_stdout_bytes(bytes[0..end])
+        },
+    }
+    let (bounded, _) = budget.apply_text(s)
+    let b: [u8] = bounded
+    write_stdout_bytes(b)
 }
 
 @inline(never)
 priv fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { ReadError } {
-    let fd = std.sys.Fs.open(path, .Read) catch {
-        e => fail ReadError { msg: bcore.format_io_error_with_path(e, path) },
-    }
-    defer std.sys.Fs.close_quiet(move fd)
-    let st = std.sys.Fs.stat_fd(fd) catch {
-        e => fail ReadError { msg: bcore.format_io_error_with_path(e, path) },
-    }
-    if st.kind == .Dir {
-        fail ReadError { msg: cat2(path, ": is a directory") }
-    }
-    if st.len > MAX_INPUT_BYTES {
-        fail ReadError { msg: cat2(path, ": file exceeds 128 MiB limit") }
-    }
-    let out = bfile.read_fd_bounded(fd, path, MAX_INPUT_BYTES) catch {
-        bcore.StreamLimitError { .. } => fail ReadError { msg: cat2(path, ": file exceeds 128 MiB limit") },
-        e => fail ReadError { msg: bcore.format_io_error_with_path(e, path) },
-    }
-    std.text.from_utf8_slice(out.view_of()) catch {
-        std.Malformed { .. } => fail ReadError { msg: cat2(path, ": file is not valid UTF-8") },
+    bio.read_file_text_bounded(path, MAX_INPUT_BYTES) catch {
+        bcore.StreamLimitError { .. } => fail ReadError {
+            code: "io_limit",
+            msg: cat2(path, ": file exceeds 128 MiB limit"),
+            path: .Some(path.clone()),
+        },
+        std.Malformed { .. } => fail ReadError {
+            code: "malformed_input",
+            msg: cat2(path, ": file is not valid UTF-8"),
+            path: .Some(path.clone()),
+        },
+        e => {
+            let p = if e.path.is_empty() { path.clone() } else { e.path.clone() }
+            fail ReadError {
+                code: bcore.io_error_code(e.kind),
+                msg: bcore.format_io_error_with_path(e, path),
+                path: .Some(p),
+            }
+        },
     }
 }
 
 @inline(never)
 priv fn read_stdin_text(reject_tty: bool) -> (str, str) needs { std.sys.Stdio } fails { ReadError } {
-    let raw = bstdio.read_stdin_bounded(MAX_INPUT_BYTES, reject_tty) catch {
+    let raw = bio.read_stdin_bounded(MAX_INPUT_BYTES, reject_tty) catch {
         bcore.TtyInputError {} => {
-            fail ReadError { msg: "no input file and stdin is a TTY (pass a file, '-', or pipe stdin)" }
+            fail ReadError {
+                code: "tty_input",
+                msg: "no input file and stdin is a TTY (pass a file, '-', or pipe stdin)",
+                path: .None,
+            }
         },
-        e => fail ReadError { msg: bcore.format_io_error_with_path(e, "stdin") },
+        e => fail ReadError {
+            code: bcore.io_error_code(e.kind),
+            msg: bcore.format_io_error_with_path(e, "stdin"),
+            path: .None,
+        },
     }
     let text = std.text.from_utf8_slice(raw.view_of()) catch {
-        std.Malformed { .. } => fail ReadError { msg: "stdin: input is not valid UTF-8" },
+        std.Malformed { .. } => fail ReadError {
+            code: "malformed_input",
+            msg: "stdin: input is not valid UTF-8",
+            path: .None,
+        },
     }
     ("<stdin>", move text)
 }
@@ -214,35 +246,53 @@ priv fn read_input_doc(file_opt: Option<str>) -> (str, str) needs { std.sys.Fs, 
 priv fn run_toc(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let fopt: Option<str> = if cfg.files.len() == 1 { .Some(cfg.files[0].clone()) } else { .None }
     let (source, text) = read_input_doc(fopt) catch {
-        ReadError { msg } => { eprint_err(msg); return 2u8 },
+        ReadError { code, msg, path } => return bio.emit_cli_error("bdoc", cfg.as_json, code, msg, path, 2u8),
     }
     let doc = parse_markdown(text, ParseOptions {})
     let max_lvl = cfg.max_level ?? 6u64
-    let out = if cfg.as_json {
-        format_toc_json(source, doc.headings.view_of(), max_lvl)
-    } else {
-        format_toc_text(doc.headings.view_of(), max_lvl)
+    if !cfg.as_json {
+        let out = format_toc_text(doc.headings.view_of(), max_lvl)
+        return write_text_budget(out.view_of(), cfg.budget)
     }
-    write_stdout_bytes(out.view_of())
+    let emit_trunc = cfg.budget.lines > 0 || cfg.budget.max_bytes > 0
+    let max_items = cfg.budget.lines
+    let allow_zero = false
+    loop {
+        if allow_zero {
+            let empty_slice: [Heading] = []
+            let (out0, _, _) = format_toc_json_budget(source, empty_slice, max_lvl, 0, true)
+            if cfg.budget.max_bytes == 0 || out0.len() <= cfg.budget.max_bytes {
+                return write_stdout_bytes(out0.view_of())
+            }
+            return bio.emit_cli_error("bdoc", true, "io_limit", "JSON output exceeds --max-bytes (${cfg.budget.max_bytes} bytes)", fopt, 2u8)
+        }
+        let (out, kept, _) = format_toc_json_budget(source, doc.headings.view_of(), max_lvl, max_items, emit_trunc)
+        if cfg.budget.max_bytes == 0 || out.len() <= cfg.budget.max_bytes {
+            return write_stdout_bytes(out.view_of())
+        }
+        if kept == 0 {
+            return bio.emit_cli_error("bdoc", true, "io_limit", "JSON output exceeds --max-bytes (${cfg.budget.max_bytes} bytes)", fopt, 2u8)
+        }
+        if kept == 1 {
+            allow_zero = true
+        } else {
+            max_items = kept - 1
+        }
+    }
+    2u8
 }
 
 @inline(never)
 priv fn run_slice(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let fopt: Option<str> = if cfg.files.len() == 1 { .Some(cfg.files[0].clone()) } else { .None }
     let (source, text) = read_input_doc(fopt) catch {
-        ReadError { msg } => { eprint_err(msg); return 2u8 },
+        ReadError { code, msg, path } => return bio.emit_cli_error("bdoc", cfg.as_json, code, msg, path, 2u8),
     }
     let doc = parse_markdown(text, ParseOptions {})
     let query = cfg.section ?? ""
     match find_section(doc.headings.view_of(), query) {
-        .NotFound => {
-            eprint_err(cat2("section not found: ", query))
-            1u8
-        },
-        .Ambiguous { .. } => {
-            eprint_err(cat2("ambiguous section query (use exact slug): ", query))
-            1u8
-        },
+        .NotFound => bio.emit_cli_error("bdoc", cfg.as_json, "entry_not_found", cat2("section not found: ", query), fopt, 1u8),
+        .Ambiguous { .. } => bio.emit_cli_error("bdoc", cfg.as_json, "parse_error", cat2("ambiguous section query (use exact slug): ", query), fopt, 1u8),
         .Found { index } => {
             let h = doc.headings[index]
             let end_b = if cfg.no_children { h.own_end_byte } else { h.end_byte }
@@ -250,10 +300,14 @@ priv fn run_slice(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let raw: [u8] = text
             let slice = raw[h.start_byte..end_b]
             if cfg.as_json {
-                let out = format_slice_json(source, h, end_l, end_b, cfg.no_children, slice)
+                let emit_trunc = cfg.budget.lines > 0 || cfg.budget.max_bytes > 0
+                let out = format_slice_json_budget(source, h, end_l, end_b, cfg.no_children, slice, emit_trunc)
+                if cfg.budget.max_bytes > 0 && out.len() > cfg.budget.max_bytes {
+                    return bio.emit_cli_error("bdoc", true, "io_limit", "JSON output exceeds --max-bytes (${cfg.budget.max_bytes} bytes)", fopt, 2u8)
+                }
                 write_stdout_bytes(out.view_of())
             } else {
-                write_stdout_bytes(slice)
+                write_text_budget(slice, cfg.budget)
             }
         },
     }
@@ -263,20 +317,14 @@ priv fn run_slice(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 priv fn run_tables(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let fopt: Option<str> = if cfg.files.len() == 1 { .Some(cfg.files[0].clone()) } else { .None }
     let (source, text) = read_input_doc(fopt) catch {
-        ReadError { msg } => { eprint_err(msg); return 2u8 },
+        ReadError { code, msg, path } => return bio.emit_cli_error("bdoc", cfg.as_json, code, msg, path, 2u8),
     }
     let doc = parse_markdown(text, ParseOptions { collect_tables: true, collect_links: false })
     let matched: Vec<u64> = []
     if cfg.section is .Some(query) {
         match find_section(doc.headings.view_of(), query) {
-            .NotFound => {
-                eprint_err(cat2("section not found: ", query))
-                return 1u8
-            },
-            .Ambiguous { .. } => {
-                eprint_err(cat2("ambiguous section query (use exact slug): ", query))
-                return 1u8
-            },
+            .NotFound => return bio.emit_cli_error("bdoc", cfg.as_json, "entry_not_found", cat2("section not found: ", query), fopt, 1u8),
+            .Ambiguous { .. } => return bio.emit_cli_error("bdoc", cfg.as_json, "parse_error", cat2("ambiguous section query (use exact slug): ", query), fopt, 1u8),
             .Found { index } => {
                 let sec = doc.headings[index]
                 for ti in 0..doc.tables.len() {
@@ -296,20 +344,35 @@ priv fn run_tables(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let selected: Vec<u64> = []
     if cfg.table_index is .Some(idx) {
         if idx >= matched.len() {
-            eprint_err("table index out of range")
-            return 1u8
+            return bio.emit_cli_error("bdoc", cfg.as_json, "entry_not_found", "table index out of range", fopt, 1u8)
         }
         selected.push(matched[idx])
     } else {
         selected = move matched
     }
 
-    let out = if cfg.as_json {
-        format_tables_json(source, doc.tables.view_of(), selected.view_of())
-    } else {
-        format_tables_text(doc.tables.view_of(), selected.view_of())
+    if !cfg.as_json {
+        let out = format_tables_text(doc.tables.view_of(), selected.view_of())
+        return write_text_budget(out.view_of(), cfg.budget)
     }
-    write_stdout_bytes(out.view_of())
+    let trunc = false
+    if cfg.budget.lines > 0 && selected.len() > cfg.budget.lines {
+        selected.truncate(cfg.budget.lines)
+        trunc = true
+    }
+    let emit_trunc = cfg.budget.lines > 0 || cfg.budget.max_bytes > 0
+    loop {
+        let out = format_tables_json_budget(source, doc.tables.view_of(), selected.view_of(), emit_trunc || trunc, trunc)
+        if cfg.budget.max_bytes == 0 || out.len() <= cfg.budget.max_bytes {
+            return write_stdout_bytes(out.view_of())
+        }
+        if selected.is_empty() {
+            return bio.emit_cli_error("bdoc", true, "io_limit", "JSON output exceeds --max-bytes (${cfg.budget.max_bytes} bytes)", fopt, 2u8)
+        }
+        selected.truncate(selected.len() - 1)
+        trunc = true
+    }
+    2u8
 }
 
 @inline(never)
@@ -320,7 +383,7 @@ priv fn run_check(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     for i in 0..cfg.files.len() {
         let p = cfg.files[i]
         let text = read_file_text(p) catch {
-            ReadError { msg } => { eprint_err(msg); return 2u8 },
+            ReadError { code, msg, path } => return bio.emit_cli_error("bdoc", cfg.as_json, code, msg, path, 2u8),
         }
         let res = check_markdown_file(p, text, cfg.root_dir, mut line_cache)
         if !res.ok {
@@ -328,25 +391,49 @@ priv fn run_check(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
         results.push(move res)
     }
-    let out = if cfg.as_json {
-        format_check_json(results.view_of())
-    } else {
-        format_check_text(results.view_of())
+    if !cfg.as_json {
+        let out = format_check_text(results.view_of())
+        let wrc = write_text_budget(out.view_of(), cfg.budget)
+        if wrc != 0u8 { return wrc }
+        return if all_ok { 0u8 } else { 1u8 }
     }
-    let wrc = write_stdout_bytes(out.view_of())
-    if wrc != 0u8 {
-        return wrc
+    let trunc = false
+    if cfg.budget.lines > 0 && results.len() > cfg.budget.lines {
+        results.truncate(cfg.budget.lines)
+        trunc = true
     }
-    if all_ok { 0u8 } else { 1u8 }
+    let emit_trunc = cfg.budget.lines > 0 || cfg.budget.max_bytes > 0
+    loop {
+        let out = format_check_json_budget(results.view_of(), emit_trunc || trunc, trunc)
+        if cfg.budget.max_bytes == 0 || out.len() <= cfg.budget.max_bytes {
+            let wrc = write_stdout_bytes(out.view_of())
+            if wrc != 0u8 { return wrc }
+            return if all_ok { 0u8 } else { 1u8 }
+        }
+        if results.is_empty() {
+            return bio.emit_cli_error("bdoc", true, "io_limit", "JSON output exceeds --max-bytes (${cfg.budget.max_bytes} bytes)", .None, 2u8)
+        }
+        results.truncate(results.len() - 1)
+        trunc = true
+    }
+    2u8
 }
 
 /// Runs the `bdoc` CLI with explicit arguments (testable under virtual `Fs`/`Stdio` layers).
 @inline(never)
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bdoc", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bdoc", bcore.format_version_output("bdoc", bcore.TOOLKIT_VERSION, vjson))
+    }
+
     let cfg = try {
         parse_args(args)?
     } catch {
-        e => return bstdio.fail_usage("bdoc", e.msg),
+        e => return bio.emit_cli_error("bdoc", json_hint, "usage_error", e.msg, .None, 2u8),
     }
 
     match cfg.mode {

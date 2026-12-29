@@ -10,6 +10,26 @@ pub struct ServicesOptions {
     pub pretty: bool = false,
     pub port_filter: Option<str> = .None,
     pub depends_on_filter: Option<str> = .None,
+    pub only_issues: bool = false,
+    pub top: u64 = 20,
+    pub top_explicit: bool = false,
+    pub all: bool = false,
+    pub lines: u64 = 0,
+    pub max_bytes: u64 = 0,
+}
+
+priv struct ProjectedService {
+    priv name: str,
+    priv image: Option<str>,
+    priv has_build: bool,
+    priv ports: Vec<str>,
+    priv depends_on: Vec<str>,
+    priv networks: Vec<str>,
+    priv volumes_count: u64,
+    priv has_healthcheck: bool,
+    priv restart: Option<str>,
+    priv profiles: Vec<str>,
+    priv has_issue: bool,
 }
 
 priv struct ServiceSlots {
@@ -846,8 +866,8 @@ priv fn map_has_merge_key(doc: yaml.Doc, src: [u8], map_id: yaml.NodeId) -> bool
     false
 }
 
-/// Projects one service mapping `(svc_name, svc_node)` onto the strict allowlist and streams it
-/// into `json_items` or `text_out` if it matches the active filters.
+/// Projects one service mapping `(svc_name, svc_node)` onto the strict allowlist and records
+/// it in `projected` if it matches the active filters.
 @inline(never)
 priv fn process_one_service(
     doc: yaml.Doc,
@@ -860,9 +880,12 @@ priv fn process_one_service(
     mut meta: ServicesReportMeta,
     mut total_services: u64,
     mut matched_services: u64,
-    mut json_items: bjson.PrettyJson,
-    mut text_out: std.bytes.Bytes,
+    mut projected: Vec<ProjectedService>,
 ) fails { QueryError } {
+    let warns_before = meta.warnings.len()
+    let omit_before = meta.omitted_warnings
+    let unsup_before = meta.unsupported.len()
+
     let name_interp = false
     check_interp(svc_name, "name", svc_name, mut name_interp, mut meta)
 
@@ -953,39 +976,26 @@ priv fn process_one_service(
         }
     }
 
-    let first_item = matched_services == 0
     matched_services += 1
-    if opts.as_json {
-        write_service_json(
-            mut json_items,
-            first_item,
-            svc_name,
-            image,
-            has_build,
-            ports,
-            depends_on,
-            networks,
-            volumes_count,
-            has_healthcheck,
-            restart,
-            profiles,
-        )
-    } else {
-        write_service_text(
-            mut text_out,
-            first_item,
-            svc_name,
-            image,
-            has_build,
-            ports,
-            depends_on,
-            networks,
-            volumes_count,
-            has_healthcheck,
-            restart,
-            profiles,
-        )
+    let has_issue = meta.warnings.len() > warns_before
+        || meta.omitted_warnings > omit_before
+        || meta.unsupported.len() > unsup_before
+    if opts.only_issues && !has_issue {
+        return
     }
+    projected.push(ProjectedService {
+        name: svc_name.clone(),
+        image,
+        has_build,
+        ports,
+        depends_on,
+        networks,
+        volumes_count,
+        has_healthcheck,
+        restart,
+        profiles,
+        has_issue,
+    })
 }
 
 /// Scans one document's root map for `services:` and `include:` while validating top-level merge budgets.
@@ -1038,11 +1048,24 @@ priv fn scan_doc_root_keys(
 /// Scans a single or multi-document YAML stream for Docker Compose `services:` definitions
 /// and returns compact allowlisted text or structured JSON bytes.
 @inline(never)
-pub fn doc_services_bytes_with_key(
+priv fn doc_services_bytes_with_key(
     input: [u8],
     opts: ServicesOptions,
     sip_key: std.crypto.SipKey,
 ) -> std.bytes.Bytes fails { yaml.Error, QueryError } {
+    doc_services_bytes_budget(input, opts, sip_key) catch {
+        bcore.StreamLimitError { max_bytes } => fail QueryError { msg: "output exceeds --max-bytes ($max_bytes bytes)" },
+        e => fail e,
+    }
+}
+
+/// Scans Compose `services:` definitions and enforces `--max-bytes` with typed `StreamLimitError`.
+@inline(never)
+pub fn doc_services_bytes_budget(
+    input: [u8],
+    opts: ServicesOptions,
+    sip_key: std.crypto.SipKey,
+) -> std.bytes.Bytes fails { yaml.Error, QueryError, bcore.StreamLimitError } {
     let scratch = yaml.ParseScratch.new()
     let doc = yaml.Doc.new()
     yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
@@ -1068,13 +1091,7 @@ pub fn doc_services_bytes_with_key(
     let total_services: u64 = 0
     let matched_services: u64 = 0
     let saw_services_key = false
-
-    let cap_hint = if input.len() > 256 { input.len() >> 2 } else { 256 }
-    let json_items = bjson.PrettyJson.with_capacity(if opts.as_json { cap_hint } else { 0 }, opts.pretty)
-    if opts.as_json && opts.pretty {
-        json_items.indent = 2
-    }
-    let text_out = std.bytes.Bytes.with_capacity(if opts.as_json { 0 } else { cap_hint })
+    let projected: Vec<ProjectedService> = []
 
     for d in 0..doc_count {
         let .Some(raw_root) = doc.doc_root(d) else { continue }
@@ -1112,7 +1129,7 @@ pub fn doc_services_bytes_with_key(
                     doc, input, se.key, se.val_id, opts,
                     mut ctx, mut slot_memo, mut meta,
                     mut total_services, mut matched_services,
-                    mut json_items, mut text_out,
+                    mut projected,
                 )?
             }
         } else {
@@ -1133,7 +1150,7 @@ pub fn doc_services_bytes_with_key(
                     doc, input, skeys[i], svals[i], opts,
                     mut ctx, mut slot_memo, mut meta,
                     mut total_services, mut matched_services,
-                    mut json_items, mut text_out,
+                    mut projected,
                 )?
             }
         }
@@ -1146,7 +1163,38 @@ pub fn doc_services_bytes_with_key(
         meta.warnings.push("and ${meta.omitted_warnings} more warning(s) omitted")
     }
 
+    let eff_top = if opts.all {
+        std.u64.MAX
+    } else if opts.top_explicit || opts.as_json {
+        if opts.top == 0 { std.u64.MAX } else { opts.top }
+    } else {
+        std.u64.MAX
+    }
+    if opts.lines > 0 && opts.lines < eff_top {
+        eff_top = opts.lines
+    }
+    let keep = if projected.len() > eff_top { eff_top } else { projected.len() }
+
     if !opts.as_json {
+        let cap_hint = if input.len() > 256 { input.len() >> 2 } else { 256 }
+        let text_out = std.bytes.Bytes.with_capacity(cap_hint)
+        for i in 0..keep {
+            let s = projected[i]
+            write_service_text(
+                mut text_out,
+                i == 0,
+                s.name,
+                s.image,
+                s.has_build,
+                s.ports,
+                s.depends_on,
+                s.networks,
+                s.volumes_count,
+                s.has_healthcheck,
+                s.restart,
+                s.profiles,
+            )
+        }
         if !meta.complete && !meta.unsupported.is_empty() {
             text_out.push_str("incomplete: unsupported=")
             for i in 0..meta.unsupported.len() {
@@ -1160,28 +1208,63 @@ pub fn doc_services_bytes_with_key(
             text_out.push_str(meta.warnings[i])
             text_out.push_byte('\n')
         }
+        if opts.lines > 0 || opts.max_bytes > 0 {
+            let (bounded, _) = bcore.apply_text_budget(text_out.into_str_lossy(), opts.lines, opts.max_bytes)
+            let res = std.bytes.Bytes.with_capacity(bounded.len())
+            res.push_str(bounded)
+            return res
+        }
         return text_out
     }
 
-    let items_bytes = bjson.PrettyJson.into_bytes(move json_items)
-    let w = bjson.PrettyJson.with_capacity(items_bytes.len() + 256, opts.pretty)
-    w.begin_object()
-    j_key_bool(mut w, "ok", true, true)
-    j_key_bool(mut w, "complete", meta.complete, false)
-    j_key_u64(mut w, "documents", doc_count)
-    j_key_u64(mut w, "total_services", total_services)
-    j_key_u64(mut w, "matched_services", matched_services)
-    j_key(mut w, "services", false)
-    if matched_services == 0 {
-        w.empty_array()
-    } else {
-        w.begin_array()
-        w.out.push_bytes(items_bytes.view_of())
-        w.end_array()
+    loop {
+        let shown_services = keep
+        let truncated = matched_services > shown_services
+        let complete = meta.complete && !truncated
+        let w = bjson.PrettyJson.with_capacity(keep * 160 + 256, opts.pretty)
+        w.begin_object()
+        j_key_bool(mut w, "ok", true, true)
+        j_key_bool(mut w, "complete", complete, false)
+        j_key_u64(mut w, "documents", doc_count)
+        j_key_u64(mut w, "total_services", total_services)
+        j_key_u64(mut w, "matched_services", matched_services)
+        j_key_u64(mut w, "shown_services", shown_services)
+        j_key_bool(mut w, "truncated", truncated, false)
+        j_key(mut w, "services", false)
+        if keep == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..keep {
+                let s = projected[i]
+                write_service_json(
+                    mut w,
+                    i == 0,
+                    s.name,
+                    s.image,
+                    s.has_build,
+                    s.ports,
+                    s.depends_on,
+                    s.networks,
+                    s.volumes_count,
+                    s.has_healthcheck,
+                    s.restart,
+                    s.profiles,
+                )
+            }
+            w.end_array()
+        }
+        j_key_str_list(mut w, "unsupported_features", meta.unsupported)
+        j_key_str_list(mut w, "warnings", meta.warnings)
+        w.end_object()
+        w.newline()
+        let out = bjson.PrettyJson.into_bytes(move w)
+        if opts.max_bytes == 0 || out.len() <= opts.max_bytes {
+            return out
+        }
+        if keep == 0 {
+            fail bcore.StreamLimitError { max_bytes: opts.max_bytes }
+        }
+        keep = keep / 2
     }
-    j_key_str_list(mut w, "unsupported_features", meta.unsupported)
-    j_key_str_list(mut w, "warnings", meta.warnings)
-    w.end_object()
-    w.newline()
-    bjson.PrettyJson.into_bytes(move w)
 }

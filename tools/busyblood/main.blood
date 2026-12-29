@@ -1,0 +1,330 @@
+/// CLI entry point for `busyblood`: self-contained discovery and cheatsheet meta-binary.
+namespace busyblood
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Cheatsheet,
+    List,
+    ForTopic,
+    Help,
+}
+
+priv struct CliConfig {
+    priv mode: Mode
+    priv topic: Option<str>
+    priv as_json: bool
+    priv budget: bcore.OutputBudget
+}
+
+priv fn help_text() -> str {
+    "busyblood - self-contained discovery and cheatsheet meta-binary\n\n"
+        .concat("USAGE:\n")
+        .concat("  busyblood [--cheatsheet]\n")
+        .concat("  busyblood --list [--json]\n")
+        .concat("  busyblood for <EXT|TOPIC> [--json]\n")
+        .concat("  busyblood -V | --version [--json]\n\n")
+        .concat("OPTIONS:\n")
+        .concat("  --cheatsheet    Print 1-screen task-to-tool cheatsheet (default)\n")
+        .concat("  --list          List all tools with subcommands, extensions, and caps\n")
+        .concat("  --json          Emit structured JSON output\n")
+        .concat("  --lines N       Cap output lines (`0` = unlimited)\n")
+        .concat("  --max-bytes N   Cap output bytes (`0` = unlimited)\n")
+        .concat("  --quiet         Suppress non-error informational notices\n")
+        .concat("  -V, --version   Print version information\n")
+        .concat("  -h, --help      Show this help message\n")
+}
+
+priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
+    if args.is_empty() {
+        return CliConfig {
+            mode: .Cheatsheet,
+            topic: .None,
+            as_json: false,
+            budget: bcore.OutputBudget.default(),
+        }
+    }
+    let cur = bcore.ArgCursor.new(args)
+    let mode: Mode = .Cheatsheet
+    let mode_set = false
+    let pos: Vec<str> = []
+    let as_json = false
+    let budget = bcore.OutputBudget.default()
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline)?
+                    return CliConfig {
+                        mode: .Help,
+                        topic: .None,
+                        as_json: false,
+                        budget: bcore.OutputBudget.default(),
+                    }
+                } else if name == "--cheatsheet" {
+                    bcore.reject_flag_value(name, inline)?
+                    if mode_set && !(mode is .Cheatsheet) {
+                        fail bcore.FlagError { msg: "conflicting mode flags" }
+                    }
+                    mode = .Cheatsheet
+                    mode_set = true
+                } else if name == "--list" {
+                    bcore.reject_flag_value(name, inline)?
+                    if mode_set && !(mode is .List) {
+                        fail bcore.FlagError { msg: "conflicting mode flags" }
+                    }
+                    mode = .List
+                    mode_set = true
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline)?
+                } else if budget.parse_flag(mut cur, name, inline.clone())? {
+                    ()
+                } else {
+                    fail bcore.FlagError { msg: "unknown option '$name'" }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && !mode_set && pos.is_empty() {
+                    if value == "help" {
+                        return CliConfig {
+                            mode: .Help,
+                            topic: .None,
+                            as_json: false,
+                            budget: bcore.OutputBudget.default(),
+                        }
+                    }
+                    if value == "cheatsheet" {
+                        mode = .Cheatsheet
+                        mode_set = true
+                        continue
+                    }
+                    if value == "list" {
+                        mode = .List
+                        mode_set = true
+                        continue
+                    }
+                    if value == "for" {
+                        mode = .ForTopic
+                        mode_set = true
+                        continue
+                    }
+                }
+                pos.push(move value)
+            },
+        }
+    }
+
+    match mode {
+        .ForTopic => {
+            if pos.is_empty() {
+                fail bcore.FlagError { msg: "missing <EXT|TOPIC> argument for 'for'" }
+            }
+            if pos.len() > 1 {
+                fail bcore.FlagError { msg: "unexpected extra argument '${pos[1]}'" }
+            }
+            CliConfig {
+                mode,
+                topic: .Some(pos[0].clone()),
+                as_json,
+                budget,
+            }
+        },
+        .Cheatsheet | .List | .Help => {
+            if !pos.is_empty() {
+                fail bcore.FlagError { msg: "unexpected argument '${pos[0]}'" }
+            }
+            CliConfig {
+                mode,
+                topic: .None,
+                as_json,
+                budget,
+            }
+        },
+    }
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    if bytes.len() == 0 {
+        return 0u8
+    }
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("busyblood: stdout error: ${bcore.format_io_error(e)}")
+            1u8
+        },
+    }
+}
+
+@cold
+priv fn emit_error(json_mode: bool, code: str, msg: str, exit_code: u8) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        let payload = bjson.encode_cli_error(code, msg, .None)
+        let bytes: [u8] = payload
+        let _ = try { std.sys.Stdio.write_out_or_broken_pipe(bytes)? } catch { std.sys.IoError { .. } => false }
+        return exit_code
+    }
+    std.sys.Stdio.eprintln("busyblood: $msg")
+    if code == "usage_error" {
+        std.sys.Stdio.eprintln("Run 'busyblood --help' for usage.")
+    }
+    exit_code
+}
+
+priv fn push_str_array(mut w: bjson.PrettyJson, items: [str]) {
+    if items.is_empty() {
+        w.empty_array()
+        return
+    }
+    w.begin_array()
+    for i in 0..items.len() {
+        w.sep(i == 0)
+        w.str_val(items[i])
+    }
+    w.end_array()
+}
+
+/// Formats `busyblood --list` as text.
+pub fn format_list_text(tools: [ToolSpec]) -> str {
+    let out = std.text.with_capacity(tools.len() * 96)
+    for t in tools {
+        out.push("${t.name} [${t.category}] - ${t.summary}\n")
+        out.push("  subcommands: ${std.text.join(t.subcommands, ", ")}")
+        if !t.extensions.is_empty() {
+            out.push(" | ext: ${std.text.join(t.extensions, " ")}")
+        }
+        out.push(" | caps: ${std.text.join(t.caps, ",")}\n")
+    }
+    out
+}
+
+/// Formats `busyblood --list --json`, honoring `--lines` and `--max-bytes` cleanly.
+pub fn format_list_json(tools: [ToolSpec], budget: bcore.OutputBudget) -> Result<str, str> {
+    let max_items = if budget.lines > 0 && budget.lines < tools.len() { budget.lines } else { tools.len() }
+    let budget_active = budget.lines > 0 || budget.max_bytes > 0
+    let count = max_items
+    loop {
+        let w = bjson.PrettyJson.with_capacity(512 + count * 160, false)
+        w.begin_object()
+        w.key("version", true); w.str_val(bcore.TOOLKIT_VERSION)
+        w.key("total", false); w.u64_val(tools.len())
+        w.key("shown", false); w.u64_val(count)
+        let truncated = count < tools.len()
+        if budget_active || truncated {
+            w.key("truncated", false); w.bool_val(truncated)
+        }
+        w.key("tools", false)
+        w.begin_array()
+        for i in 0..count {
+            let t = tools[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("name", true); w.str_val(t.name)
+            w.key("category", false); w.str_val(t.category)
+            w.key("summary", false); w.str_val(t.summary)
+            w.key("subcommands", false); push_str_array(mut w, t.subcommands.view_of())
+            w.key("extensions", false); push_str_array(mut w, t.extensions.view_of())
+            w.key("caps", false); push_str_array(mut w, t.caps.view_of())
+            w.key("example", false); w.str_val(t.example)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.newline()
+        let rendered = w.into_str()
+        if budget.max_bytes == 0 || rendered.len() <= budget.max_bytes {
+            return .Ok(move rendered)
+        }
+        if count == 0 {
+            return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)")
+        }
+        count -= 1
+    }
+}
+
+/// Formats `busyblood for <topic>` as text or JSON.
+pub fn format_for_output(m: ForMatch, as_json: bool) -> str {
+    if !as_json {
+        return "tool: ${m.tool} (${m.category})\nsummary: ${m.summary}\nsubcommands: ${std.text.join(m.subcommands, ", ")}\nexample: ${m.example}\n"
+    }
+    let w = bjson.PrettyJson.with_capacity(256, false)
+    w.begin_object()
+    w.key("ok", true); w.bool_val(true)
+    w.key("query", false); w.str_val(m.query)
+    w.key("tool", false); w.str_val(m.tool)
+    w.key("category", false); w.str_val(m.category)
+    w.key("summary", false); w.str_val(m.summary)
+    w.key("subcommands", false); push_str_array(mut w, m.subcommands.view_of())
+    w.key("example", false); w.str_val(m.example)
+    w.end_object()
+    w.newline()
+    w.into_str()
+}
+
+/// Executes `busyblood` with explicit `args` (excluding argv[0]).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return emit_error(json_hint, "usage_error", e.msg, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return write_stdout(bcore.format_version_output("busyblood", bcore.TOOLKIT_VERSION, vjson))
+    }
+
+    let cfg = parse_args(args) catch {
+        e => return emit_error(json_hint, "usage_error", e.msg, 2u8),
+    }
+
+    if cfg.mode is .Help {
+        return write_stdout(help_text())
+    }
+
+    match cfg.mode {
+        .Cheatsheet => {
+            if cfg.as_json {
+                match format_list_json(tool_catalog().view_of(), cfg.budget) {
+                    .Ok(s) => return write_stdout(s),
+                    .Err(msg) => return emit_error(true, "io_limit", msg, 2u8),
+                }
+            }
+            let (out, _) = cfg.budget.apply_text(cheatsheet_text())
+            write_stdout(out)
+        },
+        .List => {
+            let tools = tool_catalog()
+            if cfg.as_json {
+                match format_list_json(tools.view_of(), cfg.budget) {
+                    .Ok(s) => return write_stdout(s),
+                    .Err(msg) => return emit_error(true, "io_limit", msg, 2u8),
+                }
+            }
+            let (out, _) = cfg.budget.apply_text(format_list_text(tools.view_of()))
+            write_stdout(out)
+        },
+        .ForTopic => {
+            let query = cfg.topic ?? ""
+            let .Some(m) = resolve_for_query(query) else {
+                return emit_error(cfg.as_json, "entry_not_found", "no tool mapped for '$query' (try 'busyblood --list')", 1u8)
+            }
+            let raw = format_for_output(m, cfg.as_json)
+            if cfg.as_json {
+                if cfg.budget.max_bytes > 0 && raw.len() > cfg.budget.max_bytes {
+                    return emit_error(true, "io_limit", "JSON output exceeds --max-bytes (${cfg.budget.max_bytes} bytes)", 2u8)
+                }
+                return write_stdout(raw)
+            }
+            let (out, _) = cfg.budget.apply_text(raw)
+            write_stdout(out)
+        },
+        .Help => write_stdout(help_text()),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        run_cli(std.os.args())
+    }
+}

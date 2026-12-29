@@ -1,0 +1,310 @@
+/// Core one-shot filesystem watcher, target validation, event filtering, and formatting for `bwatch`.
+namespace bwatch
+
+/// Default timeout in milliseconds (5 s).
+pub const DEFAULT_TIMEOUT_MS: u64 = 5_000
+
+/// Hard ceiling timeout in milliseconds (300 s).
+pub const MAX_TIMEOUT_MS: u64 = 300_000
+
+/// Default debounce coalescing window in milliseconds.
+pub const DEFAULT_DEBOUNCE_MS: u64 = 50
+
+/// Hard ceiling debounce window in milliseconds.
+pub const MAX_DEBOUNCE_MS: u64 = 60_000
+
+/// Configuration for one `bwatch` invocation.
+@derive(Eq, Show)
+pub struct WatchConfig {
+    pub targets: Vec<str>,
+    pub once: bool,
+    pub timeout_ms: u64,
+    pub debounce_ms: u64,
+    pub ignores: Vec<str>,
+    pub no_gitignore: bool,
+}
+
+/// One normalized deduplicated filesystem change event.
+@derive(Eq, Show)
+pub struct ChangeEvent {
+    pub path: str,
+    pub kind: str,
+}
+
+/// Result of waiting for one coalesced batch of filesystem events.
+@derive(Eq, Show)
+pub struct WatchReport {
+    pub ok: bool,
+    pub events: Vec<ChangeEvent>,
+    pub overflow: bool,
+    pub timed_out: bool,
+}
+
+/// Typed setup/runtime error distinguishing missing targets (exit 2) from OS watch failures (exit 1).
+@derive(Eq, Show)
+pub enum WatchError {
+    TargetNotFound { path: str, msg: str },
+    TargetIo { kind: std.sys.IoKind, path: str, msg: str },
+    WatchFailed { path: Option<str>, msg: str },
+}
+
+/// Opened `watch.Watch` bound to validated targets; split from `wait_once` for deterministic testing.
+pub linear struct PreparedWatch {
+    priv w: watch.Watch,
+    priv timeout_ms: u64,
+    priv dir_roots: Vec<str>,
+    priv file_targets: Vec<str>,
+}
+
+priv fn kind_label(k: watch.Kind) -> str {
+    match k {
+        .Create => "create",
+        .Update => "update",
+        .Delete => "delete",
+    }
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    p[0..end].clone()
+}
+
+priv fn event_matches_targets(ev_path: str, dir_roots: [str], file_targets: [str]) -> bool {
+    if file_targets.is_empty() {
+        return true
+    }
+    let clean = trim_trailing_slash(ev_path)
+    for f in file_targets {
+        if clean == f {
+            return true
+        }
+    }
+    for d in dir_roots {
+        if clean == d {
+            return true
+        }
+        if d == "/" {
+            return true
+        }
+        if clean.starts_with(d) && clean.len() > d.len() && clean.byte(d.len()) == '/' {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates every target via `Fs.stat`, opens `watch.Watch`, and attaches every target root.
+pub fn open_waiter(cfg: WatchConfig) -> PreparedWatch needs { std.sys.Fs } fails { WatchError } {
+    let attach_roots: Vec<str> = []
+    let dir_roots: Vec<str> = []
+    let file_targets: Vec<str> = []
+
+    for raw_target in cfg.targets {
+        let st = std.sys.Fs.stat(raw_target) catch {
+            ioe => {
+                let err = bcore.with_fallback_path(ioe, raw_target)
+                if err.kind == .NotFound {
+                    fail WatchError.TargetNotFound {
+                        path: raw_target.clone(),
+                        msg: bcore.format_io_error(err),
+                    }
+                }
+                fail WatchError.TargetIo {
+                    kind: err.kind,
+                    path: raw_target.clone(),
+                    msg: bcore.format_io_error(err),
+                }
+            },
+        }
+        let resolved = std.sys.Fs.resolve(raw_target) catch { std.sys.IoError { .. } => std.path.normalize(raw_target) }
+        let clean = trim_trailing_slash(resolved)
+        if st.kind == .Dir {
+            if !dir_roots.contains(clean) {
+                dir_roots.push(clean.clone())
+            }
+            if !attach_roots.contains(clean) {
+                attach_roots.push(move clean)
+            }
+        } else {
+            let parent = std.path.parent(clean) catch { NotFound { .. } => "." }
+            let clean_parent = trim_trailing_slash(parent)
+            if !file_targets.contains(clean) {
+                file_targets.push(move clean)
+            }
+            if !attach_roots.contains(clean_parent) {
+                attach_roots.push(move clean_parent)
+            }
+        }
+    }
+
+    let wcfg = watch.Config {
+        ignore: cfg.ignores.clone(),
+        coalesce_ms: cfg.debounce_ms,
+        gitignore: !cfg.no_gitignore,
+    }
+    let w = watch.Watch.open(move wcfg) catch {
+        ioe => fail WatchError.WatchFailed {
+            path: .None,
+            msg: "failed to open OS watcher: ${bcore.format_io_error(ioe)}",
+        },
+    }
+
+    for root in attach_roots {
+        if w.attach(root).is_none() {
+            watch.Watch.close(move w)
+            fail WatchError.WatchFailed {
+                path: .Some(root.clone()),
+                msg: "failed to attach watch to '$root'",
+            }
+        }
+    }
+
+    PreparedWatch {
+        w: move w,
+        timeout_ms: cfg.timeout_ms,
+        dir_roots,
+        file_targets,
+    }
+}
+
+/// Closes `pw` cleanly without waiting (used in error/cleanup paths).
+pub fn PreparedWatch.close(move pw: PreparedWatch) needs { std.sys.Fs } {
+    let PreparedWatch { w, .. } = move pw
+    watch.Watch.close(move w)
+}
+
+/// Blocks up to `timeout_ms` via kernel `epoll`/`inotify` until at least one matching event or overflow arrives.
+pub fn wait_once(
+    mut pw: PreparedWatch,
+) -> WatchReport needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    let timer = std.time.Timer.start()
+    let raw_events: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+    let matched: Vec<ChangeEvent> = []
+    let overflow = false
+    let timed_out = false
+
+    loop {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= pw.timeout_ms {
+            timed_out = true
+            break
+        }
+        let rem_ms = pw.timeout_ms - elapsed
+        raw_events.clear()
+        let _ = pw.w.next_batch(mut raw_events, rem_ms) catch {
+            ioe => fail WatchError.WatchFailed {
+                path: .None,
+                msg: "watch read failed: ${bcore.format_io_error(ioe)}",
+            },
+        }
+        let ov_n = pw.w.take_overflow(mut overflows)
+        if ov_n > 0 {
+            overflow = true
+        }
+        for ev in raw_events {
+            if event_matches_targets(ev.path, pw.dir_roots.view_of(), pw.file_targets.view_of()) {
+                matched.push(ChangeEvent { path: ev.path.clone(), kind: kind_label(ev.kind) })
+            }
+        }
+        if overflow || !matched.is_empty() {
+            break
+        }
+        if timer.elapsed_ms() >= pw.timeout_ms {
+            timed_out = true
+            break
+        }
+    }
+
+    matched.sort_by({ a, b =>
+        if a.path < b.path { .Less }
+        else if a.path > b.path { .Greater }
+        else if a.kind < b.kind { .Less }
+        else if a.kind > b.kind { .Greater }
+        else { .Equal }
+    })
+
+    // Deduplicate sorted events (last kind for identical path+kind collapsed).
+    let dedup: Vec<ChangeEvent> = Vec.with_capacity(matched.len())
+    for ev in matched {
+        if !dedup.is_empty() {
+            let prev = dedup[dedup.len() - 1]
+            if prev.path == ev.path && prev.kind == ev.kind {
+                continue
+            }
+        }
+        dedup.push(ev.clone())
+    }
+
+    let ok = !overflow && !timed_out && !dedup.is_empty()
+    WatchReport {
+        ok,
+        events: dedup,
+        overflow,
+        timed_out,
+    }
+}
+
+/// Validates targets, opens watcher, waits once up to `cfg.timeout_ms`, and closes cleanly.
+pub fn run_watch(
+    cfg: WatchConfig,
+) -> WatchReport needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    let pw = open_waiter(cfg)?
+    defer PreparedWatch.close(move pw)
+    wait_once(mut pw)?
+}
+
+/// Renders `WatchReport` as compact JSON honoring `budget.lines` and `budget.max_bytes`.
+pub fn format_watch_json(r: WatchReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let count = r.events.len()
+    if budget.lines > 0 && budget.lines < count {
+        count = budget.lines
+    }
+    loop {
+        let w = bjson.PrettyJson.with_capacity(192 + count * 64, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(r.ok)
+        w.key("event_count", false); w.u64_val(r.events.len())
+        w.key("shown", false); w.u64_val(count)
+        w.key("overflow", false); w.bool_val(r.overflow)
+        w.key("timed_out", false); w.bool_val(r.timed_out)
+        w.key("truncated", false); w.bool_val(count < r.events.len())
+        w.key("events", false)
+        if count == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..count {
+                let ev = r.events[i]
+                w.sep(i == 0)
+                w.begin_object()
+                w.key("path", true); w.str_val(ev.path)
+                w.key("kind", false); w.str_val(ev.kind)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+        w.newline()
+        let out = w.into_str()
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+            return .Ok(move out)
+        }
+        if count == 0 {
+            return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)")
+        }
+        count -= 1
+    }
+}
+
+/// Renders `WatchReport` as tab-separated `<kind>\t<path>\n` lines.
+pub fn format_watch_text(r: WatchReport) -> str {
+    let out = std.text.with_capacity(r.events.len() * 48)
+    for ev in r.events {
+        out.push("${ev.kind}\t${ev.path}\n")
+    }
+    out
+}

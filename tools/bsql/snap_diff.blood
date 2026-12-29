@@ -136,11 +136,11 @@ priv fn sql_is_unique_index(sql: str) -> bool {
     let raw: [u8] = sql
     let i: u64 = 0
     let t1 = next_sql_token(raw, mut i) catch {
-        BsqlError.ReadOnly { .. } | BsqlError.Io { .. } | BsqlError.Engine { .. } | BsqlError.NotFound { .. } => return false,
+        BsqlError.ReadOnly { .. } | BsqlError.Io { .. } | BsqlError.IoTyped { .. } | BsqlError.Engine { .. } | BsqlError.NotFound { .. } => return false,
     }
     if t1.kind != .Word || t1.text != "CREATE" { return false }
     let t2 = next_sql_token(raw, mut i) catch {
-        BsqlError.ReadOnly { .. } | BsqlError.Io { .. } | BsqlError.Engine { .. } | BsqlError.NotFound { .. } => return false,
+        BsqlError.ReadOnly { .. } | BsqlError.Io { .. } | BsqlError.IoTyped { .. } | BsqlError.Engine { .. } | BsqlError.NotFound { .. } => return false,
     }
     t2.kind == .Word && t2.text == "UNIQUE"
 }
@@ -367,7 +367,7 @@ pub fn format_snap_json(rep: SnapReport) -> std.bytes.Bytes {
             for ci in 0..row.len() {
                 if ci > 0 { rows_buf.push_byte(',') }
                 let k = if ci < t.sample_keys.len() { t.sample_keys[ci] } else { "col_${ci}" }
-                push_json_str(mut rows_buf, k)
+                bjson.push_json_str_lossy(mut rows_buf, k)
                 rows_buf.push_byte(':')
                 if push_json_val_capped(mut rows_buf, row[ci], rep.max_cell) {
                     t_trunc_cells += 1
@@ -379,7 +379,7 @@ pub fn format_snap_json(rep: SnapReport) -> std.bytes.Bytes {
         total_trunc_cells += t_trunc_cells
 
         tables_buf.push_str("{\"name\":")
-        push_json_str(mut tables_buf, t.name)
+        bjson.push_json_str_lossy(mut tables_buf, t.name)
         tables_buf.push_str(",\"rows\":")
         tables_buf.push_u64(t.rows)
         tables_buf.push_str(",\"columns\":[")
@@ -405,7 +405,7 @@ pub fn format_snap_json(rep: SnapReport) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(tables_buf.len() + 512)
     let info = rep.info
     out.push_str("{\"path\":")
-    push_json_str(mut out, info.path)
+    bjson.push_json_str_lossy(mut out, info.path)
     out.push_str(",\"file_bytes\":")
     out.push_u64(info.file_bytes)
     out.push_str(",\"wal_bytes\":")
@@ -423,9 +423,9 @@ pub fn format_snap_json(rep: SnapReport) -> std.bytes.Bytes {
     out.push_str(",\"user_version\":")
     out.push_i64(info.user_version)
     out.push_str(",\"journal_mode\":")
-    push_json_str(mut out, info.journal_mode)
+    bjson.push_json_str_lossy(mut out, info.journal_mode)
     out.push_str(",\"encoding\":")
-    push_json_str(mut out, info.encoding)
+    bjson.push_json_str_lossy(mut out, info.encoding)
     out.push_str(",\"table_count\":")
     out.push_u64(info.table_count)
     out.push_str(",\"view_count\":")
@@ -445,7 +445,7 @@ pub fn format_snap_json(rep: SnapReport) -> std.bytes.Bytes {
     out.push_str(",\"views\":[")
     for vi in 0..rep.views.len() {
         if vi > 0 { out.push_byte(',') }
-        push_json_str(mut out, rep.views[vi])
+        bjson.push_json_str_lossy(mut out, rep.views[vi])
     }
     out.push_str("],\"tables\":")
     out.push_bytes(tables_buf.view_of())
@@ -834,14 +834,14 @@ priv fn push_column_def_json(mut out: std.bytes.Bytes, col: ColumnDef) {
     out.push_str("{\"cid\":")
     out.push_i64(col.cid)
     out.push_str(",\"name\":")
-    push_json_str(mut out, col.name)
+    bjson.push_json_str_lossy(mut out, col.name)
     out.push_str(",\"type\":")
-    push_json_str(mut out, col.col_type)
+    bjson.push_json_str_lossy(mut out, col.col_type)
     out.push_str(",\"not_null\":")
     out.push_str(if col.not_null { "true" } else { "false" })
     out.push_str(",\"default\":")
     match col.default_value {
-        .Some(dv) => push_json_str(mut out, dv),
+        .Some(dv) => bjson.push_json_str_lossy(mut out, dv),
         .None => out.push_str("null"),
     }
     out.push_str(",\"pk\":")
@@ -853,27 +853,27 @@ priv fn push_column_def_json(mut out: std.bytes.Bytes, col: ColumnDef) {
 
 priv fn push_index_info_json(mut out: std.bytes.Bytes, idx: IndexInfo, include_table: bool) {
     out.push_str("{\"name\":")
-    push_json_str(mut out, idx.name)
+    bjson.push_json_str_lossy(mut out, idx.name)
     if include_table {
         out.push_str(",\"table\":")
-        push_json_str(mut out, idx.tbl_name)
+        bjson.push_json_str_lossy(mut out, idx.tbl_name)
     }
     out.push_str(",\"unique\":")
     out.push_str(if idx.unique { "true" } else { "false" })
     out.push_str(",\"sql\":")
-    push_json_str(mut out, idx.sql)
+    bjson.push_json_str_lossy(mut out, idx.sql)
     out.push_byte('}')
 }
 
 priv fn push_index_change_json(mut out: std.bytes.Bytes, ch: IndexChange) {
     out.push_str("{\"name\":")
-    push_json_str(mut out, ch.name)
+    bjson.push_json_str_lossy(mut out, ch.name)
     out.push_str(",\"table\":")
-    push_json_str(mut out, ch.tbl_name)
+    bjson.push_json_str_lossy(mut out, ch.tbl_name)
     out.push_str(",\"from_sql\":")
-    push_json_str(mut out, ch.from_sql)
+    bjson.push_json_str_lossy(mut out, ch.from_sql)
     out.push_str(",\"to_sql\":")
-    push_json_str(mut out, ch.to_sql)
+    bjson.push_json_str_lossy(mut out, ch.to_sql)
     out.push_byte('}')
 }
 
@@ -881,7 +881,7 @@ priv fn push_str_list_json(mut out: std.bytes.Bytes, items: [str]) {
     out.push_byte('[')
     for i in 0..items.len {
         if i > 0 { out.push_byte(',') }
-        push_json_str(mut out, items[i])
+        bjson.push_json_str_lossy(mut out, items[i])
     }
     out.push_byte(']')
 }
@@ -890,9 +890,9 @@ priv fn push_str_list_json(mut out: std.bytes.Bytes, items: [str]) {
 pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"path_a\":")
-    push_json_str(mut out, rep.path_a)
+    bjson.push_json_str_lossy(mut out, rep.path_a)
     out.push_str(",\"path_b\":")
-    push_json_str(mut out, rep.path_b)
+    bjson.push_json_str_lossy(mut out, rep.path_b)
     out.push_str(",\"identical\":")
     out.push_str(if rep.identical { "true" } else { "false" })
     out.push_str(",\"tables_added\":")
@@ -905,7 +905,7 @@ pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
         if ti > 0 { out.push_byte(',') }
         let td = rep.table_diffs[ti]
         out.push_str("{\"name\":")
-        push_json_str(mut out, td.name)
+        bjson.push_json_str_lossy(mut out, td.name)
         out.push_str(",\"rows_a\":")
         out.push_u64(td.rows_a)
         out.push_str(",\"rows_b\":")
@@ -916,9 +916,9 @@ pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
         out.push_str(if td.sql_changed { "true" } else { "false" })
         if td.sql_changed {
             out.push_str(",\"from_sql\":")
-            push_json_str(mut out, td.from_sql)
+            bjson.push_json_str_lossy(mut out, td.from_sql)
             out.push_str(",\"to_sql\":")
-            push_json_str(mut out, td.to_sql)
+            bjson.push_json_str_lossy(mut out, td.to_sql)
         }
         out.push_str(",\"columns_added\":[")
         for i in 0..td.columns_added.len() {
@@ -935,23 +935,23 @@ pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
             if i > 0 { out.push_byte(',') }
             let cc = td.columns_changed[i]
             out.push_str("{\"name\":")
-            push_json_str(mut out, cc.name)
+            bjson.push_json_str_lossy(mut out, cc.name)
             out.push_str(",\"from_type\":")
-            push_json_str(mut out, cc.from_type)
+            bjson.push_json_str_lossy(mut out, cc.from_type)
             out.push_str(",\"to_type\":")
-            push_json_str(mut out, cc.to_type)
+            bjson.push_json_str_lossy(mut out, cc.to_type)
             out.push_str(",\"from_not_null\":")
             out.push_str(if cc.from_not_null { "true" } else { "false" })
             out.push_str(",\"to_not_null\":")
             out.push_str(if cc.to_not_null { "true" } else { "false" })
             out.push_str(",\"from_default\":")
             match cc.from_default {
-                .Some(s) => push_json_str(mut out, s),
+                .Some(s) => bjson.push_json_str_lossy(mut out, s),
                 .None => out.push_str("null"),
             }
             out.push_str(",\"to_default\":")
             match cc.to_default {
-                .Some(s) => push_json_str(mut out, s),
+                .Some(s) => bjson.push_json_str_lossy(mut out, s),
                 .None => out.push_str("null"),
             }
             out.push_str(",\"from_pk\":")
@@ -1010,11 +1010,11 @@ pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
         if i > 0 { out.push_byte(',') }
         let vc = rep.views_changed[i]
         out.push_str("{\"name\":")
-        push_json_str(mut out, vc.name)
+        bjson.push_json_str_lossy(mut out, vc.name)
         out.push_str(",\"from_sql\":")
-        push_json_str(mut out, vc.from_sql)
+        bjson.push_json_str_lossy(mut out, vc.from_sql)
         out.push_str(",\"to_sql\":")
-        push_json_str(mut out, vc.to_sql)
+        bjson.push_json_str_lossy(mut out, vc.to_sql)
         out.push_byte('}')
     }
     out.push_str("],\"row_count_deltas\":[")
@@ -1022,7 +1022,7 @@ pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
         if i > 0 { out.push_byte(',') }
         let rd = rep.row_count_deltas[i]
         out.push_str("{\"table\":")
-        push_json_str(mut out, rd.table)
+        bjson.push_json_str_lossy(mut out, rd.table)
         out.push_str(",\"rows_a\":")
         match rd.rows_a {
             .Some(n) => out.push_u64(n),

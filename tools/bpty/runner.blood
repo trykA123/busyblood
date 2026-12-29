@@ -1,0 +1,341 @@
+/// Core PTY execution, escape sequence decoding, VT500 sanitization, and orphan-free teardown.
+namespace bpty
+
+/// Default timeout in milliseconds (5 s).
+pub const DEFAULT_TIMEOUT_MS: u64 = 5_000
+
+/// Hard ceiling timeout in milliseconds (60 s).
+pub const MAX_TIMEOUT_MS: u64 = 60_000
+
+/// Default terminal width in columns.
+pub const DEFAULT_COLS: u64 = 80
+
+/// Default terminal height in rows.
+pub const DEFAULT_ROWS: u64 = 24
+
+/// Configuration for one `bpty run` invocation.
+@derive(Eq, Show)
+pub struct RunConfig {
+    pub program: str,
+    pub prog_args: Vec<str>,
+    pub cols: u64,
+    pub rows: u64,
+    pub timeout_ms: u64,
+    pub cwd: str,
+    pub sends: Vec<str>,
+    pub wait_substr: Option<str>,
+    pub propagate_exit: bool,
+}
+
+/// Sanitized VT500 cursor snapshot.
+@derive(Copy, Eq, Show)
+pub struct CursorOut {
+    pub row: u64,
+    pub col: u64,
+    pub visible: bool,
+}
+
+/// Result of running a command inside a headless PTY + VT500 terminal.
+@derive(Eq, Show)
+pub struct RunReport {
+    pub ok: bool,
+    pub program: str,
+    pub cols: u64,
+    pub rows: u64,
+    pub exit_code: Option<u32>,
+    pub signaled: Option<u32>,
+    pub timed_out: bool,
+    pub alt_screen: bool,
+    pub password_prompt: bool,
+    pub echo_enabled: bool,
+    pub cursor: CursorOut,
+    pub rows_text: Vec<str>,
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+/// Decodes common escape sequences (`\n`, `\r`, `\t`, `\e`, `\\`, `\xHH`) for `--send`.
+pub fn decode_send_seq(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < n {
+            let nxt = s.byte(i + 1)
+            if nxt == 'n' { out.push_byte('\n'); i += 2; continue }
+            if nxt == 'r' { out.push_byte('\r'); i += 2; continue }
+            if nxt == 't' { out.push_byte('\t'); i += 2; continue }
+            if nxt == 'e' { out.push_byte(0x1bu8); i += 2; continue }
+            if nxt == '\\' { out.push_byte('\\'); i += 2; continue }
+            if nxt == 'x' && i + 3 < n {
+                if hex_val(s.byte(i + 2)) is .Some(hi) && hex_val(s.byte(i + 3)) is .Some(lo) {
+                    out.push_byte((hi << 4) | lo)
+                    i += 4
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out
+}
+
+priv fn collect_rows_text(term: vt.Terminal) -> Vec<str> {
+    let total = term.rows()
+    let all: Vec<str> = Vec.with_capacity(total)
+    let last_non_empty: u64 = 0
+    let has_any = false
+    for r in 0..total {
+        let line = term.row_text(r)
+        if !line.is_empty() {
+            last_non_empty = r
+            has_any = true
+        }
+        all.push(move line)
+    }
+    if !has_any {
+        return []
+    }
+    let out: Vec<str> = Vec.with_capacity(last_non_empty + 1)
+    for r in 0..(last_non_empty + 1) {
+        out.push(all[r].clone())
+    }
+    out
+}
+
+priv fn screen_contains(term: vt.Terminal, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if term.format_plain(200).contains(needle) {
+        return true
+    }
+    for r in 0..term.rows() {
+        if term.row_text(r).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_step(
+    mut p: pty.Pty,
+    mut buf: std.bytes.Bytes,
+    mut term: vt.Terminal,
+    step_ms: u64,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    buf.clear()
+    let res = try p.read_within(mut buf, std.time.millis(step_ms.to_i64()))
+    match res {
+        .Ok(n) => {
+            if n > 0 {
+                term.feed(buf.view_of())
+            }
+            n == 0 && p.is_eof()
+        },
+        .Err(ioe) => {
+            match ioe.kind {
+                .TimedOut | .WouldBlock => false,
+                _ => true,
+            }
+        },
+    }
+}
+
+/// Runs `cfg.program` inside a PTY + VT500 terminal, guaranteeing `kill_and_close` on every exit path.
+pub fn run_pty(
+    cfg: RunConfig,
+) -> RunReport needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let size = pty.WinSize.new(cfg.rows.to_u16(), cfg.cols.to_u16())
+    let opts = pty.SpawnOptions {
+        cwd: cfg.cwd.clone(),
+        env: .Inherit,
+        size,
+        raw_win_args: .None,
+    }
+    let p = pty.Pty.spawn(cfg.program, cfg.prog_args.view_of(), opts)?
+    let term = vt.Terminal.new(cfg.rows, cfg.cols)
+    let buf = std.bytes.Bytes.with_capacity(8_192)
+    let timer = std.time.Timer.start()
+    let timed_out = false
+    let wait_hit = false
+    let saw_password = false
+    let echo_enabled = true
+
+    // Initial short drain so prompt/setup runs before sending interactive input.
+    if !cfg.sends.is_empty() && !p.is_eof() {
+        let init_ms = if cfg.timeout_ms < 25 { cfg.timeout_ms } else { 25 }
+        let _ = read_step(mut p, mut buf, mut term, init_ms)
+        for seq in cfg.sends {
+            if p.is_eof() || timer.elapsed_ms() >= cfg.timeout_ms {
+                break
+            }
+            let decoded = decode_send_seq(seq)
+            let wres = try p.write_all(decoded.view_of())
+            if wres.is_err() {
+                break
+            }
+            let rem = if timer.elapsed_ms() >= cfg.timeout_ms { 0 } else { cfg.timeout_ms - timer.elapsed_ms() }
+            if rem > 0 {
+                let d_ms = if rem < 25 { rem } else { 25 }
+                let _ = read_step(mut p, mut buf, mut term, d_ms)
+            }
+        }
+    }
+
+    let final_status: Option<pty.ExitStatus> = .None
+    loop {
+        if !p.is_eof() {
+            let lm = p.line_mode()
+            if lm.is_password_prompt() {
+                saw_password = true
+            }
+            match p.echo_state() {
+                .Enabled => echo_enabled = true,
+                .Disabled => echo_enabled = false,
+                .Unknown => (),
+            }
+        }
+        if cfg.wait_substr is .Some(needle) {
+            if screen_contains(term, needle) {
+                wait_hit = true
+                break
+            }
+        }
+        if p.is_eof() {
+            break
+        }
+        if p.try_wait() is .Some(st) {
+            final_status = .Some(st)
+            // Drain any remaining buffered PTY output briefly (up to 50 ms) after process exit.
+            let drain_limit = timer.elapsed_ms() + 50
+            while !p.is_eof() && timer.elapsed_ms() < drain_limit && timer.elapsed_ms() < cfg.timeout_ms {
+                if read_step(mut p, mut buf, mut term, 10) {
+                    break
+                }
+            }
+            break
+        }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= cfg.timeout_ms {
+            timed_out = true
+            break
+        }
+        let rem = cfg.timeout_ms - elapsed
+        let step_ms = if rem < 30 { rem } else { 30 }
+        let eof_now = read_step(mut p, mut buf, mut term, step_ms)
+        if eof_now {
+            break
+        }
+    }
+
+    // If EOF arrived before kernel reaped the child, wait briefly for clean ExitStatus before kill_and_close.
+    if !timed_out && !wait_hit && final_status.is_none() {
+        let reap_deadline = timer.elapsed_ms() + 150
+        while timer.elapsed_ms() < reap_deadline && timer.elapsed_ms() < cfg.timeout_ms {
+            if p.try_wait() is .Some(st) {
+                final_status = .Some(st)
+                break
+            }
+            std.time.sleep(std.time.millis(5))
+        }
+    }
+
+    // Always force-terminate and reap so zero orphan child processes survive.
+    let closed_status = p.kill_and_close()
+    let status = final_status ?? closed_status
+
+    let exit_code: Option<u32> = if timed_out { .None } else { status.code() }
+    let signaled: Option<u32> = status.signal()
+    let cur = term.cursor()
+    let rows_text = collect_rows_text(term)
+    let ok = !timed_out && (wait_hit || status.is_success() || !cfg.propagate_exit)
+
+    RunReport {
+        ok,
+        program: cfg.program.clone(),
+        cols: cfg.cols,
+        rows: cfg.rows,
+        exit_code,
+        signaled,
+        timed_out,
+        alt_screen: term.is_alt_screen(),
+        password_prompt: saw_password,
+        echo_enabled,
+        cursor: CursorOut { row: cur.row, col: cur.col, visible: cur.visible },
+        rows_text,
+    }
+}
+
+/// Renders `RunReport` as compact JSON honoring `budget.lines` and `budget.max_bytes`.
+pub fn format_run_json(r: RunReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let count = r.rows_text.len()
+    if budget.lines > 0 && budget.lines < count {
+        count = budget.lines
+    }
+    loop {
+        let w = bjson.PrettyJson.with_capacity(256 + count * 64, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(r.ok)
+        w.key("program", false); w.str_val(r.program)
+        w.key("cols", false); w.u64_val(r.cols)
+        w.key("rows", false); w.u64_val(r.rows)
+        w.key("exit_code", false)
+        match r.exit_code {
+            .Some(c) => w.u64_val(c.to_u64()),
+            .None => w.null_val(),
+        }
+        w.key("signaled", false)
+        match r.signaled {
+            .Some(s) => w.u64_val(s.to_u64()),
+            .None => w.null_val(),
+        }
+        w.key("timed_out", false); w.bool_val(r.timed_out)
+        w.key("alt_screen", false); w.bool_val(r.alt_screen)
+        w.key("password_prompt", false); w.bool_val(r.password_prompt)
+        w.key("echo_enabled", false); w.bool_val(r.echo_enabled)
+        w.key("cursor", false)
+        w.begin_object()
+        w.key("row", true); w.u64_val(r.cursor.row)
+        w.key("col", false); w.u64_val(r.cursor.col)
+        w.key("visible", false); w.bool_val(r.cursor.visible)
+        w.end_object()
+        w.key("rows_text", false)
+        if count == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..count {
+                w.sep(i == 0)
+                w.str_val(r.rows_text[i])
+            }
+            w.end_array()
+        }
+        w.key("truncated", false); w.bool_val(count < r.rows_text.len())
+        w.end_object()
+        w.newline()
+        let out = w.into_str()
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+            return .Ok(move out)
+        }
+        if count == 0 {
+            return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)")
+        }
+        count -= 1
+    }
+}
+
+/// Renders `RunReport` as sanitized VT500 plain-text lines.
+pub fn format_run_text(r: RunReport) -> str {
+    let out = std.text.with_capacity(r.rows_text.len() * 48)
+    for line in r.rows_text {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}

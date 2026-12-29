@@ -1,0 +1,19 @@
+/// bpty: headless PTY + VT500 interactive command runner with hard timeouts and zero orphan processes.
+Package {
+    name: "bpty"
+    src: "."
+    entry: "bpty.main"
+    caps: [.Env, .Fs, .Stdio, .Process, .Clock]
+    test_caps: [.Env, .Fs, .Stdio, .Process, .Clock]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Path { path: "../../libs/bjson" }, caps: [] }
+        Dep { name: "bio", source: .Path { path: "../../libs/bio" }, caps: [.Fs, .Stdio] }
+        Dep { name: "pty", source: .Blood, caps: [], allow_ffi: true }
+        Dep { name: "vt", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../../libs/btest" }, caps: [] }
+    ]
+}

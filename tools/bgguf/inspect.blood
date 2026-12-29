@@ -281,16 +281,16 @@ pub fn value_type_name(vt: gguf.ValueType) -> str {
     }
 }
 
-/// Maps `path` read-only via `bfile.open_ro_map` and validates only the bounded leading
+/// Maps `path` read-only via `bio.open_ro_map` and validates only the bounded leading
 /// prefix needed to parse the GGUF header, KV metadata, and tensor table (starting at
 /// `initial_bytes`, doubling up to `max_bytes`). Zero heap copies on host filesystems.
-pub fn open_gguf_mapped_with_bounds(
+pub fn open_gguf_mapped_io(
     path: str,
     strict: bool,
     initial_bytes: u64,
     max_bytes: u64,
-) -> (std.ReadMap, u64, u64, gguf.Info) needs { std.sys.Fs } fails { Error } {
-    let rmap = bfile.open_ro_map(path) catch { e => fail .Io { msg: bcore.format_io_error(e) } }
+) -> (std.ReadMap, u64, u64, gguf.Info) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let rmap = bio.open_ro_map(path)?
     errdefer bcore.close_read_map_quiet(move rmap)
 
     let file_size = rmap.view_of().len()
@@ -333,6 +333,21 @@ pub fn open_gguf_mapped_with_bounds(
             status: status_label(info.status),
             detail: status_detail(info, file_size),
         }
+    }
+}
+
+/// Maps `path` read-only via `bio.open_ro_map` and validates only the bounded leading
+/// prefix needed to parse the GGUF header, KV metadata, and tensor table (starting at
+/// `initial_bytes`, doubling up to `max_bytes`). Zero heap copies on host filesystems.
+priv fn open_gguf_mapped_with_bounds(
+    path: str,
+    strict: bool,
+    initial_bytes: u64,
+    max_bytes: u64,
+) -> (std.ReadMap, u64, u64, gguf.Info) needs { std.sys.Fs } fails { Error } {
+    open_gguf_mapped_io(path, strict, initial_bytes, max_bytes) catch {
+        std.sys.IoError { kind, path: ep } => fail .Io { msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, path) },
+        e => fail e,
     }
 }
 

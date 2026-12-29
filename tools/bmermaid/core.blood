@@ -448,19 +448,44 @@ pub fn process_markdown(
     }
 }
 
+/// Strips directory prefixes from a path for `--deterministic` JSON output (`<stdin>` preserved).
+pub fn deterministic_basename(p: str) -> str {
+    if p == "<stdin>" || p.is_empty() {
+        return p.clone()
+    }
+    match std.path.file_name_view_in(std.path.host_flavor(), p) {
+        .Some(name) => name.to_owned(),
+        .None => p.clone(),
+    }
+}
+
 /// Encodes `render` metadata JSON `{ok, kind, theme, width, height, svg_bytes, output}` (plus optional `svg`).
-pub fn render_json(res: RenderResult, output: Option<str>, theme: Theme, include_svg: bool) -> str {
+priv fn render_json_opts(
+    res: RenderResult,
+    output: Option<str>,
+    theme: Theme,
+    include_svg: bool,
+    deterministic: bool,
+    emit_truncated: bool,
+) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", true)
+    if emit_truncated {
+        w.field_bool("truncated", false)
+    }
     w.field_str("kind", res.kind)
     w.field_str("theme", theme.name())
     w.field_f64("width", round2(res.width))
     w.field_f64("height", round2(res.height))
     w.field_u64("svg_bytes", res.svg_bytes)
-    match output {
-        .Some(path) => w.field_str("output", path),
-        .None => w.field_null("output"),
+    if deterministic {
+        w.field_null("output")
+    } else {
+        match output {
+            .Some(path) => w.field_str("output", path),
+            .None => w.field_null("output"),
+        }
     }
     if include_svg {
         w.field_str("svg", res.svg)
@@ -470,12 +495,20 @@ pub fn render_json(res: RenderResult, output: Option<str>, theme: Theme, include
     w.finish()
 }
 
-/// Encodes `check` metadata JSON.
-pub fn check_json(input: str, res: CheckResult) -> str {
+/// Encodes `render` metadata JSON `{ok, kind, theme, width, height, svg_bytes, output}` (plus optional `svg`).
+pub fn render_json(res: RenderResult, output: Option<str>, theme: Theme, include_svg: bool) -> str {
+    render_json_opts(res, output, theme, include_svg, false, false)
+}
+
+/// Encodes `check` metadata JSON with `--deterministic` and optional `truncated` support.
+priv fn check_json_opts(input: str, res: CheckResult, deterministic: bool, emit_truncated: bool) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", true)
-    w.field_str("input", input)
+    if emit_truncated {
+        w.field_bool("truncated", false)
+    }
+    w.field_str("input", if deterministic { deterministic_basename(input) } else { input })
     w.field_str("kind", res.kind)
     w.field_f64("width", round2(res.width))
     w.field_f64("height", round2(res.height))
@@ -487,11 +520,24 @@ pub fn check_json(input: str, res: CheckResult) -> str {
     w.finish()
 }
 
-/// Encodes `extract-md` report JSON `{file, total, ok, failed, diagrams:[...]}`.
-pub fn extract_json(rep: ExtractReport) -> str {
+/// Encodes `check` metadata JSON.
+pub fn check_json(input: str, res: CheckResult) -> str {
+    check_json_opts(input, res, false, false)
+}
+
+/// Encodes `extract-md` report JSON `{file, total, ok, failed, diagrams:[...]}` with `--deterministic` and budget support.
+priv fn extract_json_opts(
+    rep: ExtractReport,
+    deterministic: bool,
+    emit_truncated: bool,
+    truncated: bool,
+) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("file", rep.file)
+    w.field_str("file", if deterministic { deterministic_basename(rep.file) } else { rep.file })
+    if emit_truncated || truncated {
+        w.field_bool("truncated", truncated)
+    }
     w.field_u64("total", rep.total)
     w.field_u64("ok", rep.ok)
     w.field_u64("failed", rep.failed)
@@ -508,9 +554,14 @@ pub fn extract_json(rep: ExtractReport) -> str {
             w.field_f64("width", round2(item.width))
             w.field_f64("height", round2(item.height))
             w.field_u64("svg_bytes", item.svg_bytes)
-            match item.output {
-                .Some(path) => w.field_str("output", path),
-                .None => w.field_null("output"),
+            if item.output is .Some(path) {
+                if deterministic {
+                    w.field_str("output", diagram_filename(item.index))
+                } else {
+                    w.field_str("output", path)
+                }
+            } else {
+                w.field_null("output")
             }
         } else {
             w.field_str("error", item.error ?? "unknown error")
@@ -523,6 +574,11 @@ pub fn extract_json(rep: ExtractReport) -> str {
     w.end_object()
     w.newline()
     w.finish()
+}
+
+/// Encodes `extract-md` report JSON `{file, total, ok, failed, diagrams:[...]}`.
+pub fn extract_json(rep: ExtractReport) -> str {
+    extract_json_opts(rep, false, false, false)
 }
 
 /// Encodes a structured JSON error response via `bjson.encode_error_at`.

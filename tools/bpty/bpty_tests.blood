@@ -1,0 +1,107 @@
+/// Unit and live PTY + VT500 integration tests for `bpty`.
+namespace bpty
+
+test "decode_send_seq decodes escapes cleanly" {
+    let b = decode_send_seq("hi\\n\\r\\t\\e\\\\\\x03")
+    let v = b.view_of()
+    assert v.len() == 8
+    assert v[0] == 'h' && v[1] == 'i' && v[2] == '\n' && v[3] == '\r'
+    assert v[4] == '\t' && v[5] == 0x1bu8 && v[6] == '\\' && v[7] == 0x03u8
+}
+
+test "interactive --send and --wait capture sanitized VT output and strip ANSI escapes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
+        let rc = run_cli([
+            "run", "--timeout", "3000", "--send", "agent-ok\\n", "--wait", "got:agent-ok", "--json",
+            "--", "/bin/sh", "-c", "printf '\\033[1;32mready\\033[0m\\n'; read x; printf '\\033[31mgot:%s\\033[0m\\n' \"$$x\"",
+        ])
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains("\\u001b") && !out.contains("\x1b")
+        let cur = std.json.Cursor.new(out)
+        assert cur.field("ok")?.as_bool()?
+        assert !cur.field("timed_out")?.as_bool()?
+        assert !cur.field("alt_screen")?.as_bool()?
+        let saw_got = false
+        let rows = cur.field("rows_text")?
+        while rows.next_elem()? is .Some(el) {
+            if el.as_str()?.contains("got:agent-ok") { saw_got = true }
+        }
+        assert saw_got
+    }
+}
+
+test "cols and rows grid wrapping wraps output cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
+        let rc = run_cli([
+            "run", "--cols", "10", "--rows", "6", "--timeout", "2000", "--json",
+            "--", "/bin/sh", "-c", "printf '0123456789ABCDEF\\n'",
+        ])
+        assert rc == 0
+        let cur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert cur.field("cols")?.as_u64()? == 10
+        assert cur.field("rows")?.as_u64()? == 6
+        assert cur.field("rows_text")?.index(0)?.as_str()? == "0123456789"
+        assert cur.field("rows_text")?.index(1)?.as_str()? == "ABCDEF"
+    }
+}
+
+test "timeout returns exit 124 and kills child with zero orphan lingering" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bpty-timeout-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let pid_file = std.path.join(td.path(), "child.pid")
+        let rc = run_cli([
+            "run", "--timeout", "250", "--json",
+            "--", "/bin/sh", "-c", "echo $$$$ > '$pid_file'; exec sleep 30",
+        ])
+        assert rc == 124
+        let cur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !cur.field("ok")?.as_bool()?
+        assert cur.field("timed_out")?.as_bool()?
+
+        // Verify the recorded PID is no longer alive (/proc/<pid> gone after kill_and_close).
+        let pid_txt = (try std.sys.Fs.read_text(pid_file)).ok() ?? ""
+        let trimmed = pid_txt.trim()
+        if !trimmed.is_empty() {
+            let proc_path = "/proc/$trimmed/stat"
+            let still_exists = std.sys.Fs.exists(proc_path) catch { std.sys.IoError { .. } => false }
+            assert !still_exists
+        }
+    }
+}
+
+test "password_prompt detection flags CanonicalNoEcho via stty -echo" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
+        let rc = run_cli([
+            "run", "--timeout", "350", "--json",
+            "--", "/bin/sh", "-c", "stty -echo; printf 'Password: '; read secret",
+        ])
+        assert rc == 124
+        let cur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert cur.field("password_prompt")?.as_bool()?
+        assert !cur.field("echo_enabled")?.as_bool()?
+    }
+}
+
+test "CLI validation rejects timeout 0, timeout > 60000, propagate-exit, and supports --version" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
+        assert run_cli(["run", "--timeout", "0", "--json", "--", "/bin/true"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "usage_error"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["run", "--timeout", "60001", "--json", "--", "/bin/true"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "usage_error"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["run", "--propagate-exit", "--timeout", "2000", "--json", "--", "/bin/sh", "-c", "exit 7"]) == 7
+        let pcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert pcur.field("exit_code")?.as_u64()? == 7
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["--version", "--json"]) == 0
+        let vcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vcur.field("name")?.as_str()? == "bpty"
+        assert vcur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+    }
+}

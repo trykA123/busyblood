@@ -928,3 +928,81 @@ test "regression r2: overlapping multiline matches and --pub-only counting with 
     let (_, total_all) = focus_source_reuse("vis.blood", .Blood, vis, "NEEDLE_TOK", false, 0, mut spans)
     assert total_all == 2
 }
+
+test "bmap M3 CLI contract: --version, --lines, --max-bytes, --quiet, CliErrorJson, and /proc/version st.len==0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemEnv, std.tasks.Tasks.Deterministic } {
+        assert run(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("bmap ${bcore.TOOLKIT_VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["-V", "--json"]) == 0
+        let vcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vcur.field("name")?.as_str()? == "bmap"
+        assert vcur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["--version=bad", "--json"]) == 2
+        let vecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vecur.field("code")?.as_str()? == "usage_error"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["/no_such_dir", "--json"]) == 1
+        let ecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !ecur.field("ok")?.as_bool()?
+        assert ecur.field("code")?.as_str()? == "io_not_found"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.write_text("/a.rs", "pub fn fa() {}\n")?
+        std.sys.write_text("/b.rs", "pub fn fb() {}\n")?
+        assert run(["/", "--max-files", "1", "--quiet", "--json"]) == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["/", "--lines", "1", "--json"]) == 0
+        let lcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert lcur.field("truncated")?.as_bool()? == true
+        assert (try lcur.field("files")?.index(0)).is_ok()
+        assert (try lcur.field("files")?.index(1)).is_err()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run(["/", "--max-bytes", "8", "--json"]) == 2
+        let mcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert mcur.field("code")?.as_str()? == "io_limit"
+    }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        if (std.sys.Fs.exists("/proc/version") catch { std.sys.IoError { .. } => false }) {
+            let txt = read_source_text("/proc/version")
+            assert txt.is_some()
+            assert !(txt ?? "").is_empty()
+        }
+
+        // Explicit unreadable file (mode 0000) fails closed with io_denied instead of skipping with exit 0
+        let tmp = std.r#test.TempDir.with_prefix("bmap-perm-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let denied_file = tmp.join("denied.rs")?
+        let dfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(denied_file), .ReadWriteCreateNew, 0u32)?
+        std.sys.Fs.close_quiet(move dfd)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run([denied_file.clone(), "--json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        let pcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !(pcur.field("ok")?.as_bool()?)
+        assert pcur.field("code")?.as_str()? == "io_denied"
+        assert pcur.field("path")?.as_str()? == denied_file
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run([denied_file.clone()]) == 1
+        assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run([denied_file, "--focus", "fn", "--json"]) == 1
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_denied"
+    }
+}

@@ -868,6 +868,7 @@ priv enum JsonProbeResult {
 }
 
 /// Fallback DOM-based extractor used only when a JSON object has escaped or duplicate target keys.
+@cold
 priv fn probe_json_dom_fallback(trimmed: [u8], mut msg_scratch: std.bytes.Bytes) -> JsonProbeResult {
     let parsed: Option<std.json.Value> = try {
         .Some(std.json.Value.parse_bytes(trimmed)?)
@@ -2009,6 +2010,7 @@ priv fn triage_text(
 // ============================================================================
 
 /// Render a triage report in compact human/agent-friendly text format.
+@cold
 pub fn format_report_text(report: TriageReport) -> str {
     let b = std.text.Builder.new()
     b.push_str("lines=")
@@ -2053,9 +2055,11 @@ pub fn format_report_text(report: TriageReport) -> str {
 }
 
 /// Render a triage report as a compact RFC 8259 JSON object using `std.json.Writer`.
+@cold
 pub fn format_report_json(report: TriageReport) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
+    w.field_bool("truncated", report.summary.shown < report.summary.matched)
     w.key("summary")
     w.begin_object()
     w.field_u64("lines", report.summary.lines)
@@ -2089,6 +2093,7 @@ pub fn format_report_json(report: TriageReport) -> str {
 }
 
 /// Render `blog strip --json` output using `std.json.Writer`.
+@cold
 pub fn format_strip_json(bytes_in: u64, stripped: [u8]) -> str {
     let bytes_out = stripped.len()
     let removed = if bytes_in >= bytes_out { bytes_in - bytes_out } else { 0 }

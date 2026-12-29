@@ -19,6 +19,7 @@ PARITY_DIR="$CORPUS_DIR/parity-$LABEL"
 
 mkdir -p "$CORPUS_DIR"
 
+
 if [ ! -s "$CORPUS_DIR/sample.parquet" ] || [ ! -s "$CORPUS_DIR/sample.gguf" ] || \
    [ ! -s "$CORPUS_DIR/cargo-diag.ndjson" ] || [ ! -s "$CORPUS_DIR/sample.svg" ] || \
    [ ! -s "$CORPUS_DIR/compose-services.yml" ] || [ ! -s "$CORPUS_DIR/sample.env" ] || \
@@ -43,28 +44,28 @@ BENCH_LIST=$(mktemp "$CORPUS_DIR/bench-list.XXXXXX")
 trap 'rm -f "$BENCH_LIST"' EXIT INT TERM
 
 cat > "$BENCH_LIST" <<EOF
-blog_triage_mixed|blog|$CORPUS_DIR/blog-mixed.log|"$BIN_DIR/blog" triage "$CORPUS_DIR/blog-mixed.log" --top 20 --json||exact
+blog_triage_mixed|blog|$CORPUS_DIR/blog-mixed.log|"$BIN_DIR/blog" triage "$CORPUS_DIR/blog-mixed.log" --top 20 --json||json_superset
 blog_strip_ansi|blog|$CORPUS_DIR/blog-ansi.log|"$BIN_DIR/blog" strip "$CORPUS_DIR/blog-ansi.log"||exact
-blog_triage_hashdos|blog|$CORPUS_DIR/blog-hashdos.log|"$BIN_DIR/blog" triage "$CORPUS_DIR/blog-hashdos.log" --top 20 --json||exact
+blog_triage_hashdos|blog|$CORPUS_DIR/blog-hashdos.log|"$BIN_DIR/blog" triage "$CORPUS_DIR/blog-hashdos.log" --top 20 --json||json_superset
 bmap_stats_repo|bmap||"$BIN_DIR/bmap" "$CORPUS_DIR/bmap-repo" --stats --json||json_superset
 byq_check_large|byq|$CORPUS_DIR/byq-large.yml|"$BIN_DIR/byq" check "$CORPUS_DIR/byq-large.yml" --json||exact
 byq_json_large|byq|$CORPUS_DIR/byq-large.yml|"$BIN_DIR/byq" json "$CORPUS_DIR/byq-large.yml"||exact
 bxml_stats_large|bxml|$CORPUS_DIR/bxml-large.xml|"$BIN_DIR/bxml" stats "$CORPUS_DIR/bxml-large.xml" --json||exact
 bxml_json_large|bxml|$CORPUS_DIR/bxml-large.xml|"$BIN_DIR/bxml" json "$CORPUS_DIR/bxml-large.xml"||exact
-bimg_info_4|bimg||"$BIN_DIR/bimg" info "$CORPUS_DIR/img/sample-2048.png" "$CORPUS_DIR/img/sample-2048.jpg" "$CORPUS_DIR/img/sample-2048.bmp" "$CORPUS_DIR/img/sample-2048.qoi" --json||exact
+bimg_info_4|bimg||"$BIN_DIR/bimg" info "$CORPUS_DIR/img/sample-2048.png" "$CORPUS_DIR/img/sample-2048.jpg" "$CORPUS_DIR/img/sample-2048.bmp" "$CORPUS_DIR/img/sample-2048.qoi" --json||json_superset
 bimg_resize_png|bimg|$CORPUS_DIR/img/sample-2048.png|"$BIN_DIR/bimg" resize "$CORPUS_DIR/img/sample-2048.png" -o "$CORPUS_DIR/tmp-resize.png" -w 512 --json|tmp-resize.png|exact
 bimg_convert_qoi|bimg|$CORPUS_DIR/img/sample-2048.png|"$BIN_DIR/bimg" convert "$CORPUS_DIR/img/sample-2048.png" -o "$CORPUS_DIR/tmp-conv.qoi" --json|tmp-conv.qoi|exact
 bpdf_info_200p|bpdf|$CORPUS_DIR/sample-200p.pdf|"$BIN_DIR/bpdf" info "$CORPUS_DIR/sample-200p.pdf" --json||exact
 bpdf_text_200p|bpdf|$CORPUS_DIR/sample-200p.pdf|"$BIN_DIR/bpdf" text "$CORPUS_DIR/sample-200p.pdf"||exact
 bpdf_grep_200p|bpdf|$CORPUS_DIR/sample-200p.pdf|"$BIN_DIR/bpdf" grep NEEDLE_TOKEN_42 "$CORPUS_DIR/sample-200p.pdf" --json||exact
 bgguf_info|bgguf|$CORPUS_DIR/sample.gguf|"$BIN_DIR/bgguf" info "$CORPUS_DIR/sample.gguf" --json||exact
-bgguf_kv|bgguf|$CORPUS_DIR/sample.gguf|"$BIN_DIR/bgguf" kv "$CORPUS_DIR/sample.gguf" --filter bench. --max 100 --json||exact
-bgguf_tensors|bgguf|$CORPUS_DIR/sample.gguf|"$BIN_DIR/bgguf" tensors "$CORPUS_DIR/sample.gguf" --top 50 --json||exact
+bgguf_kv|bgguf|$CORPUS_DIR/sample.gguf|"$BIN_DIR/bgguf" kv "$CORPUS_DIR/sample.gguf" --filter bench. --max 100 --json||json_superset
+bgguf_tensors|bgguf|$CORPUS_DIR/sample.gguf|"$BIN_DIR/bgguf" tensors "$CORPUS_DIR/sample.gguf" --top 50 --json||json_superset
 bparq_info|bparq|$CORPUS_DIR/sample.parquet|"$BIN_DIR/bparq" info "$CORPUS_DIR/sample.parquet" --json||exact
 bparq_stats_amount|bparq|$CORPUS_DIR/sample.parquet|"$BIN_DIR/bparq" stats "$CORPUS_DIR/sample.parquet" --col amount --json||exact
 bparq_sum_where|bparq|$CORPUS_DIR/sample.parquet|"$BIN_DIR/bparq" sum "$CORPUS_DIR/sample.parquet" --col amount --where region=1 --json||exact
-bgit_snap|bgit||"$BIN_DIR/bgit" -C "$CORPUS_DIR/git-repo" snap --json||exact
-bgit_status|bgit||"$BIN_DIR/bgit" -C "$CORPUS_DIR/git-repo" status --json||exact
+bgit_snap|bgit||"$BIN_DIR/bgit" -C "$CORPUS_DIR/git-repo" snap --json||json_superset
+bgit_status|bgit||"$BIN_DIR/bgit" -C "$CORPUS_DIR/git-repo" status --json||json_superset
 bgit_log_50|bgit||"$BIN_DIR/bgit" -C "$CORPUS_DIR/git-repo" log -n 50 --json||exact
 bmermaid_extract50|bmermaid|$CORPUS_DIR/bmermaid-50.md|"$BIN_DIR/bmermaid" extract-md "$CORPUS_DIR/bmermaid-50.md" --check-only --json||exact
 bmermaid_render60|bmermaid|$CORPUS_DIR/bmermaid-60.mmd|"$BIN_DIR/bmermaid" render "$CORPUS_DIR/bmermaid-60.mmd" -o "$CORPUS_DIR/tmp-60.svg" --json|tmp-60.svg|exact
@@ -104,12 +105,13 @@ const ALL_TOOLS = [
   "barc", "bbin", "bdiff", "bdoc", "benv", "bgguf", "bgit", "bimg",
   "blog", "bmap", "bmermaid", "bparq", "bpdf", "bsql", "bxml", "byq",
 ];
+const DIST_TOOLS = [...ALL_TOOLS, "bjsonl", "bpty", "bdeps", "bwatch", "busyblood"];
 
 function sha256Hex(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-for (const t of ALL_TOOLS) {
+for (const t of DIST_TOOLS) {
   const p = join(binDir, t);
   try {
     const buf = readFileSync(p);
@@ -311,13 +313,19 @@ for (const rawLine of lines) {
         try {
           const ca = JSON.parse(aNorm.toString("utf8"));
           const cb = JSON.parse(bNorm.toString("utf8"));
-          let mismatch = "";
-          for (const k of Object.keys(cb)) {
-            if (!isDeepStrictEqual(ca[k], cb[k])) {
-              mismatch = `field '${k}' differs from oracle`;
-              break;
+          const isJsonSuperset = (cand: any, orac: any): string => {
+            if (orac === null || typeof orac !== "object" || Array.isArray(orac)) {
+              return isDeepStrictEqual(cand, orac) ? "" : "differs from oracle";
             }
-          }
+            if (cand === null || typeof cand !== "object" || Array.isArray(cand)) return "type differs from oracle";
+            for (const k of Object.keys(orac)) {
+              if (!(k in cand)) return `field '${k}' missing vs oracle`;
+              const sub = isJsonSuperset(cand[k], orac[k]);
+              if (sub) return `field '${k}' ${sub}`;
+            }
+            return "";
+          };
+          let mismatch = isJsonSuperset(ca, cb);
           if (!mismatch && (id === "bmap_stats_repo" || id === "bsql_info") && ca.complete !== true) {
             mismatch = `expected complete=true, got ${String(ca.complete)}`;
           }

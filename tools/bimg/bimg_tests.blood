@@ -531,3 +531,327 @@ test "SVG 1.1 info, convert, resize, fail-closed unsupported elements, --allow-p
         std.sys.Stdio.Capture.clear_stdout()
     }
 }
+
+priv fn make_solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> image.Image {
+    let total = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0u8)
+    for i in 0..total {
+        let off = i * 4
+        pixels[off] = r
+        pixels[off + 1] = g
+        pixels[off + 2] = b
+        pixels[off + 3] = a
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+test "bimg M3 CLI contract: --version, inspect alias, --deterministic, --lines/--max-bytes, -q vs --quiet, CliErrorJson" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/tmp/imgs")?
+        std.sys.Fs.make_dir_all("/tmp/out")?
+        let png1 = image.png.encode(make_solid_rgba(8, 6, 10, 20, 30, 255))?
+        let png2 = image.png.encode(make_solid_rgba(12, 10, 40, 50, 60, 255))?
+        std.sys.Fs.write("/tmp/imgs/a.png", png1)?
+        std.sys.Fs.write("/tmp/imgs/b.png", png2)?
+        std.sys.write_text("/tmp/imgs/partial.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"12\"><rect width=\"16\" height=\"12\" fill=\"#224466\"/><text x=\"1\" y=\"1\">hi</text></svg>")?
+
+        // --version / -V / --version --json / --version=x
+        assert run_cli(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("bimg ${bcore.TOOLKIT_VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["-V", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("name")?.as_str()? == "bimg"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["--version=bad", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "usage_error"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // inspect alias + --deterministic
+        assert run_cli(["inspect", "/tmp/imgs/a.png", "--deterministic", "--json"]) == 0
+        let icur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert icur.field("ok")?.as_bool()?
+        assert icur.field("file")?.as_str()? == "a.png"
+        assert icur.field("width")?.as_u64()? == 8
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // batch inspect with --lines 1 sets truncated: true
+        assert run_cli(["inspect", "/tmp/imgs/a.png", "/tmp/imgs/b.png", "--deterministic", "--lines", "1", "--json"]) == 0
+        let bcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert bcur.field("truncated")?.as_bool()?
+        assert bcur.field("files")?.index(0)?.field("file")?.as_str()? == "a.png"
+        assert (try bcur.field("files")?.index(1)).is_err()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // missing file emits CliErrorJson (code, message, path, error) and empty stderr
+        assert run_cli(["info", "/tmp/imgs/missing.png", "--json"]) == 1
+        let ecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !ecur.field("ok")?.as_bool()?
+        assert ecur.field("code")?.as_str()? == "io_not_found"
+        assert ecur.field("path")?.as_str()? == "/tmp/imgs/missing.png"
+        assert !ecur.field("error")?.as_str()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // -q stays --quality for convert/resize; --deterministic sets basename input and null output
+        assert run_cli(["convert", "/tmp/imgs/a.png", "-o", "/tmp/out/a.jpg", "-q", "75", "--deterministic", "--json"]) == 0
+        let ccur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert ccur.field("ok")?.as_bool()?
+        assert ccur.field("input")?.as_str()? == "a.png"
+        assert ccur.field("output")?.kind()? is .Null
+        assert ccur.field("quality")?.as_u64()? == 75
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --quiet suppresses partial SVG warning on stderr
+        assert run_cli(["convert", "/tmp/imgs/partial.svg", "-o", "/tmp/out/p.png", "--allow-partial-svg", "--quiet"]) == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --max-bytes too small fails closed with io_limit (rc=2)
+        assert run_cli(["info", "/tmp/imgs/a.png", "--max-bytes", "8", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
+        std.sys.Stdio.Capture.clear_stdout()
+    }
+}
+
+test "bimg M3 visual QA: dims, diff (--tolerance, --out-mask), sheet (--label, --deterministic), contrast (--aa, --aaa)" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/tmp/qa")?
+        let exp_img = make_solid_rgba(8, 8, 100, 120, 140, 255)
+        let exp_png = image.png.encode(exp_img)?
+        std.sys.Fs.write("/tmp/qa/exp.png", exp_png)?
+        std.sys.Fs.write("/tmp/qa/same.png", exp_png)?
+
+        // One pixel modified at (3, 4) by delta 5 on red channel
+        let act_img = make_solid_rgba(8, 8, 100, 120, 140, 255)
+        let mod_off = (4u64 * 8u64 + 3u64) * 4u64
+        act_img.pixels[mod_off] = 105u8
+        let act_png = image.png.encode(act_img)?
+        std.sys.Fs.write("/tmp/qa/act.png", act_png)?
+
+        let small_png = image.png.encode(make_solid_rgba(4, 4, 200, 50, 50, 255))?
+        std.sys.Fs.write("/tmp/qa/small.png", small_png)?
+
+        // dims text + --deterministic
+        assert run_cli(["dims", "/tmp/qa/exp.png", "--deterministic"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "8x8 exp.png\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["dims", "/tmp/qa/exp.png", "/tmp/qa/small.png", "--deterministic", "--lines", "1", "--json"]) == 0
+        let dcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert dcur.field("ok")?.as_bool()?
+        assert dcur.field("truncated")?.as_bool()?
+        assert dcur.field("files")?.index(0)?.field("width")?.as_u64()? == 8
+        assert dcur.field("files")?.index(0)?.field("format")?.as_str()? == "png"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // diff identical -> rc=0, dirty_bbox null
+        assert run_cli(["diff", "/tmp/qa/exp.png", "/tmp/qa/same.png", "--deterministic", "--json"]) == 0
+        let df_ok = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert df_ok.field("ok")?.as_bool()?
+        assert df_ok.field("passed")?.as_bool()?
+        assert df_ok.field("mismatched")?.as_u64()? == 0
+        assert df_ok.field("dirty_bbox")?.kind()? is .Null
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // diff mismatched + --out-mask + --deterministic -> rc=1, dirty_bbox {3,4,1,1}
+        assert run_cli(["diff", "/tmp/qa/exp.png", "/tmp/qa/act.png", "--out-mask", "/tmp/qa/mask.png", "--deterministic", "--json"]) == 1
+        let df_bad = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !df_bad.field("ok")?.as_bool()?
+        assert !df_bad.field("passed")?.as_bool()?
+        assert df_bad.field("mismatched")?.as_u64()? == 1
+        assert df_bad.field("max_delta")?.as_u64()? == 5
+        assert df_bad.field("expected")?.as_str()? == "exp.png"
+        assert df_bad.field("actual")?.as_str()? == "act.png"
+        assert df_bad.field("mask")?.kind()? is .Null
+        assert df_bad.field("dirty_bbox")?.field("x")?.as_u64()? == 3
+        assert df_bad.field("dirty_bbox")?.field("y")?.as_u64()? == 4
+        assert df_bad.field("dirty_bbox")?.field("w")?.as_u64()? == 1
+        assert df_bad.field("dirty_bbox")?.field("h")?.as_u64()? == 1
+        let mask_h = image.inspect(std.sys.Fs.read("/tmp/qa/mask.png")?, image.Caps.default())?
+        assert mask_h.format == .Png && mask_h.w == 8 && mask_h.h == 8
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // diff with --tolerance 5 passes (rc=0)
+        assert run_cli(["diff", "/tmp/qa/exp.png", "/tmp/qa/act.png", "--tolerance", "5", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("passed")?.as_bool()?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // diff dimension mismatch -> rc=2, dimension_mismatch
+        assert run_cli(["diff", "/tmp/qa/exp.png", "/tmp/qa/small.png", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "dimension_mismatch"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // diff missing file -> rc=2, io_not_found
+        assert run_cli(["diff", "/tmp/qa/exp.png", "/tmp/qa/none.png", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_not_found"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // sheet with --cols 2 --thumb-w 8 --thumb-h 8 --pad 2 --bg 102030 --label --deterministic
+        assert run_cli([
+            "sheet", "/tmp/qa/exp.png", "/tmp/qa/small.png",
+            "-o", "/tmp/qa/sheet.png",
+            "--cols", "2", "--thumb-w", "8", "--thumb-h", "8",
+            "--pad", "2", "--bg", "102030", "--label", "--deterministic", "--json",
+        ]) == 0
+        let scur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert scur.field("ok")?.as_bool()?
+        assert scur.field("output")?.kind()? is .Null
+        assert scur.field("cols")?.as_u64()? == 2
+        assert scur.field("rows")?.as_u64()? == 1
+        assert scur.field("width")?.as_u64()? == 22
+        assert scur.field("height")?.as_u64()? == 23
+        assert scur.field("files")?.index(0)?.as_str()? == "exp.png"
+        let sh_hdr = image.inspect(std.sys.Fs.read("/tmp/qa/sheet.png")?, image.Caps.default())?
+        assert sh_hdr.format == .Png && sh_hdr.w == 22 && sh_hdr.h == 23
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // contrast pass (--aa --aaa)
+        assert run_cli(["contrast", "--fg", "#000000", "--bg", "ffffff", "--aa", "--aaa", "--json"]) == 0
+        let c1 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert c1.field("ok")?.as_bool()?
+        assert c1.field("aa_normal")?.as_bool()?
+        assert c1.field("aa_large")?.as_bool()?
+        assert c1.field("aaa_normal")?.as_bool()?
+        assert c1.field("aaa_large")?.as_bool()?
+        assert c1.field("ratio")?.as_f64()? > 20.9
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // contrast threshold fail -> rc=1, code: contrast_fail
+        assert run_cli(["contrast", "--fg", "#777777", "--bg", "#ffffff", "--aaa", "--json"]) == 1
+        let c2 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !c2.field("ok")?.as_bool()?
+        assert c2.field("code")?.as_str()? == "contrast_fail"
+        assert !c2.field("aa_normal")?.as_bool()?
+        assert c2.field("aa_large")?.as_bool()?
+        std.sys.Stdio.Capture.clear_stdout()
+    }
+}
+
+test "bimg r1 regressions: single-image budgets, deterministic error paths, and diff/sheet SVG partial guard" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/secret_dir/sub")?
+        let png8 = image.png.encode(make_solid_rgba(16, 16, 0, 0, 0, 255))?
+        std.sys.Fs.write("/secret_dir/sub/black.png", png8)?
+        let part_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#000000\"/><text x=\"1\" y=\"8\">hi</text></svg>"
+        std.sys.write_text("/secret_dir/sub/part.svg", part_svg)?
+
+        // 1. Single-image reports emit truncated: false when --lines/--max-bytes active, and exit 2 io_limit when exceeded
+        assert run_cli(["info", "/secret_dir/sub/black.png", "--lines", "1", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("truncated")?.as_bool()? == false
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["dims", "/secret_dir/sub/black.png", "--max-bytes", "4096", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("truncated")?.as_bool()? == false
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["diff", "/secret_dir/sub/black.png", "/secret_dir/sub/black.png", "--max-bytes", "4096", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("truncated")?.as_bool()? == false
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["contrast", "--fg", "#000", "--bg", "#fff", "--lines", "1", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("truncated")?.as_bool()? == false
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["dims", "/secret_dir/sub/black.png", "--max-bytes", "12", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. --deterministic sanitizes ALL error paths (missing files, write failures, mixed-success batches)
+        assert run_cli(["info", "/secret_dir/sub/missing.png", "--deterministic", "--json"]) == 1
+        let oi = std.sys.Stdio.Capture.stdout_text()?
+        assert !oi.contains("secret_dir") && std.json.Cursor.new(oi).field("path")?.as_str()? == "missing.png"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["dims", "/secret_dir/sub/missing.png", "--deterministic", "--json"]) == 1
+        let od = std.sys.Stdio.Capture.stdout_text()?
+        assert !od.contains("secret_dir") && std.json.Cursor.new(od).field("path")?.as_str()? == "missing.png"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["diff", "/secret_dir/sub/black.png", "/secret_dir/sub/missing.png", "--deterministic", "--json"]) == 2
+        let odf = std.sys.Stdio.Capture.stdout_text()?
+        assert !odf.contains("secret_dir") && std.json.Cursor.new(odf).field("path")?.as_str()? == "missing.png"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["info", "/secret_dir/sub/black.png", "/secret_dir/sub/missing.png", "--deterministic", "--json"]) == 1
+        let omix = std.sys.Stdio.Capture.stdout_text()?
+        assert !omix.contains("secret_dir") && std.json.Cursor.new(omix).field("failed")?.as_u64()? == 1
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["dims", "/secret_dir/sub/black.png", "/secret_dir/sub/missing.png", "--deterministic", "--json"]) == 1
+        let odmix = std.sys.Stdio.Capture.stdout_text()?
+        assert !odmix.contains("secret_dir") && std.json.Cursor.new(odmix).field("failed")?.as_u64()? == 1
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Output-write failure under --deterministic (nonexistent parent dir)
+        assert run_cli(["convert", "/secret_dir/sub/black.png", "-o", "/secret_dir/no_dir/out.png", "--deterministic", "--json"]) == 1
+        let ow1 = std.sys.Stdio.Capture.stdout_text()?
+        assert !ow1.contains("secret_dir") && !ow1.contains("no_dir")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["sheet", "/secret_dir/sub/black.png", "-o", "/secret_dir/no_dir/sheet.png", "--deterministic", "--json"]) == 1
+        let ow2 = std.sys.Stdio.Capture.stdout_text()?
+        assert !ow2.contains("secret_dir") && !ow2.contains("no_dir")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["diff", "/secret_dir/sub/black.png", "/secret_dir/sub/black.png", "--out-mask", "/secret_dir/no_dir/mask.png", "--deterministic", "--json"]) == 2
+        let ow3 = std.sys.Stdio.Capture.stdout_text()?
+        assert !ow3.contains("secret_dir") && !ow3.contains("no_dir")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 3. bimg diff and bimg sheet reject partial SVG by default (exit 2 + omitted_elements)
+        assert run_cli(["diff", "/secret_dir/sub/part.svg", "/secret_dir/sub/black.png", "--deterministic", "--json"]) == 2
+        let d_rej = std.sys.Stdio.Capture.stdout_text()?
+        assert !d_rej.contains("secret_dir")
+        let c_drej = std.json.Cursor.new(d_rej)
+        assert !(c_drej.field("ok")?.as_bool()?) && c_drej.field("code")?.as_str()? == "svg_unsupported"
+        assert c_drej.field("omitted_elements")?.index(0)?.as_str()? == "text"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["sheet", "/secret_dir/sub/part.svg", "-o", "/secret_dir/sub/blocked_sheet.png", "--deterministic", "--json"]) == 2
+        let s_rej = std.sys.Stdio.Capture.stdout_text()?
+        assert !s_rej.contains("secret_dir")
+        let c_srej = std.json.Cursor.new(s_rej)
+        assert !(c_srej.field("ok")?.as_bool()?) && c_srej.field("code")?.as_str()? == "svg_unsupported"
+        assert c_srej.field("omitted_elements")?.index(0)?.as_str()? == "text"
+        assert !std.sys.Fs.exists("/secret_dir/sub/blocked_sheet.png")?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Explicit --allow-partial=false still rejects
+        assert run_cli(["diff", "/secret_dir/sub/part.svg", "/secret_dir/sub/black.png", "--allow-partial=false", "--json"]) == 2
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 4. --allow-partial succeeds and discloses omissions in JSON, text, and stderr (unless --quiet)
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli(["diff", "/secret_dir/sub/part.svg", "/secret_dir/sub/black.png", "--allow-partial", "--deterministic", "--json"]) == 0
+        let d_ok = std.sys.Stdio.Capture.stdout_text()?
+        let d_ok_c = std.json.Cursor.new(d_ok)
+        assert d_ok_c.field("partial")?.as_bool()? == true
+        assert d_ok_c.field("omitted_elements")?.index(0)?.as_str()? == "text"
+        assert d_ok_c.field("expected_omitted_elements")?.index(0)?.as_str()? == "text"
+        assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run_cli(["diff", "/secret_dir/sub/part.svg", "/secret_dir/sub/black.png", "--allow-partial", "--quiet"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("partial SVG")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli(["sheet", "/secret_dir/sub/part.svg", "/secret_dir/sub/black.png", "-o", "/secret_dir/sub/ok_sheet.png", "--allow-partial", "--deterministic", "--json"]) == 0
+        let s_ok = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert s_ok.field("partial")?.as_bool()? == true
+        assert s_ok.field("omitted_files")?.as_u64()? == 1
+        assert s_ok.field("omitted_elements")?.index(0)?.as_str()? == "text"
+        assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run_cli(["sheet", "/secret_dir/sub/part.svg", "-o", "/secret_dir/sub/ok_sheet2.png", "--allow-partial", "--quiet"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("partial SVG")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}

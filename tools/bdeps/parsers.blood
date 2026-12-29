@@ -1,0 +1,408 @@
+/// Lockfile parsers (`Cargo.lock`, Blood `package.lock`, `package-lock.json`) and graph builder.
+namespace bdeps
+
+/// Supported lockfile format selector.
+@derive(Copy, Eq, Show)
+pub enum LockFormat {
+    Auto,
+    Cargo,
+    Blood,
+    Npm,
+}
+
+/// Typed parse failure raised on malformed or unsupported lockfiles.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub msg: str,
+}
+
+/// One resolved package node in the lockfile graph.
+@derive(Eq, Show)
+pub struct PkgNode {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub raw_deps: Vec<str>,
+    pub npm_path: str,
+}
+
+/// Parsed lockfile represented as a `graph.DiGraph` with HashDoS-safe `std.SecureMap` indexes.
+pub struct DepGraph {
+    pub format: str,
+    pub nodes: Vec<PkgNode>,
+    pub g: graph.DiGraph<u64, ()>,
+    pub id_map: std.SecureMap<str, Vec<graph.NodeId>>,
+    pub name_map: std.SecureMap<str, Vec<graph.NodeId>>,
+    pub sip_key: std.crypto.SipKey,
+}
+
+/// Derives a content-bound 128-bit `SipKey` via BLAKE3 so `std.SecureMap` resists offline HashDoS
+/// while keeping `bdeps` strictly confined to `caps: [.Env, .Fs, .Stdio]`.
+pub fn content_sip_key(raw: [u8]) -> std.crypto.SipKey {
+    let h = std.hash.blake3(raw)
+    std.crypto.SipKey.from_bytes([
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+        h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15],
+    ])
+}
+
+/// Detects the lockfile format from `path` basename and leading file content.
+pub fn detect_format(path: str, text: str) -> LockFormat {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with("cargo.lock") { return .Cargo }
+    if lower.ends_with("package.lock") { return .Blood }
+    if lower.ends_with("package-lock.json") || lower.ends_with(".json") { return .Npm }
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") { return .Npm }
+    if trimmed.contains("LockedDep") || trimmed.starts_with("Lock") { return .Blood }
+    .Cargo
+}
+
+pub fn make_pkg_id(name: str, version: str) -> str {
+    if version.is_empty() { name.clone() } else { "$name@$version" }
+}
+
+/// Parses a Cargo `[[package]]` dependency specifier `"name"`, `"name 1.2.3"`, or `"name 1.2.3 (src)"`.
+priv fn split_cargo_dep_spec(spec: str) -> (str, str) {
+    let s = spec.trim()
+    let sp1: u64 = 0
+    let found1 = for i in 0..s.len() {
+        if s.byte(i) == ' ' {
+            sp1 = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !found1 {
+        return (s.clone(), "")
+    }
+    let name = s[0..sp1].clone()
+    let rest = s[sp1 + 1..s.len()].trim()
+    if rest.is_empty() || rest.starts_with("(") {
+        return (name, "")
+    }
+    let sp2: u64 = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == ' ' {
+            sp2 = i
+            break
+        }
+    }
+    (name, rest[0..sp2].clone())
+}
+
+/// Parses a `Cargo.lock` document using `pkg/toml`.
+priv fn parse_cargo_nodes(text: str) -> Vec<PkgNode> fails { ParseError } {
+    let doc = toml.parse(text) catch {
+        e => fail ParseError { msg: "invalid Cargo.lock TOML at line ${e.line}: ${e.msg}" },
+    }
+    let has_ver = doc.get_int("version").is_some()
+    let pkgs_opt = doc.get_array("package")
+    if pkgs_opt.is_none() && !has_ver {
+        fail ParseError { msg: "Cargo.lock missing [[package]] table and lockfile version" }
+    }
+    let pkgs = pkgs_opt ?? []
+    let out: Vec<PkgNode> = Vec.with_capacity(pkgs.len())
+    for p in pkgs {
+        let .Some(name) = p.get_str("name") else {
+            fail ParseError { msg: "Cargo.lock [[package]] entry missing 'name'" }
+        }
+        let version = p.get_str("version") ?? ""
+        let raw_deps: Vec<str> = []
+        if p.get_array("dependencies") is .Some(darr) {
+            for dv in darr {
+                if dv is .Str(ds) {
+                    raw_deps.push(ds.clone())
+                }
+            }
+        }
+        let id = make_pkg_id(name, version)
+        out.push(PkgNode { id, name, version, raw_deps, npm_path: "" })
+    }
+    out
+}
+
+pub fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn skip_blood_ws(s: str, mut i: u64) {
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if is_ws(b) {
+            i += 1
+        } else if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i += 2
+            while i < n && s.byte(i) != '\n' { i += 1 }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn parse_blood_string(s: str, mut i: u64) -> str fails { ParseError } {
+    let n = s.len()
+    if i >= n || s.byte(i) != '"' {
+        fail ParseError { msg: "expected quoted string in package.lock" }
+    }
+    i += 1
+    let out = std.bytes.Bytes.new()
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            i += 1
+            return out.into_str_lossy()
+        }
+        if b == '\\' && i + 1 < n {
+            i += 1
+            let esc = s.byte(i)
+            if esc == 'n' { out.push_byte('\n') }
+            else if esc == 't' { out.push_byte('\t') }
+            else if esc == 'r' { out.push_byte('\r') }
+            else { out.push_byte(esc) }
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    fail ParseError { msg: "unterminated string literal in package.lock" }
+}
+
+priv fn skip_blood_value(s: str, mut i: u64) fails { ParseError } {
+    skip_blood_ws(s, mut i)
+    let n = s.len()
+    if i >= n { return () }
+    let b = s.byte(i)
+    if b == '"' {
+        let _ = parse_blood_string(s, mut i)?
+        return ()
+    }
+    if b == '[' || b == '{' {
+        let open = b
+        let close: u8 = if open == '[' { ']' } else { '}' }
+        let depth: u64 = 0
+        while i < n {
+            let c = s.byte(i)
+            if c == '"' {
+                let _ = parse_blood_string(s, mut i)?
+            } else if c == open {
+                depth += 1; i += 1
+            } else if c == close {
+                depth -= 1; i += 1
+                if depth == 0 { return () }
+            } else {
+                i += 1
+            }
+        }
+        fail ParseError { msg: "unbalanced delimiter in package.lock" }
+    }
+    while i < n && !is_ws(s.byte(i)) && s.byte(i) != ',' && s.byte(i) != '}' && s.byte(i) != ']' {
+        i += 1
+    }
+}
+
+priv fn parse_blood_ident(s: str, mut i: u64) -> str {
+    let start = i
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    s[start..i].clone()
+}
+
+/// Parses a Blood `package.lock` (`Lock { deps: [ LockedDep { ... } ] }`).
+priv fn parse_blood_nodes(text: str) -> Vec<PkgNode> fails { ParseError } {
+    let i: u64 = 0
+    let n = text.len()
+    skip_blood_ws(text, mut i)
+    let hdr = parse_blood_ident(text, mut i)
+    if hdr != "Lock" {
+        fail ParseError { msg: "invalid Blood package.lock: expected 'Lock { ... }'" }
+    }
+    skip_blood_ws(text, mut i)
+    if i >= n || text.byte(i) != '{' {
+        fail ParseError { msg: "invalid Blood package.lock: missing '{' after Lock" }
+    }
+    i += 1
+    let out: Vec<PkgNode> = []
+    loop {
+        skip_blood_ws(text, mut i)
+        if i >= n { fail ParseError { msg: "unterminated Lock block in package.lock" } }
+        if text.byte(i) == '}' { break }
+        let field = parse_blood_ident(text, mut i)
+        if field.is_empty() {
+            fail ParseError { msg: "unexpected token in Blood package.lock" }
+        }
+        skip_blood_ws(text, mut i)
+        if i >= n || text.byte(i) != ':' {
+            fail ParseError { msg: "expected ':' after field '$field' in package.lock" }
+        }
+        i += 1
+        skip_blood_ws(text, mut i)
+        if field != "deps" {
+            skip_blood_value(text, mut i)?
+            skip_blood_ws(text, mut i)
+            if i < n && text.byte(i) == ',' { i += 1 }
+            continue
+        }
+        if i >= n || text.byte(i) != '[' {
+            fail ParseError { msg: "expected '[' for deps in package.lock" }
+        }
+        i += 1
+        loop {
+            skip_blood_ws(text, mut i)
+            if i >= n { fail ParseError { msg: "unterminated deps array in package.lock" } }
+            if text.byte(i) == ']' { i += 1; break }
+            if text.byte(i) == ',' { i += 1; continue }
+            let tag = parse_blood_ident(text, mut i)
+            if tag != "LockedDep" {
+                fail ParseError { msg: "expected 'LockedDep' in package.lock deps list" }
+            }
+            skip_blood_ws(text, mut i)
+            if i >= n || text.byte(i) != '{' {
+                fail ParseError { msg: "expected '{' after LockedDep" }
+            }
+            i += 1
+            let name = ""
+            let version = ""
+            let raw_deps: Vec<str> = []
+            loop {
+                skip_blood_ws(text, mut i)
+                if i >= n { fail ParseError { msg: "unterminated LockedDep block" } }
+                if text.byte(i) == '}' { i += 1; break }
+                if text.byte(i) == ',' { i += 1; continue }
+                let k = parse_blood_ident(text, mut i)
+                if k.is_empty() { fail ParseError { msg: "invalid key in LockedDep" } }
+                skip_blood_ws(text, mut i)
+                if i >= n || text.byte(i) != ':' { fail ParseError { msg: "expected ':' after '$k' in LockedDep" } }
+                i += 1
+                skip_blood_ws(text, mut i)
+                if k == "name" {
+                    name = parse_blood_string(text, mut i)?
+                } else if k == "version" {
+                    version = parse_blood_string(text, mut i)?
+                } else if k == "deps" {
+                    if i >= n || text.byte(i) != '[' { fail ParseError { msg: "expected '[' for LockedDep.deps" } }
+                    i += 1
+                    loop {
+                        skip_blood_ws(text, mut i)
+                        if i >= n { fail ParseError { msg: "unterminated LockedDep.deps" } }
+                        if text.byte(i) == ']' { i += 1; break }
+                        if text.byte(i) == ',' { i += 1; continue }
+                        raw_deps.push(parse_blood_string(text, mut i)?)
+                    }
+                } else {
+                    skip_blood_value(text, mut i)?
+                }
+            }
+            if !name.is_empty() {
+                let id = make_pkg_id(name, version)
+                out.push(PkgNode { id, name, version, raw_deps, npm_path: "" })
+            }
+        }
+    }
+    out
+}
+
+/// Parses `text` in `fmt` (auto-detecting from `path` when `.Auto`) and builds a `DepGraph`.
+pub fn parse_lockfile(path: str, text: str, fmt: LockFormat) -> DepGraph fails { ParseError } {
+    let eff = match fmt {
+        .Auto => detect_format(path, text),
+        _ => fmt,
+    }
+    let fmt_name = match eff {
+        .Cargo => "cargo",
+        .Blood => "blood",
+        .Npm => "npm",
+        .Auto => "cargo",
+    }
+    let raw_nodes = match eff {
+        .Cargo => parse_cargo_nodes(text)?,
+        .Blood => parse_blood_nodes(text)?,
+        .Npm => parse_npm_nodes(text)?,
+        .Auto => parse_cargo_nodes(text)?,
+    }
+
+    let raw_bytes: [u8] = text
+    let sip_key = content_sip_key(raw_bytes)
+    let g: graph.DiGraph<u64, ()> = graph.DiGraph.with_capacity<u64, ()>(raw_nodes.len(), raw_nodes.len() * 2)
+    let id_map: std.SecureMap<str, Vec<graph.NodeId>> = std.SecureMap.with_key_and_capacity(sip_key, raw_nodes.len() + 1)
+    let name_map: std.SecureMap<str, Vec<graph.NodeId>> = std.SecureMap.with_key_and_capacity(sip_key, raw_nodes.len() + 1)
+    let npm_path_map: std.SecureMap<str, graph.NodeId> = std.SecureMap.with_key_and_capacity(sip_key, raw_nodes.len() + 1)
+    let nodes: Vec<PkgNode> = Vec.with_capacity(raw_nodes.len())
+
+    for n in raw_nodes {
+        // For npm v2/v3 `packages`, keep distinct graph nodes per installed `node_modules` path
+        // so separate installations of the same `name@version` never merge dependency trees.
+        if eff is .Npm && !n.npm_path.is_empty() {
+            if npm_path_map.contains_str(n.npm_path) {
+                continue
+            }
+        } else if id_map.contains_str(n.id) {
+            continue
+        }
+        let idx = nodes.len()
+        let nid = g.add_node(idx) catch { _ => fail ParseError { msg: "graph node capacity exceeded" } }
+        if id_map.index_of_str_opt(n.id) is .Some(idi) {
+            id_map.push_at(idi, nid)
+        } else {
+            id_map.insert(n.id.clone(), [nid])
+        }
+        if !n.npm_path.is_empty() {
+            npm_path_map.insert(n.npm_path.clone(), nid)
+        }
+        if name_map.index_of_str_opt(n.name) is .Some(mi) {
+            name_map.push_at(mi, nid)
+        } else {
+            name_map.insert(n.name.clone(), [nid])
+        }
+        nodes.push(n.clone())
+    }
+
+    // Add deduplicated directed edges from each node to its resolved dependencies.
+    for i in 0..nodes.len() {
+        let from_id = graph.NodeId.from_u32(i.to_u32())
+        let node = nodes[i]
+        for spec in node.raw_deps {
+            let (dep_name, dep_ver) = if eff is .Cargo {
+                split_cargo_dep_spec(spec)
+            } else {
+                (spec.clone(), "")
+            }
+            let target_opt: Option<graph.NodeId> = if eff is .Npm && !npm_path_map.is_empty() {
+                resolve_npm_dep_node(node.npm_path, dep_name, npm_path_map)
+            } else if !dep_ver.is_empty() {
+                let exact_key = make_pkg_id(dep_name, dep_ver)
+                match id_map.get_cloned_str(exact_key) {
+                    .Some(list) => if !list.is_empty() { .Some(list[0]) } else { .None },
+                    .None => match name_map.get_cloned_str(dep_name) {
+                        .Some(list) => if !list.is_empty() { .Some(list[0]) } else { .None },
+                        .None => .None,
+                    },
+                }
+            } else {
+                match name_map.get_cloned_str(dep_name) {
+                    .Some(list) => if !list.is_empty() { .Some(list[0]) } else { .None },
+                    .None => .None,
+                }
+            }
+            if target_opt is .Some(to_id) {
+                if g.find_edge(from_id, to_id).is_none() {
+                    if (try g.add_edge(from_id, to_id, ())).is_err() {
+                        fail ParseError { msg: "graph edge capacity exceeded" }
+                    }
+                }
+            }
+        }
+    }
+
+    DepGraph { format: fmt_name, nodes, g, id_map, name_map, sip_key }
+}

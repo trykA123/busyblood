@@ -8,6 +8,13 @@ priv const MAX_WT_GITDIR_BYTES: u64 = 65_536
 /// Maximum size of a worktree `HEAD` file (4 KiB).
 priv const MAX_WT_HEAD_BYTES: u64 = 4_096
 
+/// Collapsed untracked directory summary.
+@derive(std.Json, Eq, Show)
+pub struct UntrackedDirSummary {
+    pub dir: str
+    pub count: u64
+}
+
 /// Bucketed working-tree status counts and capped path lists.
 @derive(std.Json, Eq, Show)
 pub struct StatusSummary {
@@ -20,7 +27,31 @@ pub struct StatusSummary {
     pub staged_files: Vec<str>
     pub unstaged_files: Vec<str>
     pub untracked_files: Vec<str>
+    pub untracked_dirs: Vec<UntrackedDirSummary>
     pub conflict_files: Vec<str>
+}
+
+/// One changed file summary/patch entry for `bgit diff` and `bgit snap --changed-hunks`.
+@derive(std.Json, Eq, Show)
+pub struct DiffFileEntry {
+    pub path: str
+    pub status: str
+    pub binary: bool
+    pub added: u64
+    pub removed: u64
+    pub hunks: u64
+    pub patch: str
+}
+
+/// Structured diff report for `bgit diff` and `bgit snap --changed-hunks`.
+@derive(std.Json, Eq, Show)
+pub struct DiffReport {
+    pub root: str
+    pub range: str
+    pub files_changed: u64
+    pub total_added: u64
+    pub total_removed: u64
+    pub files: Vec<DiffFileEntry>
 }
 
 /// One commit summary entry.
@@ -68,6 +99,7 @@ pub struct RepoSnap {
     pub status: StatusSummary
     pub commits: Vec<CommitInfo>
     pub worktrees: Vec<WorktreeInfo>
+    pub changed_hunks: Option<DiffReport>
 }
 
 /// Payload for `bgit status`.
@@ -79,6 +111,32 @@ pub struct StatusReport {
     pub unborn: bool
     pub head_short: str
     pub status: StatusSummary
+}
+
+/// One per-file diff stat entry for `bgit status --stat --json`.
+@derive(std.Json, Eq, Show)
+pub struct StatusStatEntry {
+    pub scope: str
+    pub path: str
+    pub status: str
+    pub binary: bool
+    pub added: u64
+    pub removed: u64
+}
+
+/// Payload for `bgit status --stat --json`.
+@derive(std.Json, Eq, Show)
+pub struct StatusStatReport {
+    pub root: str
+    pub branch: Option<str>
+    pub detached: bool
+    pub unborn: bool
+    pub head_short: str
+    pub status: StatusSummary
+    pub files_changed: u64
+    pub total_added: u64
+    pub total_removed: u64
+    pub stats: Vec<StatusStatEntry>
 }
 
 /// Payload for `bgit log`.
@@ -192,15 +250,76 @@ pub fn resolve_worktree_path(wt_admin_dir: str, gitdir_raw: str) -> (str, str) {
     (joined, root)
 }
 
+priv fn is_known_artifact_dir(seg: str) -> bool {
+    seg == "out"
+        || seg == "target"
+        || seg == "node_modules"
+        || seg == "dist"
+        || seg == "build"
+        || seg == ".venv"
+        || seg == ".blood-db"
+        || seg == ".next"
+        || seg == "__pycache__"
+}
+
+priv fn trim_dir_arg(raw: str) -> str {
+    let s = raw.clone()
+    if s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    while s.len() > 1 && s.ends_with("/") {
+        s = s[0..s.len() - 1].clone()
+    }
+    s
+}
+
+priv fn match_collapse_bucket(path: str, exclude_dirs: [str]) -> (str, bool) {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            let pref = path[0..i]
+            let seg = path[start..i]
+            if is_known_artifact_dir(seg) {
+                return (pref.clone(), true)
+            }
+            for ex in exclude_dirs {
+                let nex = trim_dir_arg(ex)
+                if !nex.is_empty() && (pref == nex || seg == nex) {
+                    return (pref.clone(), true)
+                }
+            }
+            start = i + 1
+        }
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            return (path[0..i].clone(), false)
+        }
+    }
+    ("", false)
+}
+
 /// Aggregates `git.status.Entry` items into counts and capped per-bucket path lists.
-pub fn summarize_status(entries: Vec<git.status.Entry>, max_files: u64) -> StatusSummary {
+priv fn summarize_status(entries: Vec<git.status.Entry>, max_files: u64) -> StatusSummary {
+    let empty_ex: Vec<str> = []
+    summarize_status_with_opts(entries, max_files, true, empty_ex.view_of())
+}
+
+/// Aggregates `git.status.Entry` items with optional untracked directory aggregation.
+@cold
+pub fn summarize_status_with_opts(
+    entries: Vec<git.status.Entry>,
+    max_files: u64,
+    collapse_untracked: bool,
+    exclude_dirs: [str],
+) -> StatusSummary {
     let staged: u64 = 0
     let unstaged: u64 = 0
     let untracked: u64 = 0
     let conflicts: u64 = 0
     let staged_files: Vec<str> = []
     let unstaged_files: Vec<str> = []
-    let untracked_files: Vec<str> = []
+    let untracked_raw: Vec<str> = []
     let conflict_files: Vec<str> = []
 
     for e in entries {
@@ -213,9 +332,7 @@ pub fn summarize_status(entries: Vec<git.status.Entry>, max_files: u64) -> Statu
         }
         if e.worktree is .Untracked {
             untracked += 1
-            if untracked_files.len() < max_files {
-                untracked_files.push(e.path.clone())
-            }
+            untracked_raw.push(e.path.clone())
             continue
         }
         if e.worktree is .Ignored {
@@ -235,6 +352,49 @@ pub fn summarize_status(entries: Vec<git.status.Entry>, max_files: u64) -> Statu
         }
     }
 
+    let untracked_files: Vec<str> = []
+    let untracked_dirs: Vec<UntrackedDirSummary> = []
+    if !collapse_untracked {
+        for p in untracked_raw {
+            if untracked_files.len() < max_files {
+                untracked_files.push(p.clone())
+            }
+        }
+    } else {
+        let bucket_counts = Map.new<str, (u64, bool)>()
+        for p in untracked_raw.view_of() {
+            let (bkt, forced) = match_collapse_bucket(p, exclude_dirs)
+            if !bkt.is_empty() {
+                match bucket_counts.lookup(bkt) {
+                    .Some((cnt, prev_forced)) => bucket_counts.insert(bkt, (cnt + 1, prev_forced || forced)),
+                    .None => bucket_counts.insert(bkt, (1u64, forced)),
+                }
+            }
+        }
+        let emitted_buckets = Set.new<str>()
+        for p in untracked_raw {
+            let (bkt, _) = match_collapse_bucket(p, exclude_dirs)
+            let is_collapsed = if !bkt.is_empty() {
+                match bucket_counts.lookup(bkt) {
+                    .Some((cnt, forced)) => forced || cnt >= 5,
+                    .None => false,
+                }
+            } else { false }
+            if is_collapsed {
+                if !emitted_buckets.contains(bkt) {
+                    emitted_buckets.insert(bkt.clone())
+                    let cnt = match bucket_counts.lookup(bkt) { .Some((c, _)) => c, .None => 0 }
+                    untracked_dirs.push(UntrackedDirSummary { dir: "${bkt}/", count: cnt })
+                    if untracked_files.len() < max_files {
+                        untracked_files.push("${bkt}/ (${cnt} files)")
+                    }
+                }
+            } else if untracked_files.len() < max_files {
+                untracked_files.push(p.clone())
+            }
+        }
+    }
+
     let clean: bool = staged == 0 && unstaged == 0 && untracked == 0 && conflicts == 0
     StatusSummary {
         clean,
@@ -246,8 +406,38 @@ pub fn summarize_status(entries: Vec<git.status.Entry>, max_files: u64) -> Statu
         staged_files,
         unstaged_files,
         untracked_files,
+        untracked_dirs,
         conflict_files,
     }
+}
+
+/// Computes how many raw untracked files are represented by `items[0..show_n]`, counting
+/// collapsed directory summaries (`"<dir> (<N> files)"`) as `N` files rather than `1`.
+@cold
+pub fn represented_untracked_count(items: [str], show_n: u64, dirs: [UntrackedDirSummary]) -> u64 {
+    let n = if show_n < items.len() { show_n } else { items.len() }
+    let total: u64 = 0
+    for i in 0..n {
+        let item = items[i]
+        let matched: u64 = 1
+        for d in dirs {
+            if item == "${d.dir} (${d.count} files)" {
+                matched = d.count
+                break
+            }
+        }
+        total += matched
+    }
+    total
+}
+
+/// Returns `true` when any status bucket omitted entries relative to its total count.
+@cold
+pub fn status_is_truncated(st: StatusSummary) -> bool {
+    st.staged_files.len() < st.staged
+        || st.unstaged_files.len() < st.unstaged
+        || st.conflict_files.len() < st.conflicts
+        || represented_untracked_count(st.untracked_files.view_of(), st.untracked_files.len(), st.untracked_dirs.view_of()) < st.untracked
 }
 
 /// Converts a `git.Error` to a human-readable diagnostic string.
@@ -421,6 +611,37 @@ priv fn is_valid_git_repo(repo: git.Repo) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Stats `path` following symbolic links (`stat(2)`), preserving `path` when `IoError.path` is empty.
+@cold
+priv fn stat_follow_checked(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, path: ep } => {
+            let p_out = if ep.is_empty() { path.clone() } else { ep }
+            fail std.sys.IoError { kind, path: p_out }
+        },
+    }
+}
+
+/// Opens and validates a Git repository at or above `path`, failing closed if `path` or any
+/// `-C` directory does not exist (following symlinks) or if a `-C` target resolves to a non-directory.
+priv fn open_repo_checked(
+    path: str,
+    require_dir: bool,
+    c_dirs: [str],
+) -> git.Repo needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    for cd in c_dirs {
+        let cst: std.sys.Stat = stat_follow_checked(cd)?
+        if !(cst.kind is .Dir) {
+            fail std.sys.IoError { kind: .NotDir, path: cd.clone() }
+        }
+    }
+    let st: std.sys.Stat = stat_follow_checked(path)?
+    if require_dir && !(st.kind is .Dir) {
+        fail std.sys.IoError { kind: .NotDir, path: path.clone() }
+    }
+    open_repo(path)?
+}
+
 /// Opens and validates a Git repository at or above `path`, returning `git.Error.NotARepo`
 /// when no valid Git repository (`HEAD` + `objects`) exists (skipping stray empty `.git` dirs).
 priv fn open_repo(path: str) -> git.Repo needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
@@ -452,17 +673,38 @@ priv fn repo_display_root(repo: git.Repo) -> str {
 }
 
 /// Collects a full repository snapshot (`bgit snap`).
-pub fn collect_snap(
+priv fn collect_snap(
     path: str, log_n: u64, max_files: u64,
 ) -> RepoSnap needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let repo: git.Repo = open_repo(path)?
+    let empty_ex: Vec<str> = []
+    collect_snap_opts(path, false, empty_ex.view_of(), log_n, max_files, true, empty_ex.view_of(), .None, empty_ex.view_of())?
+}
+
+/// Collects a full repository snapshot with explicit `-C`, untracked aggregation, and `--changed-hunks`.
+@cold
+priv fn collect_snap_opts(
+    path: str,
+    require_dir: bool,
+    c_dirs: [str],
+    log_n: u64,
+    max_files: u64,
+    collapse_untracked: bool,
+    exclude_dirs: [str],
+    changed_hunks_range: Option<str>,
+    exts: [str],
+) -> RepoSnap needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = open_repo_checked(path, require_dir, c_dirs)?
     let (branch, head_oid_opt, detached, unborn) = read_head_info(repo)?
     let head_oid: str = match head_oid_opt { .Some(o) => o.to_hex(), .None => "" }
     let head_short: str = match head_oid_opt { .Some(o) => o.short_hex(7), .None => "" }
     let raw_status: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
-    let status: StatusSummary = summarize_status(raw_status, max_files)
+    let status: StatusSummary = summarize_status_with_opts(raw_status, max_files, collapse_untracked, exclude_dirs)
     let commits: Vec<CommitInfo> = read_commits(repo, head_oid_opt, log_n)?
     let worktrees: Vec<WorktreeInfo> = read_worktrees(repo)?
+    let changed_hunks: Option<DiffReport> = match changed_hunks_range {
+        .Some(rng) => .Some(collect_diff_for_repo(repo, .Some(rng.clone()), exts, true)?),
+        .None => .None,
+    }
     RepoSnap {
         root: repo_display_root(repo),
         git_dir: repo.git_dir.clone(),
@@ -476,18 +718,33 @@ pub fn collect_snap(
         status,
         commits,
         worktrees,
+        changed_hunks,
     }
 }
 
 /// Collects working-tree status (`bgit status`).
-pub fn collect_status(
+priv fn collect_status(
     path: str, max_files: u64,
 ) -> StatusReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let repo: git.Repo = open_repo(path)?
+    let empty_ex: Vec<str> = []
+    collect_status_opts(path, false, empty_ex.view_of(), max_files, true, empty_ex.view_of())?
+}
+
+/// Collects working-tree status with explicit `-C` and untracked aggregation options.
+@cold
+priv fn collect_status_opts(
+    path: str,
+    require_dir: bool,
+    c_dirs: [str],
+    max_files: u64,
+    collapse_untracked: bool,
+    exclude_dirs: [str],
+) -> StatusReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = open_repo_checked(path, require_dir, c_dirs)?
     let (branch, head_oid_opt, detached, unborn) = read_head_info(repo)?
     let head_short: str = match head_oid_opt { .Some(o) => o.short_hex(7), .None => "" }
     let raw_status: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
-    let status: StatusSummary = summarize_status(raw_status, max_files)
+    let status: StatusSummary = summarize_status_with_opts(raw_status, max_files, collapse_untracked, exclude_dirs)
     StatusReport {
         root: repo_display_root(repo),
         branch,
@@ -498,11 +755,327 @@ pub fn collect_status(
     }
 }
 
+/// Appends `path` formatted per Git `status --porcelain` v1 C-quoting rules when containing
+/// quotes, backslashes, or ASCII control characters (`0x00..0x1f`, `0x7f`).
+@cold
+priv fn push_porcelain_path(mut out: std.bytes.Bytes, path: str) {
+    let bytes: [u8] = path
+    let needs_quote = for b in bytes {
+        if b == '"' || b == '\\' || b < 0x20u8 || b == 0x7fu8 {
+            break true
+        }
+    } else { false }
+    if !needs_quote {
+        out.push_str(path)
+        return
+    }
+    out.push_byte('"')
+    for b in bytes {
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 0x07u8 {
+            out.push_str("\\a")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x09u8 {
+            out.push_str("\\t")
+        } else if b == 0x0au8 {
+            out.push_str("\\n")
+        } else if b == 0x0bu8 {
+            out.push_str("\\v")
+        } else if b == 0x0cu8 {
+            out.push_str("\\f")
+        } else if b == 0x0du8 {
+            out.push_str("\\r")
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            let v = b.to_u64()
+            out.push_byte('\\')
+            out.push_byte((48 + (v / 64)).to_u8())
+            out.push_byte((48 + ((v / 8) % 8)).to_u8())
+            out.push_byte((48 + (v % 8)).to_u8())
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Formats `git status --porcelain` lines (collapsing untracked dirs as `?? <dir>/` unless disabled).
+@cold
+priv fn collect_status_porcelain(
+    path: str,
+    require_dir: bool,
+    c_dirs: [str],
+    collapse_untracked: bool,
+    exclude_dirs: [str],
+) -> str needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = open_repo_checked(path, require_dir, c_dirs)?
+    let entries: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
+    let out = std.bytes.Bytes.with_capacity(512)
+    let bucket_counts = Map.new<str, (u64, bool)>()
+    if collapse_untracked {
+        for e in entries.view_of() {
+            if e.worktree is .Untracked {
+                let (bkt, forced) = match_collapse_bucket(e.path, exclude_dirs)
+                if !bkt.is_empty() {
+                    match bucket_counts.lookup(bkt) {
+                        .Some((cnt, prev_f)) => bucket_counts.insert(bkt, (cnt + 1, prev_f || forced)),
+                        .None => bucket_counts.insert(bkt, (1u64, forced)),
+                    }
+                }
+            }
+        }
+    }
+    let emitted = Set.new<str>()
+    for e in entries {
+        if e.worktree is .Ignored { continue }
+        if e.worktree is .Untracked && collapse_untracked {
+            let (bkt, _) = match_collapse_bucket(e.path, exclude_dirs)
+            let is_coll = if !bkt.is_empty() {
+                match bucket_counts.lookup(bkt) {
+                    .Some((cnt, forced)) => forced || cnt >= 5,
+                    .None => false,
+                }
+            } else { false }
+            if is_coll {
+                if !emitted.contains(bkt) {
+                    emitted.insert(bkt.clone())
+                    out.push_str("?? ")
+                    push_porcelain_path(mut out, "${bkt}/")
+                    out.push_byte('\n')
+                }
+                continue
+            }
+        }
+        out.push_str(e.xy())
+        out.push_byte(' ')
+        push_porcelain_path(mut out, e.path)
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Validates `<base>..<head>` syntax, returning `(base, head)` or failing with `git.Error.BadRevSpec`.
+@cold
+pub fn parse_rev_range_pair(spec: str) -> (str, str) fails { git.Error } {
+    if spec.is_empty() {
+        fail git.Error.BadRevSpec
+    }
+    let sep = spec.find("..") catch { NotFound => fail git.Error.BadRevSpec }
+    let lhs = spec[0..sep]
+    let rhs = spec[sep + 2..spec.len()]
+    if lhs.is_empty() || rhs.is_empty() || rhs.contains("..") {
+        fail git.Error.BadRevSpec
+    }
+    (lhs.clone(), rhs.clone())
+}
+
+priv fn matches_ext_filter(path: str, exts: [str]) -> bool {
+    if exts.len == 0 { return true }
+    for raw_ext in exts {
+        if raw_ext.is_empty() { continue }
+        let norm = if raw_ext.starts_with(".") { raw_ext.clone() } else { ".${raw_ext}" }
+        if path.ends_with(norm) { return true }
+    }
+    false
+}
+
+priv fn delta_kind_label(k: git.diff.DeltaKind) -> str {
+    match k {
+        .Added => "added",
+        .Deleted => "deleted",
+        .Modified => "modified",
+        .TypeChanged => "type_changed",
+    }
+}
+
+priv fn read_worktree_file_bytes(
+    repo_root: str,
+    rel_path: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let full = std.path.join(repo_root, rel_path)
+    let st = std.sys.Fs.lstat(full) catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail std.sys.IoError { kind, path: if ep.is_empty() { full.clone() } else { ep } }
+        },
+    }
+    match st.kind {
+        .Symlink => {
+            let target = std.sys.Fs.read_link(full) catch {
+                std.sys.IoError { kind, path: ep } => {
+                    fail std.sys.IoError { kind, path: if ep.is_empty() { full.clone() } else { ep } }
+                },
+            }
+            std.bytes.of_str(target)
+        },
+        .File => {
+            let fd = std.sys.Fs.open(full, .Read) catch {
+                std.sys.IoError { kind, path: ep } => {
+                    fail std.sys.IoError { kind, path: if ep.is_empty() { full.clone() } else { ep } }
+                },
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            let buf = bio.read_fd_bounded(fd, full, 67_108_864) catch {
+                bcore.StreamLimitError { max_bytes } => fail git.Error.ObjectTooLarge { size: max_bytes },
+                e => fail e,
+            }
+            std.bytes.Bytes.into_vec(move buf)
+        },
+        .Dir | .Other => [],
+    }
+}
+
+/// Collects diff entries (`bgit diff` or `bgit snap --changed-hunks`) on an already-opened repo.
+@cold
+pub fn collect_diff_for_repo(
+    repo: git.Repo,
+    rev_range: Option<str>,
+    exts: [str],
+    include_patch: bool,
+) -> DiffReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let store = git.object.Store.open(repo)?
+    let diffs: Vec<git.diff.FileDiff> = []
+    let range_label = ""
+    let is_tree_diff = false
+
+    match rev_range {
+        .Some(spec) => {
+            let (base_ref, head_ref) = parse_rev_range_pair(spec)?
+            let base_oid = git.rev.rev_parse(repo, mut store, base_ref)?
+            let head_oid = git.rev.rev_parse(repo, mut store, head_ref)?
+            let old_tree = store.peel_to_tree(base_oid)?
+            let new_tree = store.peel_to_tree(head_oid)?
+            diffs = git.diff.diff_trees(mut store, .Some(old_tree), .Some(new_tree), git.diff.TreeDiffOptions.default())?
+            range_label = spec.clone()
+            is_tree_diff = true
+        },
+        .None => {
+            range_label = "worktree"
+            if !repo.bare {
+                let ix = try {
+                    git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => fail std.sys.IoError { kind, path: ep },
+                    e => fail git.Error.Index { error: e },
+                }
+                diffs = git.diff.diff_index_to_worktree(repo, ix, git.diff.TreeDiffOptions.default())?
+            }
+        },
+    }
+
+    let entries: Vec<DiffFileEntry> = []
+    let total_added: u64 = 0
+    let total_removed: u64 = 0
+    for fd in diffs {
+        if !matches_ext_filter(fd.path, exts) { continue }
+        let old_data: Vec<u8> = match fd.old_oid {
+            .Some(oid) => if (fd.old_mode & 0xF000u32) == 0xE000u32 { [] } else { store.read_blob(oid)? },
+            .None => [],
+        }
+        let new_data: Vec<u8> = if is_tree_diff {
+            match fd.new_oid {
+                .Some(oid) => if (fd.new_mode & 0xF000u32) == 0xE000u32 { [] } else { store.read_blob(oid)? },
+                .None => [],
+            }
+        } else if fd.kind is .Deleted || (fd.new_mode & 0xF000u32) == 0xE000u32 {
+            []
+        } else {
+            read_worktree_file_bytes(repo.root, fd.path)?
+        }
+        let bd = git.diff.diff_blobs(old_data.view_of(), new_data.view_of(), 3u64)
+        total_added += bd.stats.added
+        total_removed += bd.stats.deleted
+        let patch_str = if include_patch {
+            let pb = git.diff.format_file_patch(
+                fd.path, fd.old_mode, fd.new_mode, fd.old_oid, fd.new_oid,
+                old_data.view_of(), new_data.view_of(), 3u64,
+            )
+            std.text.from_utf8_lossy(pb.view_of())
+        } else { "" }
+        entries.push(DiffFileEntry {
+            path: fd.path.clone(),
+            status: delta_kind_label(fd.kind),
+            binary: bd.is_binary,
+            added: bd.stats.added,
+            removed: bd.stats.deleted,
+            hunks: bd.hunks.len(),
+            patch: move patch_str,
+        })
+    }
+
+    let files_changed = entries.len()
+    DiffReport {
+        root: repo_display_root(repo),
+        range: range_label,
+        files_changed,
+        total_added,
+        total_removed,
+        files: move entries,
+    }
+}
+
+/// Collects diff report for `bgit diff` command.
+@cold
+priv fn collect_diff(
+    path: str,
+    require_dir: bool,
+    c_dirs: [str],
+    rev_range: Option<str>,
+    exts: [str],
+    include_patch: bool,
+) -> DiffReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = open_repo_checked(path, require_dir, c_dirs)?
+    collect_diff_for_repo(repo, rev_range, exts, include_patch)?
+}
+
+/// Formats `DiffReport` as unified diff or `--stat` summary text.
+@cold
+pub fn format_diff_text(r: DiffReport, stat_only: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    if stat_only {
+        for f in r.files {
+            out.push_str("  ")
+            out.push_str(f.path)
+            if f.binary {
+                out.push_str(" | Bin\n")
+            } else {
+                out.push_str(" | +")
+                out.push_u64(f.added)
+                out.push_str(" -")
+                out.push_u64(f.removed)
+                out.push_byte('\n')
+            }
+        }
+        out.push_u64(r.files_changed)
+        out.push_str(" file(s) changed, ")
+        out.push_u64(r.total_added)
+        out.push_str(" insertions(+), ")
+        out.push_u64(r.total_removed)
+        out.push_str(" deletions(-)\n")
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    for f in r.files {
+        out.push_str(f.patch)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Collects recent commit log (`bgit log`).
-pub fn collect_log(
+priv fn collect_log(
     path: str, log_n: u64,
 ) -> LogReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let repo: git.Repo = open_repo(path)?
+    let empty_c: Vec<str> = []
+    collect_log_opts(path, false, empty_c.view_of(), log_n)?
+}
+
+/// Collects recent commit log with explicit `-C` checking.
+@cold
+priv fn collect_log_opts(
+    path: str, require_dir: bool, c_dirs: [str], log_n: u64,
+) -> LogReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = open_repo_checked(path, require_dir, c_dirs)?
     let (branch, head_oid_opt, _detached, _unborn) = read_head_info(repo)?
     let head_short: str = match head_oid_opt { .Some(o) => o.short_hex(7), .None => "" }
     let commits: Vec<CommitInfo> = read_commits(repo, head_oid_opt, log_n)?
@@ -532,11 +1105,20 @@ priv fn compute_sub_prefix(path: str, repo_root: str) -> str needs { std.sys.Fs 
 
 /// Collects index-only tracked files under `path` using the same stray-`.git`-skipping repo
 /// discovery as `open_repo`, with optional prefix filter.
-pub fn collect_files(
+priv fn collect_files(
     path: str, prefix: str,
 ) -> FilesReport needs { std.sys.Fs } fails { git.index.Error, std.sys.IoError, std.Malformed } {
+    let empty_c: Vec<str> = []
+    collect_files_opts(path, false, empty_c.view_of(), prefix)?
+}
+
+/// Collects index-only tracked files with explicit `-C` checking.
+@cold
+priv fn collect_files_opts(
+    path: str, require_dir: bool, c_dirs: [str], prefix: str,
+) -> FilesReport needs { std.sys.Fs } fails { git.index.Error, std.sys.IoError, std.Malformed } {
     let repo: git.Repo = try {
-        open_repo(path)?
+        open_repo_checked(path, require_dir, c_dirs)?
     } catch {
         git.Error.NotARepo => fail git.index.Error.NotARepo,
         git.Error.BadGitFile => fail git.index.Error.BadGitFile,
@@ -574,10 +1156,19 @@ pub fn collect_files(
 }
 
 /// Collects local branches under `refs/heads/` (`bgit branches`).
-pub fn collect_branches(
+priv fn collect_branches(
     path: str,
 ) -> BranchesReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let repo: git.Repo = open_repo(path)?
+    let empty_c: Vec<str> = []
+    collect_branches_opts(path, false, empty_c.view_of())?
+}
+
+/// Collects local branches with explicit `-C` checking.
+@cold
+priv fn collect_branches_opts(
+    path: str, require_dir: bool, c_dirs: [str],
+) -> BranchesReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = open_repo_checked(path, require_dir, c_dirs)?
     let head: Option<str> = git.refs.head_branch(repo)?
     let refs: Vec<git.refs.Ref> = git.refs.list_branches(repo)?
     let branches: Vec<BranchInfo> = Vec.with_capacity<BranchInfo>(refs.len())
@@ -636,7 +1227,13 @@ priv fn format_head_label(branch: Option<str>, detached: bool, unborn: bool, hea
 }
 
 /// Appends one compact bucket line for `snap` (lists up to 8 inline or truncated count).
-priv fn push_snap_bucket(mut out: std.bytes.Bytes, label: str, total: u64, items: [str]) {
+priv fn push_snap_bucket(
+    mut out: std.bytes.Bytes,
+    label: str,
+    total: u64,
+    items: [str],
+    dirs: [UntrackedDirSummary],
+) {
     if total == 0 { return }
     out.push_str("  ")
     out.push_str(label)
@@ -648,9 +1245,14 @@ priv fn push_snap_bucket(mut out: std.bytes.Bytes, label: str, total: u64, items
         if i > 0 { out.push_str(", ") }
         out.push_str(items[i])
     }
-    if total > show_n {
+    let shown_count: u64 = if dirs.len() > 0 {
+        represented_untracked_count(items, show_n, dirs)
+    } else {
+        show_n
+    }
+    if total > shown_count {
         out.push_str(" (+")
-        out.push_u64(total - show_n)
+        out.push_u64(total - shown_count)
         out.push_str(" more)")
     }
     out.push_byte('\n')
@@ -681,10 +1283,11 @@ pub fn format_snap_text(s: RepoSnap) -> str {
     out.push_u64(st.conflicts)
     out.push_str(")\n")
 
-    push_snap_bucket(mut out, "conflicts", st.conflicts, st.conflict_files.view_of())
-    push_snap_bucket(mut out, "staged", st.staged, st.staged_files.view_of())
-    push_snap_bucket(mut out, "unstaged", st.unstaged, st.unstaged_files.view_of())
-    push_snap_bucket(mut out, "untracked", st.untracked, st.untracked_files.view_of())
+    let no_dirs: Vec<UntrackedDirSummary> = []
+    push_snap_bucket(mut out, "conflicts", st.conflicts, st.conflict_files.view_of(), no_dirs.view_of())
+    push_snap_bucket(mut out, "staged", st.staged, st.staged_files.view_of(), no_dirs.view_of())
+    push_snap_bucket(mut out, "unstaged", st.unstaged, st.unstaged_files.view_of(), no_dirs.view_of())
+    push_snap_bucket(mut out, "untracked", st.untracked, st.untracked_files.view_of(), st.untracked_dirs.view_of())
 
     out.push_str("commits (")
     out.push_u64(s.commits.len())
@@ -721,11 +1324,40 @@ pub fn format_snap_text(s: RepoSnap) -> str {
         }
     }
 
+    if s.changed_hunks is .Some(ch) {
+        out.push_str("changed_hunks (")
+        out.push_str(ch.range)
+        out.push_str("): ")
+        out.push_u64(ch.files_changed)
+        out.push_str(" files (+")
+        out.push_u64(ch.total_added)
+        out.push_str(" -")
+        out.push_u64(ch.total_removed)
+        out.push_str(")\n")
+        for f in ch.files {
+            out.push_str("  ")
+            out.push_str(f.path)
+            out.push_str(" [")
+            out.push_str(f.status)
+            out.push_str("] +")
+            out.push_u64(f.added)
+            out.push_str(" -")
+            out.push_u64(f.removed)
+            out.push_byte('\n')
+        }
+    }
+
     std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Appends detailed bucket section for `bgit status`.
-priv fn push_status_section(mut out: std.bytes.Bytes, label: str, total: u64, items: [str]) {
+priv fn push_status_section(
+    mut out: std.bytes.Bytes,
+    label: str,
+    total: u64,
+    items: [str],
+    dirs: [UntrackedDirSummary],
+) {
     if total == 0 { return }
     out.push_str(label)
     out.push_str(" (")
@@ -736,9 +1368,14 @@ priv fn push_status_section(mut out: std.bytes.Bytes, label: str, total: u64, it
         out.push_str(p)
         out.push_byte('\n')
     }
-    if total > items.len() {
+    let shown_count: u64 = if dirs.len() > 0 {
+        represented_untracked_count(items, items.len(), dirs)
+    } else {
+        items.len()
+    }
+    if total > shown_count {
         out.push_str("  ... +")
-        out.push_u64(total - items.len())
+        out.push_u64(total - shown_count)
         out.push_str(" more\n")
     }
 }
@@ -755,10 +1392,149 @@ pub fn format_status_text(r: StatusReport) -> str {
     if st.clean {
         out.push_str("clean\n")
     } else {
-        push_status_section(mut out, "conflicts", st.conflicts, st.conflict_files.view_of())
-        push_status_section(mut out, "staged", st.staged, st.staged_files.view_of())
-        push_status_section(mut out, "unstaged", st.unstaged, st.unstaged_files.view_of())
-        push_status_section(mut out, "untracked", st.untracked, st.untracked_files.view_of())
+        let no_dirs: Vec<UntrackedDirSummary> = []
+        push_status_section(mut out, "conflicts", st.conflicts, st.conflict_files.view_of(), no_dirs.view_of())
+        push_status_section(mut out, "staged", st.staged, st.staged_files.view_of(), no_dirs.view_of())
+        push_status_section(mut out, "unstaged", st.unstaged, st.unstaged_files.view_of(), no_dirs.view_of())
+        push_status_section(mut out, "untracked", st.untracked, st.untracked_files.view_of(), st.untracked_dirs.view_of())
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Collects structured `bgit status --stat` report with per-file staged and unstaged `+/-` counts.
+@cold
+priv fn collect_status_stat(
+    path: str,
+    require_dir: bool,
+    c_dirs: [str],
+    max_files: u64,
+    collapse_untracked: bool,
+    exclude_dirs: [str],
+) -> StatusStatReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = open_repo_checked(path, require_dir, c_dirs)?
+    let (branch, head_oid_opt, detached, unborn) = read_head_info(repo)?
+    let head_short: str = match head_oid_opt { .Some(o) => o.short_hex(7), .None => "" }
+    let raw_status: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
+    let conflict_set = Set.new<str>()
+    for e in raw_status.view_of() {
+        if !(e.conflict is .None) {
+            conflict_set.insert(e.path.clone())
+        }
+    }
+    let status: StatusSummary = summarize_status_with_opts(raw_status, max_files, collapse_untracked, exclude_dirs)
+
+    let stats: Vec<StatusStatEntry> = []
+    let total_added: u64 = 0
+    let total_removed: u64 = 0
+    if !repo.bare && !status.clean {
+        let store = git.object.Store.open(repo)?
+        let ix = try {
+            git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail std.sys.IoError { kind, path: ep },
+            e => fail git.Error.Index { error: e },
+        }
+        let head_tree: Option<git.Oid> = match head_oid_opt {
+            .Some(hid) => .Some(store.peel_to_tree(hid)?),
+            .None => .None,
+        }
+        let staged_diffs = git.diff.diff_tree_to_index(mut store, head_tree, ix, git.diff.TreeDiffOptions.default())?
+        for fd in staged_diffs {
+            if conflict_set.contains(fd.path) { continue }
+            let old_data: Vec<u8> = match fd.old_oid {
+                .Some(oid) => if (fd.old_mode & 0xF000u32) == 0xE000u32 { [] } else { store.read_blob(oid)? },
+                .None => [],
+            }
+            let new_data: Vec<u8> = match fd.new_oid {
+                .Some(oid) => if (fd.new_mode & 0xF000u32) == 0xE000u32 { [] } else { store.read_blob(oid)? },
+                .None => [],
+            }
+            let bd = git.diff.diff_blobs(old_data.view_of(), new_data.view_of(), 3u64)
+            total_added += bd.stats.added
+            total_removed += bd.stats.deleted
+            stats.push(StatusStatEntry {
+                scope: "staged",
+                path: fd.path.clone(),
+                status: delta_kind_label(fd.kind),
+                binary: bd.is_binary,
+                added: bd.stats.added,
+                removed: bd.stats.deleted,
+            })
+        }
+        let wt_diffs = git.diff.diff_index_to_worktree(repo, ix, git.diff.TreeDiffOptions.default())?
+        for fd in wt_diffs {
+            if conflict_set.contains(fd.path) { continue }
+            let old_data: Vec<u8> = match fd.old_oid {
+                .Some(oid) => if (fd.old_mode & 0xF000u32) == 0xE000u32 { [] } else { store.read_blob(oid)? },
+                .None => [],
+            }
+            let new_data: Vec<u8> = if fd.kind is .Deleted || (fd.new_mode & 0xF000u32) == 0xE000u32 {
+                []
+            } else {
+                read_worktree_file_bytes(repo.root, fd.path)?
+            }
+            let bd = git.diff.diff_blobs(old_data.view_of(), new_data.view_of(), 3u64)
+            total_added += bd.stats.added
+            total_removed += bd.stats.deleted
+            stats.push(StatusStatEntry {
+                scope: "unstaged",
+                path: fd.path.clone(),
+                status: delta_kind_label(fd.kind),
+                binary: bd.is_binary,
+                added: bd.stats.added,
+                removed: bd.stats.deleted,
+            })
+        }
+    }
+    let files_changed = stats.len()
+    StatusStatReport {
+        root: repo_display_root(repo),
+        branch,
+        detached,
+        unborn,
+        head_short,
+        status,
+        files_changed,
+        total_added,
+        total_removed,
+        stats: move stats,
+    }
+}
+
+/// Formats `StatusStatReport` as compact `bgit status --stat` text.
+@cold
+pub fn format_status_stat_text(rep: StatusStatReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("repo: ")
+    out.push_str(rep.root)
+    out.push_str(" | head: ")
+    out.push_str(format_head_label(rep.branch, rep.detached, rep.unborn, rep.head_short))
+    out.push_byte('\n')
+    if rep.status.clean {
+        out.push_str("clean\n")
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    let no_dirs: Vec<UntrackedDirSummary> = []
+    if rep.status.conflicts > 0 {
+        push_status_section(mut out, "conflicts", rep.status.conflicts, rep.status.conflict_files.view_of(), no_dirs.view_of())
+    }
+    for entry in rep.stats {
+        out.push_str("  ")
+        out.push_str(entry.scope)
+        out.push_byte(' ')
+        out.push_str(entry.path)
+        if entry.binary {
+            out.push_str(" | Bin\n")
+        } else {
+            out.push_str(" | +")
+            out.push_u64(entry.added)
+            out.push_str(" -")
+            out.push_u64(entry.removed)
+            out.push_byte('\n')
+        }
+    }
+    if rep.status.untracked > 0 {
+        push_status_section(mut out, "untracked", rep.status.untracked, rep.status.untracked_files.view_of(), rep.status.untracked_dirs.view_of())
     }
     std.text.from_utf8_lossy(out.view_of())
 }

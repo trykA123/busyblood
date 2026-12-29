@@ -1,0 +1,252 @@
+/// Text, Mermaid, and compact JSON renderers for `bdeps` honoring `--lines` and `--max-bytes`.
+namespace bdeps
+
+pub fn format_summary_json(r: SummaryReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let count = r.top_hubs.len()
+    if budget.lines > 0 && budget.lines < count { count = budget.lines }
+    loop {
+        let w = bjson.PrettyJson.with_capacity(256 + count * 64, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(true)
+        w.key("format", false); w.str_val(r.format)
+        w.key("packages", false); w.u64_val(r.packages)
+        w.key("unique_names", false); w.u64_val(r.unique_names)
+        w.key("edges", false); w.u64_val(r.edges)
+        w.key("roots", false); w.u64_val(r.roots)
+        w.key("leaves", false); w.u64_val(r.leaves)
+        w.key("duplicate_names", false); w.u64_val(r.duplicate_names)
+        w.key("cyclic", false); w.bool_val(r.cyclic)
+        w.key("shown_hubs", false); w.u64_val(count)
+        w.key("truncated", false); w.bool_val(count < r.top_hubs.len())
+        w.key("top_hubs", false)
+        if count == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..count {
+                let h = r.top_hubs[i]
+                w.sep(i == 0)
+                w.begin_object()
+                w.key("id", true); w.str_val(h.id)
+                w.key("dependents", false); w.u64_val(h.dependents)
+                w.key("dependencies", false); w.u64_val(h.dependencies)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+        w.newline()
+        let out = w.into_str()
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes { return .Ok(move out) }
+        if count == 0 { return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)") }
+        count -= 1
+    }
+}
+
+pub fn format_summary_text(r: SummaryReport) -> str {
+    let out = std.text.with_capacity(256)
+    out.push("format: ${r.format} packages=${r.packages} unique=${r.unique_names} edges=${r.edges} roots=${r.roots} leaves=${r.leaves} dups=${r.duplicate_names} cyclic=${r.cyclic}\n")
+    for h in r.top_hubs {
+        out.push("  ${h.id}\tin=${h.dependents}\tout=${h.dependencies}\n")
+    }
+    out
+}
+
+pub fn format_why_json(r: WhyReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let count = r.path.len()
+    if budget.lines > 0 && budget.lines < count { count = budget.lines }
+    loop {
+        let w = bjson.PrettyJson.with_capacity(256 + count * 48, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(true)
+        w.key("format", false); w.str_val(r.format)
+        w.key("from", false); w.str_val(r.from)
+        w.key("to", false); w.str_val(r.to)
+        w.key("found", false); w.bool_val(r.found)
+        w.key("hops", false); w.u64_val(r.hops)
+        w.key("truncated", false); w.bool_val(count < r.path.len())
+        w.key("path", false)
+        if count == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..count {
+                w.sep(i == 0)
+                w.str_val(r.path[i])
+            }
+            w.end_array()
+        }
+        if r.mermaid is .Some(mm) {
+            w.key("mermaid", false); w.str_val(mm)
+        }
+        w.end_object()
+        w.newline()
+        let out = w.into_str()
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes { return .Ok(move out) }
+        if count == 0 { return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)") }
+        count -= 1
+    }
+}
+
+pub fn format_why_text(r: WhyReport) -> str {
+    if r.mermaid is .Some(mm) {
+        return mm.clone()
+    }
+    if !r.found {
+        return "no path from ${r.from} to ${r.to}\n"
+    }
+    "${std.text.join(r.path, " -> ")}\n"
+}
+
+pub fn format_impact_json(r: ImpactReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let count = r.affected.len()
+    if budget.lines > 0 && budget.lines < count { count = budget.lines }
+    loop {
+        let w = bjson.PrettyJson.with_capacity(256 + count * 64, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(true)
+        w.key("format", false); w.str_val(r.format)
+        w.key("target", false); w.str_val(r.target)
+        w.key("direct_dependents", false); w.u64_val(r.direct_dependents)
+        w.key("transitive_dependents", false); w.u64_val(r.transitive_dependents)
+        w.key("affected_count", false); w.u64_val(r.affected_count)
+        w.key("shown", false); w.u64_val(count)
+        w.key("truncated", false); w.bool_val(count < r.affected.len())
+        w.key("affected", false)
+        if count == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..count {
+                let a = r.affected[i]
+                w.sep(i == 0)
+                w.begin_object()
+                w.key("id", true); w.str_val(a.id)
+                w.key("name", false); w.str_val(a.name)
+                w.key("version", false); w.str_val(a.version)
+                w.key("distance", false); w.u64_val(a.distance)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        if r.mermaid is .Some(mm) {
+            w.key("mermaid", false); w.str_val(mm)
+        }
+        w.end_object()
+        w.newline()
+        let out = w.into_str()
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes { return .Ok(move out) }
+        if count == 0 { return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)") }
+        count -= 1
+    }
+}
+
+pub fn format_impact_text(r: ImpactReport) -> str {
+    if r.mermaid is .Some(mm) {
+        return mm.clone()
+    }
+    let out = std.text.with_capacity(192 + r.affected.len() * 48)
+    out.push("target: ${r.target} affected=${r.affected_count} direct=${r.direct_dependents} transitive=${r.transitive_dependents}\n")
+    for a in r.affected {
+        out.push("  d=${a.distance}\t${a.id}\n")
+    }
+    out
+}
+
+pub fn format_dups_json(r: DupsReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let count = r.groups.len()
+    if budget.lines > 0 && budget.lines < count { count = budget.lines }
+    loop {
+        let w = bjson.PrettyJson.with_capacity(192 + count * 64, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(true)
+        w.key("format", false); w.str_val(r.format)
+        w.key("duplicate_packages", false); w.u64_val(r.duplicate_packages)
+        w.key("shown", false); w.u64_val(count)
+        w.key("truncated", false); w.bool_val(count < r.groups.len())
+        w.key("duplicates", false)
+        if count == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..count {
+                let grp = r.groups[i]
+                w.sep(i == 0)
+                w.begin_object()
+                w.key("name", true); w.str_val(grp.name)
+                w.key("count", false); w.u64_val(grp.versions.len())
+                w.key("versions", false)
+                w.begin_array()
+                for j in 0..grp.versions.len() {
+                    w.sep(j == 0)
+                    w.str_val(grp.versions[j])
+                }
+                w.end_array()
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+        w.newline()
+        let out = w.into_str()
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes { return .Ok(move out) }
+        if count == 0 { return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)") }
+        count -= 1
+    }
+}
+
+pub fn format_dups_text(r: DupsReport) -> str {
+    let out = std.text.with_capacity(128 + r.groups.len() * 48)
+    out.push("duplicate_packages: ${r.duplicate_packages}\n")
+    for grp in r.groups {
+        out.push("  ${grp.name}: ${std.text.join(grp.versions, ", ")}\n")
+    }
+    out
+}
+
+pub fn format_cycles_json(r: CyclesReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let count = r.cycles.len()
+    if budget.lines > 0 && budget.lines < count { count = budget.lines }
+    loop {
+        let w = bjson.PrettyJson.with_capacity(192 + count * 64, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(true)
+        w.key("format", false); w.str_val(r.format)
+        w.key("cyclic", false); w.bool_val(r.cyclic)
+        w.key("cycle_count", false); w.u64_val(r.cycle_count)
+        w.key("shown", false); w.u64_val(count)
+        w.key("truncated", false); w.bool_val(count < r.cycles.len())
+        w.key("cycles", false)
+        if count == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..count {
+                let cyc = r.cycles[i]
+                w.sep(i == 0)
+                w.begin_array()
+                for j in 0..cyc.len() {
+                    w.sep(j == 0)
+                    w.str_val(cyc[j])
+                }
+                w.end_array()
+            }
+            w.end_array()
+        }
+        w.end_object()
+        w.newline()
+        let out = w.into_str()
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes { return .Ok(move out) }
+        if count == 0 { return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)") }
+        count -= 1
+    }
+}
+
+pub fn format_cycles_text(r: CyclesReport) -> str {
+    let out = std.text.with_capacity(128 + r.cycles.len() * 48)
+    out.push("cyclic: ${r.cyclic} cycles=${r.cycle_count}\n")
+    for cyc in r.cycles {
+        out.push("  ${std.text.join(cyc, " <-> ")}\n")
+    }
+    out
+}

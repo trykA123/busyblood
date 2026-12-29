@@ -309,12 +309,30 @@ priv fn push_info_json(mut out: std.bytes.Bytes, r: InfoRecord) {
     out.push_byte('}')
 }
 
-/// Formats `info` results as compact text or JSON.
-pub fn format_info_output(records: Vec<InfoRecord>, as_json: bool) -> str {
+/// Formats `info` results as compact text or JSON (with optional `truncated` field for single-object JSON).
+priv fn format_info_output_budget(records: Vec<InfoRecord>, as_json: bool, emit_truncated: bool, truncated: bool) -> str {
     let out = std.bytes.Bytes.new()
     if as_json {
-        if records.len() == 1 {
+        if records.len() == 1 && !emit_truncated && !truncated {
             push_info_json(mut out, records[0])
+        } else if records.len() == 1 {
+            out.push_str("{\"truncated\":")
+            out.push_str(if truncated { "true" } else { "false" })
+            out.push_str(",\"file\":")
+            std.json.push_str(mut out, records[0].file)
+            out.push_str(",\"version\":")
+            std.json.push_str(mut out, records[0].version)
+            out.push_str(",\"pages\":")
+            out.push_u64(records[0].pages)
+            out.push_str(",\"objects\":")
+            out.push_u64(records[0].objects)
+            out.push_str(",\"streams\":")
+            out.push_u64(records[0].streams)
+            out.push_str(",\"compressed_objects\":")
+            out.push_u64(records[0].compressed_objects)
+            out.push_str(",\"bytes\":")
+            out.push_u64(records[0].bytes)
+            out.push_byte('}')
         } else {
             out.push_byte('[')
             for i in 0..records.len() {
@@ -333,12 +351,21 @@ pub fn format_info_output(records: Vec<InfoRecord>, as_json: bool) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Formats `text` results as compact text (`--- page N ---` headers) or JSON.
-pub fn format_text_output(res: TextResult, as_json: bool) -> str {
+/// Formats `info` results as compact text or JSON.
+pub fn format_info_output(records: Vec<InfoRecord>, as_json: bool) -> str {
+    format_info_output_budget(records, as_json, false, false)
+}
+
+/// Formats `text` results as compact text (`--- page N ---` headers) or JSON (with optional `truncated`).
+priv fn format_text_output_budget(res: TextResult, as_json: bool, emit_truncated: bool, truncated: bool) -> str {
     let out = std.bytes.Bytes.new()
     if as_json {
         out.push_str("{\"file\":")
         std.json.push_str(mut out, res.file)
+        if emit_truncated || truncated {
+            out.push_str(",\"truncated\":")
+            out.push_str(if truncated { "true" } else { "false" })
+        }
         out.push_str(",\"pages\":[")
         for i in 0..res.pages.len() {
             if i > 0 { out.push_byte(',') }
@@ -362,6 +389,11 @@ pub fn format_text_output(res: TextResult, as_json: bool) -> str {
         }
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats `text` results as compact text (`--- page N ---` headers) or JSON.
+pub fn format_text_output(res: TextResult, as_json: bool) -> str {
+    format_text_output_budget(res, as_json, false, false)
 }
 
 /// Formats `grep` hits as `file:pN: snippet` lines or JSON array of `{file, page, matches}`.
@@ -395,12 +427,15 @@ pub fn format_grep_output(hits: Vec<GrepHit>, as_json: bool) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Formats `split` summary as compact text or JSON.
-pub fn format_split_output(input: str, output: str, pages: u64, bytes: u64, as_json: bool) -> str {
+/// Formats `split` summary as compact text or JSON, with optional `truncated` flag.
+priv fn format_split_output_budget(input: str, output: str, pages: u64, bytes: u64, as_json: bool, emit_truncated: bool) -> str {
     let out = std.bytes.Bytes.new()
     if as_json {
         out.push_str("{\"input\":")
         std.json.push_str(mut out, input)
+        if emit_truncated {
+            out.push_str(",\"truncated\":false")
+        }
         out.push_str(",\"output\":")
         std.json.push_str(mut out, output)
         out.push_str(",\"pages\":")
@@ -414,12 +449,20 @@ pub fn format_split_output(input: str, output: str, pages: u64, bytes: u64, as_j
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Formats `merge` summary as compact text or JSON.
-pub fn format_merge_output(output: str, inputs: u64, pages: u64, bytes: u64, as_json: bool) -> str {
+/// Formats `split` summary as compact text or JSON.
+pub fn format_split_output(input: str, output: str, pages: u64, bytes: u64, as_json: bool) -> str {
+    format_split_output_budget(input, output, pages, bytes, as_json, false)
+}
+
+/// Formats `merge` summary as compact text or JSON, with optional `truncated` flag.
+priv fn format_merge_output_budget(output: str, inputs: u64, pages: u64, bytes: u64, as_json: bool, emit_truncated: bool) -> str {
     let out = std.bytes.Bytes.new()
     if as_json {
         out.push_str("{\"output\":")
         std.json.push_str(mut out, output)
+        if emit_truncated {
+            out.push_str(",\"truncated\":false")
+        }
         out.push_str(",\"inputs\":")
         out.push_u64(inputs)
         out.push_str(",\"pages\":")
@@ -431,4 +474,9 @@ pub fn format_merge_output(output: str, inputs: u64, pages: u64, bytes: u64, as_
         out.push_str("wrote $output: $inputs files, $pages pages ($bytes bytes)\n")
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats `merge` summary as compact text or JSON.
+pub fn format_merge_output(output: str, inputs: u64, pages: u64, bytes: u64, as_json: bool) -> str {
+    format_merge_output_budget(output, inputs, pages, bytes, as_json, false)
 }

@@ -33,7 +33,7 @@ pub enum Command {
 pub fn help_text() -> str {
     "bgguf - Zero-copy GGUF model inspector and VRAM/KV-cache fit calculator\n\n"
         .concat("Usage:\n")
-        .concat("  bgguf [info] FILE [--vram GB] [--ctx TOKENS] [--kv-bits 16|8|4] [--strict] [--json]\n")
+        .concat("  bgguf [info|inspect] FILE [--vram GB] [--ctx TOKENS] [--kv-bits 16|8|4] [--strict] [--json]\n")
         .concat("  bgguf kv FILE [--filter PREFIX] [--max N] [--strict] [--json]\n")
         .concat("  bgguf tensors FILE [--filter SUBSTR] [--top N] [--strict] [--json]\n")
         .concat("  bgguf --help\n\n")
@@ -43,6 +43,10 @@ pub fn help_text() -> str {
         .concat("  --kv-bits 16     KV-cache precision per element: 16, 8, or 4\n")
         .concat("  --strict         Enforce strict ggml header, key, and contiguous tensor layout\n")
         .concat("  --json           Emit compact JSON output\n")
+        .concat("  --lines N        Cap output lines/items (`0` = unlimited)\n")
+        .concat("  --max-bytes N    Cap output bytes (`0` = unlimited)\n")
+        .concat("  --quiet          Suppress non-error informational notices\n")
+        .concat("  -V, --version    Print version information\n")
 }
 
 priv fn parse_vram(raw: str) -> f64 fails { Error } {
@@ -64,7 +68,7 @@ priv fn parse_kv_bits(raw: str) -> u64 fails { Error } {
 }
 
 /// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
-pub fn parse_args(args: Vec<str>) -> Command fails { Error } {
+priv fn parse_args_with_budget(args: Vec<str>) -> (Command, bcore.OutputBudget) fails { Error } {
     if args.is_empty() {
         fail .Usage { msg: "missing file or subcommand (run 'bgguf --help' for usage)" }
     }
@@ -72,10 +76,10 @@ pub fn parse_args(args: Vec<str>) -> Command fails { Error } {
     let sub: str = "info"
     if cur.peek() is .Some(first) {
         if first == "help" {
-            return .Help
+            return (.Help, bcore.OutputBudget.default())
         }
-        if first == "info" || first == "kv" || first == "tensors" {
-            sub = move first
+        if first == "info" || first == "inspect" || first == "kv" || first == "tensors" {
+            sub = if first == "inspect" { "info" } else { move first }
             cur.advance()
         }
     }
@@ -89,15 +93,18 @@ pub fn parse_args(args: Vec<str>) -> Command fails { Error } {
     let filter: Option<str> = .None
     let max_n: Option<u64> = .None
     let top_n: Option<u64> = .None
+    let budget = bcore.OutputBudget.default()
 
     while cur.next() is .Some(item) {
         match item {
             .Flag { name, inline } => {
                 if name == "--help" || name == "-h" {
                     bcore.reject_flag_value(name, inline) catch { e => fail .Usage { msg: e.msg } }
-                    return .Help
+                    return (.Help, bcore.OutputBudget.default())
                 } else if name == "--json" {
                     json = bcore.parse_bool_flag("--json", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if budget.parse_flag(mut cur, name, inline.clone()) catch { e => fail .Usage { msg: e.msg } } {
+                    ()
                 } else if name == "--strict" {
                     strict = bcore.parse_bool_flag("--strict", move inline) catch { e => fail .Usage { msg: e.msg } }
                 } else if name == "--vram" {
@@ -152,12 +159,18 @@ pub fn parse_args(args: Vec<str>) -> Command fails { Error } {
         fail .Usage { msg: "missing FILE argument for '$sub'" }
     }
     if sub == "info" {
-        .Info { file: move path, vram_gib, ctx_tokens, kv_bits, strict, json }
+        (.Info { file: move path, vram_gib, ctx_tokens, kv_bits, strict, json }, budget)
     } else if sub == "kv" {
-        .Kv { file: move path, filter: move filter, max_n, strict, json }
+        (.Kv { file: move path, filter: move filter, max_n, strict, json }, budget)
     } else {
-        .Tensors { file: move path, filter: move filter, top_n, strict, json }
+        (.Tensors { file: move path, filter: move filter, top_n, strict, json }, budget)
     }
+}
+
+/// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
+priv fn parse_args(args: Vec<str>) -> Command fails { Error } {
+    let (cmd, _) = parse_args_with_budget(args)?
+    cmd
 }
 
 priv fn push_opt_u64(mut out: str, label: str, val: Option<u64>) {
@@ -259,11 +272,40 @@ pub fn format_tensors_text(r: TensorsReport) -> str {
     out
 }
 
-priv fn execute(cmd: Command) -> str needs { std.sys.Fs } fails { Error } {
+priv struct CliErr {
+    priv code: str,
+    priv msg: str,
+    priv path: Option<str>,
+    priv rc: u8,
+}
+
+priv fn inject_truncated_json(raw: str, emit_truncated: bool, truncated: bool) -> str {
+    if !emit_truncated && !truncated {
+        return "$raw\n"
+    }
+    if raw.starts_with("{") {
+        let tval = if truncated { "true" } else { "false" }
+        let rest = raw[1..raw.len()]
+        if rest == "}" {
+            return "{\"truncated\":$tval}\n"
+        }
+        return "{\"truncated\":$tval,$rest\n"
+    }
+    "$raw\n"
+}
+
+priv fn execute(cmd: Command, budget: bcore.OutputBudget) -> str needs { std.sys.Fs } fails { CliErr } {
+    let budget_active = budget.lines > 0 || budget.max_bytes > 0
     match cmd {
         .Help => help_text(),
         .Info { file, vram_gib, ctx_tokens, kv_bits, strict, json } => {
-            let (rmap, file_size, bytes_read, info) = open_gguf_mapped(file, strict)?
+            let (rmap, file_size, bytes_read, info) = open_gguf_mapped_io(file, strict, INITIAL_PREFIX_BYTES, MAX_PREFIX_BYTES) catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let p = if ep.is_empty() { file.clone() } else { ep.clone() }
+                    fail CliErr { code: bcore.io_error_code(kind), msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, file), path: .Some(p), rc: 1u8 }
+                },
+                e => fail CliErr { code: "parse_error", msg: e.message(), path: .Some(file.clone()), rc: 1u8 },
+            }
             defer bcore.close_read_map_quiet(move rmap)
             let report = analyze_info(
                 file,
@@ -277,13 +319,36 @@ priv fn execute(cmd: Command) -> str needs { std.sys.Fs } fails { Error } {
                 kv_bits,
             )
             if json {
-                "${std.json.encode(report)}\n"
+                let trunc = false
+                if budget.lines > 0 && report.quant_breakdown.len() > budget.lines {
+                    report.quant_breakdown.truncate(budget.lines)
+                    trunc = true
+                }
+                loop {
+                    let out = inject_truncated_json(std.json.encode(report), budget_active || trunc, trunc)
+                    if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+                        return out
+                    }
+                    if report.quant_breakdown.is_empty() {
+                        fail CliErr { code: "io_limit", msg: "JSON output exceeds --max-bytes (${budget.max_bytes} bytes)", path: .Some(file.clone()), rc: 2u8 }
+                    }
+                    report.quant_breakdown.truncate(report.quant_breakdown.len() - 1)
+                    trunc = true
+                }
+                ""
             } else {
-                format_info_text(report)
+                let (out, _) = budget.apply_text(format_info_text(report))
+                out
             }
         },
         .Kv { file, filter, max_n, strict, json } => {
-            let (rmap, _file_size, bytes_read, info) = open_gguf_mapped(file, strict)?
+            let (rmap, _file_size, bytes_read, info) = open_gguf_mapped_io(file, strict, INITIAL_PREFIX_BYTES, MAX_PREFIX_BYTES) catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let p = if ep.is_empty() { file.clone() } else { ep.clone() }
+                    fail CliErr { code: bcore.io_error_code(kind), msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, file), path: .Some(p), rc: 1u8 }
+                },
+                e => fail CliErr { code: "parse_error", msg: e.message(), path: .Some(file.clone()), rc: 1u8 },
+            }
             defer bcore.close_read_map_quiet(move rmap)
             let report = collect_kvs(
                 file,
@@ -294,13 +359,38 @@ priv fn execute(cmd: Command) -> str needs { std.sys.Fs } fails { Error } {
                 json,
             )
             if json {
-                "${std.json.encode(report)}\n"
+                let trunc = report.shown < report.matched
+                if budget.lines > 0 && report.entries.len() > budget.lines {
+                    report.entries.truncate(budget.lines)
+                    report.shown = report.entries.len()
+                    trunc = true
+                }
+                loop {
+                    let out = inject_truncated_json(std.json.encode(report), budget_active || max_n.is_some() || trunc, trunc)
+                    if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+                        return out
+                    }
+                    if report.entries.is_empty() {
+                        fail CliErr { code: "io_limit", msg: "JSON output exceeds --max-bytes (${budget.max_bytes} bytes)", path: .Some(file.clone()), rc: 2u8 }
+                    }
+                    report.entries.truncate(report.entries.len() - 1)
+                    report.shown = report.entries.len()
+                    trunc = true
+                }
+                ""
             } else {
-                format_kv_text(report)
+                let (out, _) = budget.apply_text(format_kv_text(report))
+                out
             }
         },
         .Tensors { file, filter, top_n, strict, json } => {
-            let (rmap, _file_size, bytes_read, info) = open_gguf_mapped(file, strict)?
+            let (rmap, _file_size, bytes_read, info) = open_gguf_mapped_io(file, strict, INITIAL_PREFIX_BYTES, MAX_PREFIX_BYTES) catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let p = if ep.is_empty() { file.clone() } else { ep.clone() }
+                    fail CliErr { code: bcore.io_error_code(kind), msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, file), path: .Some(p), rc: 1u8 }
+                },
+                e => fail CliErr { code: "parse_error", msg: e.message(), path: .Some(file.clone()), rc: 1u8 },
+            }
             defer bcore.close_read_map_quiet(move rmap)
             let report = collect_tensors(
                 file,
@@ -310,29 +400,62 @@ priv fn execute(cmd: Command) -> str needs { std.sys.Fs } fails { Error } {
                 top_n,
             )
             if json {
-                "${std.json.encode(report)}\n"
+                let trunc = report.shown < report.matched
+                if budget.lines > 0 && report.tensors.len() > budget.lines {
+                    report.tensors.truncate(budget.lines)
+                    report.shown = report.tensors.len()
+                    trunc = true
+                }
+                loop {
+                    let out = inject_truncated_json(std.json.encode(report), budget_active || top_n.is_some() || trunc, trunc)
+                    if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+                        return out
+                    }
+                    if report.tensors.is_empty() {
+                        fail CliErr { code: "io_limit", msg: "JSON output exceeds --max-bytes (${budget.max_bytes} bytes)", path: .Some(file.clone()), rc: 2u8 }
+                    }
+                    report.tensors.truncate(report.tensors.len() - 1)
+                    report.shown = report.tensors.len()
+                    trunc = true
+                }
+                ""
             } else {
-                format_tensors_text(report)
+                let (out, _) = budget.apply_text(format_tensors_text(report))
+                out
             }
         },
     }
 }
 
+priv fn cmd_json_mode(cmd: Command) -> bool {
+    match cmd {
+        .Help => false,
+        .Info { json, .. } => json,
+        .Kv { json, .. } => json,
+        .Tensors { json, .. } => json,
+    }
+}
+
 /// Runs `bgguf` against parsed `args`, returning the process exit code.
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let cmd = parse_args(args) catch {
-        e => {
-            std.sys.Stdio.eprintln("bgguf: ${e.message()}")
-            return 2
-        }
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bgguf", json_hint, "usage_error", e.msg, .None, 2u8),
     }
-    let output = execute(cmd) catch {
-        e => {
-            std.sys.Stdio.eprintln("bgguf: ${e.message()}")
-            return 1
-        }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bgguf", bcore.format_version_output("bgguf", bcore.TOOLKIT_VERSION, vjson))
     }
-    bstdio.write_stdout("bgguf", output)
+
+    let (cmd, budget) = parse_args_with_budget(args) catch {
+        e => return bio.emit_cli_error("bgguf", json_hint, "usage_error", e.message(), .None, 2u8),
+    }
+    let json_mode = cmd_json_mode(cmd)
+    let output = execute(cmd, budget) catch {
+        CliErr { code, msg, path, rc } => {
+            return bio.emit_cli_error("bgguf", json_mode, code, msg, path, rc)
+        },
+    }
+    bio.write_stdout("bgguf", output)
 }
 
 pub fn main() -> u8 {

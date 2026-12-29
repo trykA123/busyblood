@@ -148,12 +148,15 @@ pub struct AuditOpts {
     pub max_total_bytes: u64 = 1_073_741_824,
 }
 
-/// Operational and usage errors (always exit code 2).
+/// Operational and usage errors (always exit code 2, except EntryNotFound -> 1).
 @derive(Eq)
 pub enum Error {
     Usage { msg: str }
     Io { msg: str }
+    IoTyped { code: str, msg: str, path: str }
     Malformed { msg: str }
+    EntryNotFound { msg: str }
+    Limit { msg: str }
 }
 
 /// Returns a human-readable diagnostic string for `Error`.
@@ -161,8 +164,133 @@ pub fn Error.message(e: Error) -> str {
     match e {
         .Usage { msg } => msg.clone(),
         .Io { msg } => msg.clone(),
+        .IoTyped { msg, .. } => msg.clone(),
         .Malformed { msg } => msg.clone(),
+        .EntryNotFound { msg } => msg.clone(),
+        .Limit { msg } => msg.clone(),
     }
+}
+
+/// Maps `Error` into `(exit_code, cli_code, message, path_opt)` for unified `--json` errors.
+@cold
+pub fn Error.cli_parts(e: Error, fallback_path: Option<str>) -> (u8, str, str, Option<str>) {
+    match e {
+        .Usage { msg } => (2u8, "usage_error", msg.clone(), fallback_path.clone()),
+        .Io { msg } => (2u8, "io_error", msg.clone(), fallback_path.clone()),
+        .IoTyped { code, msg, path } => (2u8, code.clone(), msg.clone(), if path.is_empty() { fallback_path.clone() } else { .Some(path.clone()) }),
+        .Malformed { msg } => (2u8, "malformed_input", msg.clone(), fallback_path.clone()),
+        .EntryNotFound { msg } => (1u8, "entry_not_found", msg.clone(), fallback_path.clone()),
+        .Limit { msg } => (2u8, "io_limit", msg.clone(), fallback_path.clone()),
+    }
+}
+
+/// Structured result of `barc cat`.
+pub struct CatReport {
+    pub archive: str,
+    pub entry: str,
+    pub size: u64,
+    pub shown_bytes: u64,
+    pub truncated: bool,
+    pub binary: bool,
+    pub data: Vec<u8>,
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    b >= 0x80u8 && b <= 0xbfu8
+}
+
+priv fn is_valid_utf8_incomplete_prefix(tail: [u8]) -> bool {
+    let n = tail.len
+    if n == 1 {
+        let b0 = tail[0]
+        return b0 >= 0xc2u8 && b0 <= 0xf4u8
+    }
+    if n == 2 {
+        let b0 = tail[0]
+        let b1 = tail[1]
+        if b0 == 0xe0u8 { return b1 >= 0xa0u8 && b1 <= 0xbfu8 }
+        if (b0 >= 0xe1u8 && b0 <= 0xecu8) || (b0 >= 0xeeu8 && b0 <= 0xefu8) { return is_utf8_cont(b1) }
+        if b0 == 0xedu8 { return b1 >= 0x80u8 && b1 <= 0x9fu8 }
+        if b0 == 0xf0u8 { return b1 >= 0x90u8 && b1 <= 0xbfu8 }
+        if b0 >= 0xf1u8 && b0 <= 0xf3u8 { return is_utf8_cont(b1) }
+        if b0 == 0xf4u8 { return b1 >= 0x80u8 && b1 <= 0x8fu8 }
+        return false
+    }
+    if n == 3 {
+        let b0 = tail[0]
+        let b1 = tail[1]
+        let b2 = tail[2]
+        if !is_utf8_cont(b2) { return false }
+        if b0 == 0xf0u8 { return b1 >= 0x90u8 && b1 <= 0xbfu8 }
+        if b0 >= 0xf1u8 && b0 <= 0xf3u8 { return is_utf8_cont(b1) }
+        if b0 == 0xf4u8 { return b1 >= 0x80u8 && b1 <= 0x8fu8 }
+        return false
+    }
+    false
+}
+
+/// Returns `true` when `raw` contains NUL bytes or invalid UTF-8.
+@cold
+pub fn cat_bytes_are_binary(raw: [u8]) -> bool {
+    let probe = std.num.min(raw.len, 8192)
+    if std.bytes.find_byte(raw, 0, probe, 0u8) < probe {
+        return true
+    }
+    match (try std.text.from_utf8_slice(raw)) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+/// Classifies `data` as binary or UTF-8 text; when `truncated` is true and a byte cap cut inside a
+/// multi-byte UTF-8 sequence, backs off 1..3 incomplete trailing bytes to a valid UTF-8 boundary.
+@cold
+pub fn trim_cat_utf8_and_classify(mut data: Vec<u8>, truncated: bool) -> bool {
+    let raw = data.view_of()
+    let probe = std.num.min(raw.len, 8192)
+    if std.bytes.find_byte(raw, 0, probe, 0u8) < probe {
+        return true
+    }
+    if (try std.text.from_utf8_slice(raw)).is_ok() {
+        return false
+    }
+    if truncated {
+        let n = raw.len
+        let max_drop = std.num.min(n, 3)
+        for drop in 1..=max_drop {
+            let cut = n - drop
+            if is_valid_utf8_incomplete_prefix(raw[cut..n]) {
+                if (try std.text.from_utf8_slice(raw[0..cut])).is_ok() {
+                    data.truncate(cut)
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Formats `CatReport` as compact JSON (`encoding: "base64"` when `binary` is true).
+@cold
+pub fn format_cat_json(r: CatReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(r.data.len() + 256)
+    out.push_byte('{')
+    j_kv_bool(mut out, "ok", true, true)
+    j_kv_str(mut out, "archive", r.archive, false)
+    j_kv_str(mut out, "entry", r.entry, false)
+    j_kv_u64(mut out, "size", r.size, false)
+    j_kv_u64(mut out, "shown_bytes", r.shown_bytes, false)
+    j_kv_bool(mut out, "truncated", r.truncated, false)
+    j_kv_bool(mut out, "binary", r.binary, false)
+    if r.binary {
+        j_kv_str(mut out, "encoding", "base64", false)
+        j_kv_str(mut out, "content", std.enc.base64_str(r.data.view_of(), .Standard), false)
+    } else {
+        j_key(mut out, "content", false)
+        bjson.push_json_bytes_lossy(mut out, r.data.view_of())
+    }
+    out.push_str("}\n")
+    out.into_str_lossy()
 }
 
 /// Hard cap on distinct extensions tracked before folding into `(other)`.

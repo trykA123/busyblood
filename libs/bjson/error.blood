@@ -45,3 +45,65 @@ pub fn encode_error(message: str) -> str {
 pub fn encode_error_at(message: str, line: Option<u32>, col: Option<u32>) -> str {
     ErrorJson.encode(ErrorJson.with_location(message, line, col))
 }
+
+/// Unified CLI JSON error payload (`{"ok":false,"code":"...","message":"...","path":...|null}`).
+@derive(Eq, Show)
+pub struct CliErrorJson {
+    pub code: str,
+    pub message: str,
+    pub path: Option<str>,
+    pub line: Option<u32>,
+    pub col: Option<u32>,
+    pub legacy_error_field: bool = false,
+}
+
+/// Constructs a `CliErrorJson` with no location coordinates and no legacy `"error"` field.
+@cold
+pub fn CliErrorJson.new(code: str, message: str, path: Option<str>) -> CliErrorJson {
+    CliErrorJson {
+        code: code.clone(),
+        message: message.clone(),
+        path: path.clone(),
+        line: .None,
+        col: .None,
+        legacy_error_field: false,
+    }
+}
+
+/// Encodes `e` as one compact JSON line terminated by `\n`.
+@cold
+pub fn CliErrorJson.encode(e: CliErrorJson) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("code", e.code)
+    w.field_str("message", e.message)
+    match e.path {
+        .Some(p) => w.field_str("path", p),
+        .None => w.field_null("path"),
+    }
+    if e.legacy_error_field {
+        w.field_str("error", e.message)
+    }
+    if e.line is .Some(ln) {
+        w.field_u64("line", ln.to_u64())
+    }
+    if e.col is .Some(c) {
+        w.field_u64("col", c.to_u64())
+    }
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Encodes a standard CLI JSON error line `{"ok":false,"code":"...","message":"...","path":...|null}\n`.
+@cold
+pub fn encode_cli_error(code: str, message: str, path: Option<str>) -> str {
+    CliErrorJson.encode(CliErrorJson.new(code, message, path))
+}
+
+/// Encodes a full `CliErrorJson` payload (with optional `line`, `col`, and legacy `"error"` field).
+@cold
+pub fn encode_cli_error_full(e: CliErrorJson) -> str {
+    CliErrorJson.encode(e)
+}

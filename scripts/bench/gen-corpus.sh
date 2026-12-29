@@ -695,7 +695,7 @@ if [ "$FORCE" = "1" ] || [ ! -d "$GIT_REPO/.git" ]; then
   mkdir -p "$GIT_REPO"
   git -C "$GIT_REPO" init -b main >/dev/null
   git -C "$GIT_REPO" config user.name "bench"
-  git -C "$GIT_REPO" config user.email "bench@example.com"
+  git -C "$GIT_REPO" config user.email "bench@localhost"
   i=0
   while [ "$i" -lt 1000 ]; do
     d="$GIT_REPO/dir_$((i % 20))"

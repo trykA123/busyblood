@@ -244,3 +244,89 @@ test "renders pie and class diagrams, handles unclosed EOF fence, CRLF, 0-block 
         assert run_cli(["check", "--", "--help"]) == 1
     }
 }
+
+test "bmermaid M3 CLI contract: --version, --deterministic across subcommands, --lines, --max-bytes, CliErrorJson" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/tmp/dir")?
+        std.sys.Fs.make_dir_all("/tmp/out")?
+        std.sys.Fs.make_dir_all("/tmp/svgs")?
+        std.sys.write_text("/tmp/dir/flow.mmd", "flowchart LR\n  A --> B\n")?
+        std.sys.write_text("/tmp/dir/book.md", "```mermaid\nflowchart TD\n  A --> B\n```\n\n```mermaid\nflowchart LR\n  C --> D\n```\n")?
+
+        assert run_cli(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("bmermaid ${bcore.TOOLKIT_VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["-V", "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("name")?.as_str()? == "bmermaid"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["--version=bad", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "usage_error"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // render --deterministic omits output path (null)
+        assert run_cli(["render", "/tmp/dir/flow.mmd", "-o", "/tmp/out/flow.svg", "--deterministic", "--json"]) == 0
+        let rcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert rcur.field("output")?.kind()? is .Null
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // check --deterministic emits basename only
+        assert run_cli(["check", "/tmp/dir/flow.mmd", "--deterministic", "--json"]) == 0
+        let ccur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert ccur.field("input")?.as_str()? == "flow.mmd"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // extract-md --deterministic strips dir prefixes from file and diagram outputs
+        assert run_cli(["extract-md", "/tmp/dir/book.md", "--out-dir", "/tmp/svgs", "--deterministic", "--lines", "1", "--json"]) == 0
+        let excur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert excur.field("file")?.as_str()? == "book.md"
+        assert excur.field("truncated")?.as_bool()? == true
+        assert excur.field("diagrams")?.index(0)?.field("output")?.as_str()? == "diagram-01.svg"
+        assert (try excur.field("diagrams")?.index(1)).is_err()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // missing file emits CliErrorJson with legacy error field
+        assert run_cli(["check", "/missing.mmd", "--json"]) == 1
+        let ecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert ecur.field("code")?.as_str()? == "io_not_found"
+        assert ecur.field("path")?.as_str()? == "/missing.mmd"
+        assert !ecur.field("error")?.as_str()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --max-bytes too small fails closed with io_limit
+        assert run_cli(["check", "/tmp/dir/flow.mmd", "--max-bytes", "8", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Astra R1 regression: --deterministic sanitizes missing-file, write-failure, and mixed-batch JSON
+        assert run_cli(["check", "/tmp/secret_dir/missing.mmd", "--deterministic", "--json"]) == 1
+        let em1 = std.sys.Stdio.Capture.stdout_text()?
+        assert !em1.contains("secret_dir") && std.json.Cursor.new(em1).field("path")?.as_str()? == "missing.mmd"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["render", "/tmp/dir/flow.mmd", "-o", "/tmp/secret_dir/no_parent/out.svg", "--deterministic", "--json"]) == 1
+        let em2 = std.sys.Stdio.Capture.stdout_text()?
+        assert !em2.contains("secret_dir") && !em2.contains("no_parent")
+        assert std.json.Cursor.new(em2).field("path")?.as_str()? == "out.svg"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // extract-md write failure (out-dir is an existing file, not a directory) under --deterministic
+        std.sys.write_text("/tmp/dir/not_a_dir", "x")?
+        assert run_cli(["extract-md", "/tmp/dir/book.md", "--out-dir", "/tmp/dir/not_a_dir", "--deterministic", "--json"]) == 1
+        let em3 = std.sys.Stdio.Capture.stdout_text()?
+        assert !em3.contains("/tmp/dir")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // mixed-success extract-md batch under --deterministic
+        std.sys.write_text("/tmp/dir/mixed.md", "```mermaid\nflowchart LR\n  A --> B\n```\n\n```mermaid\nnot_a_valid_diagram\n```\n")?
+        assert run_cli(["extract-md", "/tmp/dir/mixed.md", "--out-dir", "/tmp/svgs", "--deterministic", "--json"]) == 1
+        let em4 = std.sys.Stdio.Capture.stdout_text()?
+        assert !em4.contains("/tmp/dir") && !em4.contains("/tmp/svgs")
+        let mixc = std.json.Cursor.new(em4)
+        assert mixc.field("ok")?.as_u64()? == 1 && mixc.field("failed")?.as_u64()? == 1
+        assert mixc.field("diagrams")?.index(0)?.field("output")?.as_str()? == "diagram-01.svg"
+    }
+}

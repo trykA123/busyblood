@@ -680,3 +680,200 @@ pub fn audit_zip(
     st.total_compressed_bytes = .Some(sum_comp)
     st.finish()
 }
+
+/// Extracts one matching regular entry from a ZIP archive up to `max_bytes`, enforcing Zip-Slip and ratio-bomb protection.
+@cold
+pub fn cat_zip(
+    src: RangeSource,
+    target_norm: str,
+    max_bytes: u64,
+) -> CatReport needs { std.sys.Fs } fails { Error } {
+    let dir = locate_zip_dir(src)?
+    let cd = std.bytes.Bytes.with_capacity(dir.cd_size)
+    if dir.cd_size > 0 {
+        let cg = range_read(src, dir.cd_offset, dir.cd_size, mut cd)?
+        if cg != dir.cd_size {
+            fail .Malformed { msg: "truncated ZIP central directory" }
+        }
+    }
+    let cb = cd.view_of()
+    let p: u64 = 0
+    for _ in 0..dir.count {
+        if dir.cd_size - p < 46 || std.bytes.load_u32_le(cb, p) != ZIP_SIG_CENTRAL {
+            fail .Malformed { msg: "invalid ZIP central directory header" }
+        }
+        let made = std.bytes.load_u16_le(cb, p + 4)
+        let method_code = std.bytes.load_u16_le(cb, p + 10)
+        let crc32 = std.bytes.load_u32_le(cb, p + 16)
+        let comp = std.bytes.load_u32_le(cb, p + 20).to_u64()
+        let uncomp = std.bytes.load_u32_le(cb, p + 24).to_u64()
+        let nlen = std.bytes.load_u16_le(cb, p + 28).to_u64()
+        let elen = std.bytes.load_u16_le(cb, p + 30).to_u64()
+        let clen = std.bytes.load_u16_le(cb, p + 32).to_u64()
+        let disk_start = std.bytes.load_u16_le(cb, p + 34)
+        let ext_attrs = std.bytes.load_u32_le(cb, p + 38)
+        let local_off = std.bytes.load_u32_le(cb, p + 42).to_u64()
+        let step = 46 + nlen + elen + clen
+        if step > dir.cd_size - p {
+            fail .Malformed { msg: "truncated ZIP central directory entry" }
+        }
+        let name_bytes = cb[p + 46..p + 46 + nlen]
+        let extra_bytes = cb[p + 46 + nlen..p + 46 + nlen + elen]
+        let z64_ok = parse_zip64_extra(extra_bytes, mut uncomp, mut comp, mut local_off, disk_start)
+        if !z64_ok {
+            fail .Malformed { msg: "unresolved ZIP64 sentinel without valid ZIP64 extra field" }
+        }
+
+        let (norm, _) = normalize_member_path(name_bytes)
+        if norm == target_norm {
+            check_cat_member_security(name_bytes)?
+            let kind = classify_zip_kind(name_bytes, made, ext_attrs)
+            if !(kind is .File) {
+                fail .Malformed { msg: "entry '$target_norm' is not a regular file" }
+            }
+            if uncomp >= 16_384 && (comp == 0 || uncomp.to_f64() / comp.to_f64() > 100.0) {
+                fail .Malformed { msg: "ZIP entry '$target_norm' exceeds 100.00x compression ratio limit" }
+            }
+            if local_off > dir.cd_offset || dir.cd_offset - local_off < 30 {
+                fail .Malformed { msg: "ZIP local header out of bounds" }
+            }
+            let lh = std.bytes.Bytes.with_capacity(30)
+            if range_read(src, local_off, 30, mut lh)? != 30 {
+                fail .Malformed { msg: "truncated ZIP local header" }
+            }
+            let lb = lh.view_of()
+            if std.bytes.load_u32_le(lb, 0) != ZIP_SIG_LOCAL {
+                fail .Malformed { msg: "invalid ZIP local header signature" }
+            }
+            let l_nlen = std.bytes.load_u16_le(lb, 26).to_u64()
+            let l_elen = std.bytes.load_u16_le(lb, 28).to_u64()
+            let avail = dir.cd_offset - local_off - 30
+            if l_nlen > avail || l_elen > avail - l_nlen {
+                fail .Malformed { msg: "ZIP local header extends past central directory" }
+            }
+            let pay_off = local_off + 30 + l_nlen + l_elen
+            if comp > dir.cd_offset - pay_off {
+                fail .Malformed { msg: "ZIP entry payload overlaps central directory" }
+            }
+
+            let truncated = uncomp > max_bytes
+            let want_out = if truncated { max_bytes } else { uncomp }
+            let init_cap = if want_out > 1_048_576 { 1_048_576 } else { want_out }
+            let data: Vec<u8> = Vec.with_capacity<u8>(init_cap)
+
+            match parse_zip_method(method_code) {
+                .Some(.Stored) => {
+                    if comp != uncomp {
+                        fail .Malformed { msg: "stored ZIP entry compressed size differs from uncompressed size" }
+                    }
+                    let rem = want_out
+                    let off = pay_off
+                    let buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+                    while rem > 0 {
+                        let take = if rem < STREAM_CHUNK { rem } else { STREAM_CHUNK }
+                        buf.clear()
+                        let got = range_read(src, off, take, mut buf)?
+                        if got == 0 {
+                            fail .Malformed { msg: "unexpected EOF reading stored ZIP entry" }
+                        }
+                        data.push_bytes(buf.view_of())
+                        off += got
+                        rem -= got
+                    }
+                },
+                .Some(.Deflated) => {
+                    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+                    let gz_hdr: [u8; 10] = [0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xffu8]
+                    let tmp_out: Vec<u8> = Vec.with_capacity<u8>(STREAM_CHUNK)
+                    let _ = dec.push_bounded(gz_hdr, STREAM_CHUNK, mut tmp_out) catch {
+                        _ => fail .Malformed { msg: "corrupt deflate stream header" },
+                    }
+                    let in_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+                    let rem_comp = comp
+                    let off = pay_off
+                    let total_decomp: u64 = 0
+                    while rem_comp > 0 && data.len() < want_out {
+                        let take = if rem_comp < STREAM_CHUNK { rem_comp } else { STREAM_CHUNK }
+                        in_buf.clear()
+                        let got = range_read(src, off, take, mut in_buf)?
+                        if got == 0 {
+                            fail .Malformed { msg: "unexpected EOF reading deflated ZIP entry" }
+                        }
+                        off += got
+                        rem_comp -= got
+
+                        tmp_out.clear()
+                        let (_, m0) = dec.push_bounded(in_buf.view_of(), STREAM_CHUNK, mut tmp_out) catch {
+                            _ => fail .Malformed { msg: "corrupt deflated ZIP entry" },
+                        }
+                        if m0 > 0 {
+                            total_decomp = sat_add(total_decomp, m0)
+                            if total_decomp >= 1_048_576 && comp > 0 && total_decomp.to_f64() / comp.to_f64() > 100.0 {
+                                fail .Malformed { msg: "ZIP entry '$target_norm' exceeds 100.00x compression ratio limit" }
+                            }
+                            let space = want_out - data.len()
+                            let cp = if m0 < space { m0 } else { space }
+                            data.push_bytes(tmp_out[0..cp])
+                        }
+                        while data.len() < want_out {
+                            tmp_out.clear()
+                            let (_, m) = dec.push_bounded(b"", STREAM_CHUNK, mut tmp_out) catch {
+                                _ => fail .Malformed { msg: "corrupt deflated ZIP entry" },
+                            }
+                            if m == 0 { break }
+                            total_decomp = sat_add(total_decomp, m)
+                            if total_decomp >= 1_048_576 && comp > 0 && total_decomp.to_f64() / comp.to_f64() > 100.0 {
+                                fail .Malformed { msg: "ZIP entry '$target_norm' exceeds 100.00x compression ratio limit" }
+                            }
+                            let space = want_out - data.len()
+                            let cp = if m < space { m } else { space }
+                            data.push_bytes(tmp_out[0..cp])
+                        }
+                    }
+                    if !truncated {
+                        let trl = std.bytes.Bytes.with_capacity(8)
+                        trl.push_u32_le(crc32)
+                        trl.push_u32_le((uncomp & 0xffff_ffffu64).to_u32())
+                        tmp_out.clear()
+                        let (_, mf) = dec.push_bounded(trl.view_of(), STREAM_CHUNK, mut tmp_out) catch {
+                            _ => fail .Malformed { msg: "ZIP entry CRC32/size mismatch" },
+                        }
+                        if mf > 0 && data.len() < want_out {
+                            let space = want_out - data.len()
+                            let cp = if mf < space { mf } else { space }
+                            data.push_bytes(tmp_out[0..cp])
+                        }
+                        while !dec.is_finished() {
+                            tmp_out.clear()
+                            let m2 = dec.finish_bounded(STREAM_CHUNK, mut tmp_out) catch {
+                                _ => fail .Malformed { msg: "ZIP entry CRC32/size mismatch" },
+                            }
+                            if m2 > 0 && data.len() < want_out {
+                                let space = want_out - data.len()
+                                let cp = if m2 < space { m2 } else { space }
+                                data.push_bytes(tmp_out[0..cp])
+                            } else if m2 == 0 {
+                                break
+                            }
+                        }
+                    }
+                },
+                .None => fail .Malformed { msg: "unsupported ZIP compression method $method_code" },
+            }
+
+            let binary = trim_cat_utf8_and_classify(mut data, truncated)
+            let shown = data.len()
+            return CatReport {
+                archive: src.path.clone(),
+                entry: target_norm.clone(),
+                size: uncomp,
+                shown_bytes: shown,
+                truncated,
+                binary,
+                data: move data,
+            }
+        }
+        p += step
+    }
+    fail .EntryNotFound { msg: "entry not found in archive: $target_norm" }
+}

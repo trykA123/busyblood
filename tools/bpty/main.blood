@@ -1,0 +1,256 @@
+/// CLI entry point for `bpty`: headless PTY + VT500 interactive command runner.
+namespace bpty
+
+priv struct CliConfig {
+    priv help: bool,
+    priv run_cfg: Option<RunConfig>,
+    priv as_json: bool,
+    priv budget: bcore.OutputBudget,
+}
+
+@cold
+priv fn help_text() -> str {
+    "bpty - headless PTY + VT500 interactive command runner with hard timeouts\n\n"
+        .concat("USAGE:\n")
+        .concat("  bpty run [OPTIONS] -- <PROG> [ARGS...]\n")
+        .concat("  bpty run [OPTIONS] --cmd <PROG> [--arg <ARG>]...\n\n")
+        .concat("OPTIONS:\n")
+        .concat("  --timeout MS       Timeout in ms (default: 5000, range: 1..60000)\n")
+        .concat("  --cols N           Terminal columns (default: 80, range: 1..512)\n")
+        .concat("  --rows N           Terminal rows (default: 24, range: 1..256)\n")
+        .concat("  --cwd DIR          Working directory for child process\n")
+        .concat("  --send SEQ         Send input sequence (repeatable; supports \\n \\r \\t \\e \\xHH)\n")
+        .concat("  --wait SUBSTR      Stop cleanly once rendered screen contains SUBSTR\n")
+        .concat("  --propagate-exit   Propagate child process exit code instead of 0\n")
+        .concat("  --cmd PROG         Explicit executable path/name (alternative to -- <PROG>)\n")
+        .concat("  --arg ARG          Argument for --cmd (repeatable)\n")
+        .concat("  --json             Emit compact JSON output\n")
+        .concat("  --lines N          Cap output lines (0 = unlimited)\n")
+        .concat("  --max-bytes N      Cap output bytes (0 = unlimited)\n")
+        .concat("  --quiet            Suppress non-error notices\n")
+        .concat("  -V, --version      Print version information\n")
+        .concat("  -h, --help         Show this help message\n")
+}
+
+priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
+    if args.is_empty() {
+        fail bcore.FlagError { msg: "missing subcommand (expected 'run')" }
+    }
+    let cur = bcore.ArgCursor.new(args)
+    let sub_seen = false
+    let cols: u64 = DEFAULT_COLS
+    let rows: u64 = DEFAULT_ROWS
+    let timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+    let cwd = ""
+    let sends: Vec<str> = []
+    let wait_substr: Option<str> = .None
+    let propagate_exit = false
+    let cmd_opt: Option<str> = .None
+    let cmd_args: Vec<str> = []
+    let pos: Vec<str> = []
+    let as_json = false
+    let budget = bcore.OutputBudget.default()
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline)?
+                    return CliConfig { help: true, run_cfg: .None, as_json: false, budget: bcore.OutputBudget.default() }
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline)?
+                } else if name == "--cols" {
+                    cols = cur.take_u64("--cols", move inline)?
+                } else if name == "--rows" {
+                    rows = cur.take_u64("--rows", move inline)?
+                } else if name == "--timeout" {
+                    timeout_ms = cur.take_u64("--timeout", move inline)?
+                } else if name == "--cwd" {
+                    cwd = cur.take_value("--cwd", move inline)?
+                } else if name == "--send" {
+                    sends.push(cur.take_value("--send", move inline)?)
+                } else if name == "--wait" {
+                    wait_substr = .Some(cur.take_value("--wait", move inline)?)
+                } else if name == "--propagate-exit" {
+                    propagate_exit = bcore.parse_bool_flag("--propagate-exit", move inline)?
+                } else if name == "--cmd" {
+                    cmd_opt = .Some(cur.take_value("--cmd", move inline)?)
+                } else if name == "--arg" {
+                    cmd_args.push(cur.take_value("--arg", move inline)?)
+                } else if budget.parse_flag(mut cur, name, inline.clone())? {
+                    ()
+                } else {
+                    fail bcore.FlagError { msg: "unknown option '$name'" }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && !sub_seen && pos.is_empty() {
+                    if value == "help" {
+                        return CliConfig { help: true, run_cfg: .None, as_json: false, budget: bcore.OutputBudget.default() }
+                    }
+                    if value == "run" {
+                        sub_seen = true
+                        continue
+                    }
+                    fail bcore.FlagError { msg: "unknown subcommand '$value' (expected 'run')" }
+                }
+                pos.push(move value)
+            },
+        }
+    }
+
+    if !sub_seen {
+        fail bcore.FlagError { msg: "missing subcommand (expected 'run')" }
+    }
+    if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+        fail bcore.FlagError { msg: "--timeout must be between 1 and $MAX_TIMEOUT_MS ms" }
+    }
+    if cols == 0 || cols > 512 {
+        fail bcore.FlagError { msg: "--cols must be between 1 and 512" }
+    }
+    if rows == 0 || rows > 256 {
+        fail bcore.FlagError { msg: "--rows must be between 1 and 256" }
+    }
+
+    let program: str = ""
+    let prog_args: Vec<str> = []
+    match cmd_opt {
+        .Some(c) => {
+            if !pos.is_empty() {
+                fail bcore.FlagError { msg: "cannot combine --cmd with positional command arguments" }
+            }
+            program = c
+            prog_args = cmd_args
+        },
+        .None => {
+            if !cmd_args.is_empty() {
+                fail bcore.FlagError { msg: "--arg requires --cmd" }
+            }
+            if pos.is_empty() {
+                fail bcore.FlagError { msg: "missing command (pass '-- <PROG> [ARGS...]' or '--cmd <PROG>')" }
+            }
+            program = pos[0].clone()
+            for i in 1..pos.len() {
+                prog_args.push(pos[i].clone())
+            }
+        },
+    }
+    if program.is_empty() {
+        fail bcore.FlagError { msg: "command program must not be empty" }
+    }
+
+    CliConfig {
+        help: false,
+        run_cfg: .Some(RunConfig {
+            program,
+            prog_args,
+            cols,
+            rows,
+            timeout_ms,
+            cwd,
+            sends,
+            wait_substr,
+            propagate_exit,
+        }),
+        as_json,
+        budget,
+    }
+}
+
+priv fn compute_exit_code(r: RunReport, propagate_exit: bool) -> u8 {
+    if r.timed_out {
+        return 124u8
+    }
+    if !propagate_exit {
+        return 0u8
+    }
+    match r.exit_code {
+        .Some(c) => if c > 255u32 { 1u8 } else { c.to_u8() },
+        .None => {
+            match r.signaled {
+                .Some(sig) => {
+                    let v = 128u32 + sig
+                    if v > 255u32 { 1u8 } else { v.to_u8() }
+                },
+                .None => 1u8,
+            }
+        },
+    }
+}
+
+/// Executes `bpty` with explicit arguments (excluding argv[0]).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bpty", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bpty", bcore.format_version_output("bpty", bcore.TOOLKIT_VERSION, vjson))
+    }
+
+    let cfg = parse_args(args) catch {
+        e => return bio.emit_cli_error("bpty", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if cfg.help {
+        return bio.write_stdout("bpty", help_text())
+    }
+    let .Some(rcfg) = cfg.run_cfg else {
+        return bio.emit_cli_error("bpty", cfg.as_json, "usage_error", "missing run configuration", .None, 2u8)
+    }
+
+    let propagate = rcfg.propagate_exit
+    let target_prog = rcfg.program.clone()
+    let target_cwd = rcfg.cwd.clone()
+    if !target_cwd.is_empty() {
+        let cwd_st = std.sys.Fs.stat(target_cwd) catch {
+            ioe => {
+                let err = bcore.with_fallback_path(ioe, target_cwd)
+                return bio.emit_cli_error("bpty", cfg.as_json, bcore.io_error_code(err.kind), bcore.format_io_error(err), .Some(target_cwd), 1u8)
+            },
+        }
+        if cwd_st.kind != .Dir {
+            let err = std.sys.IoError { kind: .NotDir, path: target_cwd.clone() }
+            return bio.emit_cli_error("bpty", cfg.as_json, "io_not_dir", bcore.format_io_error(err), .Some(target_cwd), 1u8)
+        }
+    }
+    let report = run_pty(rcfg) catch {
+        ioe => {
+            let p: Option<str> = if !ioe.path.is_empty() {
+                .Some(ioe.path.clone())
+            } else if !target_cwd.is_empty() {
+                .Some(target_cwd)
+            } else {
+                .Some(target_prog)
+            }
+            return bio.emit_cli_error(
+                "bpty", cfg.as_json, bcore.io_error_code(ioe.kind),
+                bcore.format_io_error(ioe), p, 1u8,
+            )
+        },
+    }
+
+    let exit_code = compute_exit_code(report, propagate)
+    if cfg.as_json {
+        match format_run_json(report, cfg.budget) {
+            .Ok(s) => {
+                let wr = bio.write_stdout("bpty", s)
+                if wr != 0u8 { return wr }
+                return exit_code
+            },
+            .Err(msg) => return bio.emit_cli_error("bpty", true, "io_limit", msg, .None, 2u8),
+        }
+    }
+    let (bounded, _) = cfg.budget.apply_text(format_run_text(report))
+    let wr = bio.write_stdout("bpty", bounded)
+    if wr != 0u8 { return wr }
+    if report.timed_out && !cfg.budget.quiet {
+        std.sys.Stdio.eprintln("bpty: timed out")
+    }
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
+        run_cli(std.os.args())
+    }
+}

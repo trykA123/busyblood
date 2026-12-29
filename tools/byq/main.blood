@@ -24,6 +24,11 @@ priv struct CliConfig {
     priv strict: bool,
     priv port_filter: Option<str>,
     priv depends_on_filter: Option<str>,
+    priv only_issues: bool,
+    priv top: u64,
+    priv top_set: bool,
+    priv all: bool,
+    priv budget: bcore.OutputBudget,
 }
 
 priv fn help_config() -> CliConfig {
@@ -37,11 +42,16 @@ priv fn help_config() -> CliConfig {
         strict: false,
         port_filter: .None,
         depends_on_filter: .None,
+        only_issues: false,
+        top: 20,
+        top_set: false,
+        all: false,
+        budget: bcore.OutputBudget.default(),
     }
 }
 
 priv fn help_text() -> str {
-    "byq - YAML 1.2.2 query, JSON converter, and validator\n\nUSAGE:\n  byq [json] [FILE|-] [--pretty]\n  byq get <PATH> [FILE|-] [--raw] [--pretty]\n  byq keys [PATH] [FILE|-] [--json] [--pretty]\n  byq docs [FILE|-] [--ndjson] [--pretty]\n  byq check [FILE|-] [--strict] [--json]\n  byq services [FILE|-] [--port P] [--depends-on SVC] [--json] [--pretty]\n\nOPTIONS:\n  --pretty            Pretty-print JSON output with 2-space indentation\n  --raw               Print string scalars without JSON quotes (get)\n  --json              Emit structured JSON output (keys, check, services)\n  --ndjson            Emit one compact JSON document per line (docs)\n  --strict            Reject duplicate keys and undefined aliases (check)\n  --port P            Filter services by published or target port (services)\n  --depends-on SVC    Filter services depending on SVC (services)\n  -h, --help          Show this help message\n\nINPUT:\n  Pass a file path, '-' for stdin, or pipe YAML directly on stdin.\n"
+    "byq - YAML 1.2.2 query, JSON converter, and validator\n\nUSAGE:\n  byq [json] [FILE|-] [--pretty]\n  byq get <PATH> [FILE|-] [--raw] [--pretty]\n  byq keys [PATH] [FILE|-] [--json] [--pretty]\n  byq docs [FILE|-] [--ndjson] [--pretty]\n  byq check [FILE|-] [--strict] [--json]\n  byq services [FILE|-] [--port P] [--depends-on SVC] [--only-issues] [--top N] [--all] [--json] [--pretty]\n\nOPTIONS:\n  --pretty            Pretty-print JSON output with 2-space indentation\n  --raw               Print string scalars without JSON quotes (get)\n  --json              Emit structured JSON output (keys, check, services)\n  --ndjson            Emit one compact JSON document per line (docs)\n  --strict            Reject duplicate keys and undefined aliases (check)\n  --port P            Filter services by published or target port (services)\n  --depends-on SVC    Filter services depending on SVC (services)\n  --only-issues       Show only services with warnings/issues (services)\n  --top N             Max services to emit (services; default: 20; 0 = unlimited)\n  --all               Emit all matched services (services)\n  --lines N           Cap output lines/items (`0` = unlimited)\n  --max-bytes N       Cap output bytes (`0` = unlimited)\n  --quiet             Suppress non-error informational warnings\n  -V, --version       Print version information\n  -h, --help          Show this help message\n\nINPUT:\n  Pass a file path, '-' for stdin, or pipe YAML directly on stdin.\n"
 }
 
 priv fn match_mode(word: str) -> Option<Mode> {
@@ -67,6 +77,11 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.UsageError } {
     let strict = false
     let port_filter: Option<str> = .None
     let depends_on_filter: Option<str> = .None
+    let only_issues = false
+    let top: u64 = 20
+    let top_set = false
+    let all = false
+    let budget = bcore.OutputBudget.default()
 
     while cur.next() is .Some(item) {
         match item {
@@ -84,6 +99,15 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.UsageError } {
                     ndjson = bcore.parse_bool_flag("--ndjson", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
                 } else if name == "--strict" {
                     strict = bcore.parse_bool_flag("--strict", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--only-issues" {
+                    only_issues = bcore.parse_bool_flag("--only-issues", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--all" {
+                    all = bcore.parse_bool_flag("--all", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--top" {
+                    top = cur.take_u64("--top", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    top_set = true
+                } else if budget.parse_flag(mut cur, name, inline.clone()) catch { e => fail bcore.UsageError { msg: e.msg } } {
+                    ()
                 } else if name == "--port" {
                     let val = cur.take_value("--port", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
                     if val.trim().is_empty() {
@@ -135,6 +159,11 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.UsageError } {
         strict,
         port_filter: move port_filter,
         depends_on_filter: move depends_on_filter,
+        only_issues,
+        top,
+        top_set,
+        all,
+        budget,
     }
 }
 
@@ -143,13 +172,8 @@ priv fn format_yaml_error(e: yaml.Error) -> str {
     "YAML error ($kind_name) at line ${e.line}, col ${e.col}: ${e.msg}"
 }
 
-priv fn open_yaml_map(path_opt: Option<str>) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio } fails { bcore.UsageError, std.sys.IoError } {
-    binput.open_input_map(path_opt, MAX_STDIN_BYTES) catch {
-        bcore.TtyInputError {} => {
-            fail bcore.UsageError { msg: "no input file and stdin is a TTY (pass a file, '-', or pipe stdin; use --help)" }
-        },
-        e => fail e,
-    }
+priv fn open_yaml_map(path_opt: Option<str>) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio } fails { bcore.TtyInputError, std.sys.IoError } {
+    bio.open_input_map(path_opt, MAX_STDIN_BYTES)?
 }
 
 /// Disambiguate `byq keys [PATH] [FILE|-]` positional arguments cleanly without swallowing I/O errors.
@@ -206,67 +230,95 @@ priv fn execute_query_mode(
     query_path: str,
     input: [u8],
     sip_key: std.crypto.SipKey,
-) -> std.bytes.Bytes fails { yaml.Error, QueryError } {
-    match cfg.mode {
+) -> std.bytes.Bytes fails { yaml.Error, QueryError, bcore.StreamLimitError } {
+    let out = match cfg.mode {
         .Json => doc_first_to_json_bytes_with_key(input, cfg.pretty, true, sip_key)?,
         .Get => doc_get_bytes_with_key(input, query_path, GetOptions { raw: cfg.raw, pretty: cfg.pretty }, true, sip_key)?,
         .Keys => {
             let keys = doc_keys_with_key(input, query_path, sip_key)?
-            format_keys_bytes(keys, KeysFormat { as_json: cfg.as_json, pretty: cfg.pretty })
+            return format_keys_bytes_budget(keys, KeysFormat { as_json: cfg.as_json, pretty: cfg.pretty }, cfg.budget.lines, cfg.budget.max_bytes)?
         },
-        .Docs => doc_all_to_json_bytes_with_key(input, DocsOptions { ndjson: cfg.ndjson, pretty: cfg.pretty }, sip_key)?,
-        .Services => doc_services_bytes_with_key(
+        .Docs => return doc_all_to_json_bytes_budget(
+            input,
+            DocsOptions { ndjson: cfg.ndjson, pretty: cfg.pretty },
+            cfg.budget.lines,
+            cfg.budget.max_bytes,
+            sip_key,
+        )?,
+        .Services => return doc_services_bytes_budget(
             input,
             ServicesOptions {
                 as_json: cfg.as_json,
                 pretty: cfg.pretty,
                 port_filter: cfg.port_filter.clone(),
                 depends_on_filter: cfg.depends_on_filter.clone(),
+                only_issues: cfg.only_issues,
+                top: cfg.top,
+                top_explicit: cfg.top_set,
+                all: cfg.all,
+                lines: cfg.budget.lines,
+                max_bytes: cfg.budget.max_bytes,
             },
             sip_key,
         )?,
-        .Check | .Help => std.bytes.Bytes.new(),
+        .Check | .Help => return std.bytes.Bytes.new(),
     }
+    if cfg.mode is .Get && cfg.raw && cfg.budget.lines > 0 {
+        let (bounded, _) = bcore.apply_text_budget(out.into_str_lossy(), cfg.budget.lines, 0)
+        let b = std.bytes.Bytes.with_capacity(bounded.len())
+        b.push_str(bounded)
+        out = move b
+    }
+    if cfg.budget.max_bytes > 0 && out.len() > cfg.budget.max_bytes {
+        fail bcore.StreamLimitError { max_bytes: cfg.budget.max_bytes }
+    }
+    out
 }
 
 /// Run the `byq` CLI with explicit arguments (testable under virtual `Fs`/`Stdio`/`Random` layers).
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
-    let cfg = try {
-        parse_args(args)?
-    } catch {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("byq", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("byq", bcore.format_version_output("byq", bcore.TOOLKIT_VERSION, vjson))
+    }
+
+    let cfg = parse_args(args) catch {
         bcore.UsageError { msg } => {
-            std.sys.Stdio.eprintln("byq: $msg")
-            return 2
+            return bio.emit_cli_error("byq", json_hint, "usage_error", msg, .None, 2u8)
         },
     }
 
     if cfg.mode is .Help {
-        return bstdio.write_stdout("byq", help_text())
+        return bio.write_stdout("byq", help_text())
     }
 
     let (query_path, file_opt) = try {
         resolve_operands(cfg)?
     } catch {
         bcore.UsageError { msg } => {
-            std.sys.Stdio.eprintln("byq: $msg")
-            return 2
+            return bio.emit_cli_error("byq", cfg.as_json, "usage_error", msg, .None, 2u8)
         },
         e => {
-            std.sys.Stdio.eprintln("byq: ${bcore.format_io_error(e)}")
-            return 1
+            return bio.emit_cli_error("byq", cfg.as_json, bcore.io_error_code(e.kind), bcore.format_io_error(e), if e.path.is_empty() { .None } else { .Some(e.path.clone()) }, 1u8)
         },
     }
 
     let rmap = try {
         open_yaml_map(file_opt)?
     } catch {
-        bcore.UsageError { msg } => {
-            std.sys.Stdio.eprintln("byq: $msg")
-            return 2
+        bcore.TtyInputError {} => {
+            return bio.emit_cli_error("byq", cfg.as_json, "tty_input", "no input file and stdin is a TTY (pass a file, '-', or pipe stdin; use --help)", file_opt, 2u8)
         },
         e => {
-            std.sys.Stdio.eprintln("byq: ${bcore.format_io_error(e)}")
-            return 1
+            let p_opt: Option<str> = if !e.path.is_empty() { .Some(e.path.clone()) } else { file_opt.clone() }
+            let msg = match file_opt {
+                .Some(fp) => bcore.format_io_error_with_path(e, fp),
+                .None => bcore.format_io_error(e),
+            }
+            return bio.emit_cli_error("byq", cfg.as_json, bcore.io_error_code(e.kind), msg, p_opt, 1u8)
         },
     }
     defer bcore.close_read_map_quiet(move rmap)
@@ -274,12 +326,21 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
     if cfg.mode is .Check {
         let res = check_yaml(rmap.view_of(), cfg.strict)
         if cfg.as_json {
-            let rc = bstdio.write_stdout("byq", format_check_json(res))
+            let js = format_check_json_with_path(res, file_opt)
+            if cfg.budget.max_bytes > 0 && js.len() > cfg.budget.max_bytes {
+                return bio.emit_cli_error("byq", true, "io_limit", "JSON output exceeds --max-bytes (${cfg.budget.max_bytes} bytes)", .None, 2u8)
+            }
+            let rc = bio.write_stdout("byq", js)
             if rc != 0 { return rc }
             return if res.ok { 0 } else { 1 }
         }
         if res.ok {
-            return bstdio.write_stdout("byq", format_check_text(res))
+            let txt = format_check_text(res)
+            if cfg.budget.lines > 0 || cfg.budget.max_bytes > 0 {
+                let (bounded, _) = cfg.budget.apply_text(txt)
+                txt = bounded
+            }
+            return bio.write_stdout("byq", txt)
         }
         let msg = format_check_text(res)
         std.sys.Stdio.eprintln("byq: $msg")
@@ -290,25 +351,26 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         bseed.random_sip_key()?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("byq: ${bseed.format_random_error(e)}")
-            return 1
+            return bio.emit_cli_error("byq", cfg.as_json, "io_error", bseed.format_random_error(e), file_opt, 1u8)
         },
     }
 
+    let err_json = cfg.as_json
     let out = try {
         execute_query_mode(cfg, query_path, rmap.view_of(), sip_key)?
     } catch {
         yaml.Error { kind, line, col, offset, msg } => {
             let s = format_yaml_error(yaml.Error { kind, line, col, offset, msg: move msg })
-            std.sys.Stdio.eprintln("byq: $s")
-            return 1
+            return bio.emit_cli_error("byq", err_json, "parse_error", s, file_opt, 1u8)
         },
         QueryError { msg } => {
-            std.sys.Stdio.eprintln("byq: $msg")
-            return 1
+            return bio.emit_cli_error("byq", err_json, "parse_error", msg, file_opt, 1u8)
+        },
+        bcore.StreamLimitError { max_bytes } => {
+            return bio.emit_cli_error("byq", err_json, "io_limit", "output exceeds --max-bytes ($max_bytes bytes)", file_opt, 2u8)
         },
     }
-    bstdio.write_stdout_bytes("byq", out.view_of())
+    bio.write_stdout_bytes("byq", out.view_of())
 }
 
 pub fn main() -> u8 {

@@ -24,13 +24,14 @@ pub struct CliArgs {
     pub limit: Option<u64>
     pub sample: u64
     pub max_cell: u64
+    pub budget: bcore.OutputBudget
 }
 
 /// Builds usage help text for `bsql`.
 pub fn usage_text() -> str {
     let s: str = "bsql - fast pure-Blood read-only SQLite 3 inspector and query CLI for AI agents\n\n"
     s.push("Usage:\n")
-    s.push("  bsql info <DB> [--json]\n")
+    s.push("  bsql info|inspect <DB> [--json]\n")
     s.push("  bsql tables <DB> [--json]\n")
     s.push("  bsql schema <DB> [TABLE] [--json]\n")
     s.push("  bsql snap <DB> [--sample N] [--max-cell N] [--json]\n")
@@ -43,6 +44,10 @@ pub fn usage_text() -> str {
     s.push("  --max-rows N    Maximum rows to emit (for `query`)\n")
     s.push("  --sample N      Sample rows per table (for `snap`; default: 3)\n")
     s.push("  --max-cell N    UTF-8-safe byte cap per cell (`snap` default: 120; `query` default: 0 unlimited)\n")
+    s.push("  --lines N       Cap output lines/items (`0` = unlimited)\n")
+    s.push("  --max-bytes N   Cap output bytes (`0` = unlimited)\n")
+    s.push("  --quiet         Suppress non-error informational warnings\n")
+    s.push("  -V, --version   Print version information\n")
     s.push("  --              End of options; treat remaining args as positional\n")
     s.push("  -h, --help      Show this help message\n")
     s
@@ -50,7 +55,7 @@ pub fn usage_text() -> str {
 
 /// Matches a known subcommand keyword.
 priv fn match_subcmd(word: str) -> Option<Subcmd> {
-    if word == "info" { return .Some(.Info) }
+    if word == "info" || word == "inspect" { return .Some(.Info) }
     if word == "tables" { return .Some(.Tables) }
     if word == "schema" { return .Some(.Schema) }
     if word == "snap" { return .Some(.Snap) }
@@ -70,6 +75,7 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
     let limit: Option<u64> = .None
     let sample_opt: Option<u64> = .None
     let max_cell_opt: Option<u64> = .None
+    let budget = bcore.OutputBudget.default()
     let help = false
     let positionals: Vec<str> = []
 
@@ -89,6 +95,8 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
                     ndjson = v
                     ndjson_set = true
                     if v { json = false }
+                } else if budget.parse_flag(mut cur, name, inline.clone())? {
+                    ()
                 } else if name == "--limit" || name == "--max-rows" || name == "-n" {
                     let n = cur.take_u64(name, move inline)?
                     limit = .Some(n)
@@ -108,7 +116,7 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
                         cmd_opt = .Some(sc)
                         continue
                     }
-                    fail bcore.FlagError { msg: "unknown subcommand '${value}' (expected info, tables, schema, snap, diff, or query)" }
+                    fail bcore.FlagError { msg: "unknown subcommand '${value}' (expected info, inspect, tables, schema, snap, diff, or query)" }
                 }
                 positionals.push(move value)
             },
@@ -116,10 +124,10 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
     }
 
     if help || cmd_opt is .Some(.Help) {
-        return CliArgs { cmd: .Help, db_path: "", extra: .None, json, ndjson, limit, sample: 3, max_cell: 0 }
+        return CliArgs { cmd: .Help, db_path: "", extra: .None, json, ndjson, limit, sample: 3, max_cell: 0, budget }
     }
     let .Some(cmd) = cmd_opt else {
-        fail bcore.FlagError { msg: "missing subcommand (expected info, tables, schema, snap, diff, or query; use --help)" }
+        fail bcore.FlagError { msg: "missing subcommand (expected info, inspect, tables, schema, snap, diff, or query; use --help)" }
     }
     if sample_opt.is_some() && !(cmd is .Snap) {
         fail bcore.FlagError { msg: "--sample is only valid for 'snap'" }
@@ -149,12 +157,12 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
     match cmd {
         .Info | .Tables | .Snap => {
             if positionals.len() > 1 { fail bcore.FlagError { msg: "unexpected extra argument '${positionals[1]}'" } }
-            CliArgs { cmd, db_path: positionals[0].clone(), extra: .None, json, ndjson, limit, sample, max_cell }
+            CliArgs { cmd, db_path: positionals[0].clone(), extra: .None, json, ndjson, limit, sample, max_cell, budget }
         },
         .Schema => {
             if positionals.len() > 2 { fail bcore.FlagError { msg: "unexpected extra argument '${positionals[2]}'" } }
             let extra: Option<str> = if positionals.len() == 2 { .Some(positionals[1].clone()) } else { .None }
-            CliArgs { cmd, db_path: positionals[0].clone(), extra, json, ndjson, limit, sample, max_cell }
+            CliArgs { cmd, db_path: positionals[0].clone(), extra, json, ndjson, limit, sample, max_cell, budget }
         },
         .Diff => {
             if positionals.len() < 2 { fail bcore.FlagError { msg: "diff requires <DB_A> and <DB_B>" } }
@@ -168,6 +176,7 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
                 limit,
                 sample,
                 max_cell,
+                budget,
             }
         },
         .Query => {
@@ -182,9 +191,10 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
                 limit,
                 sample,
                 max_cell,
+                budget,
             }
         },
-        .Help => CliArgs { cmd: .Help, db_path: "", extra: .None, json, ndjson, limit, sample, max_cell },
+        .Help => CliArgs { cmd: .Help, db_path: "", extra: .None, json, ndjson, limit, sample, max_cell, budget },
     }
 }
 
@@ -197,39 +207,276 @@ pub fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
     }
 }
 
-priv fn execute_cmd(parsed: CliArgs) -> (u8, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
+@cold
+priv fn inject_json_truncated(raw: std.bytes.Bytes, truncated: bool) -> std.bytes.Bytes {
+    let s = raw.view_of()
+    if s.len >= 2 && s[s.len - 2] == '}' && s[s.len - 1] == '\n' {
+        let out = std.bytes.Bytes.with_capacity(s.len + 20)
+        out.push_bytes(s[0..s.len - 2])
+        out.push_str(if truncated { ",\"truncated\":true}\n" } else { ",\"truncated\":false}\n" })
+        return out
+    }
+    raw.clone()
+}
+
+@cold
+priv fn apply_ndjson_budget(raw: std.bytes.Bytes, max_lines: u64, max_bytes: u64) -> std.bytes.Bytes fails { bcore.StreamLimitError } {
+    if max_lines == 0 && max_bytes == 0 {
+        return raw.clone()
+    }
+    let bs = raw.view_of()
+    let end = bs.len
+    if max_lines > 0 {
+        let lc: u64 = 0
+        for i in 0..bs.len {
+            if bs[i] == '\n' {
+                lc += 1
+                if lc == max_lines {
+                    if i + 1 < bs.len { end = i + 1 }
+                    break
+                }
+            }
+        }
+    }
+    if max_bytes > 0 && end > max_bytes {
+        let last_nl: u64 = 0
+        let found_nl = false
+        for i in 0..max_bytes {
+            if bs[i] == '\n' {
+                last_nl = i + 1
+                found_nl = true
+            }
+        }
+        if !found_nl {
+            fail bcore.StreamLimitError { max_bytes }
+        }
+        end = last_nl
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    out.push_bytes(bs[0..end])
+    out
+}
+
+priv fn execute_cmd(parsed: CliArgs) -> (u8, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Random } fails { BsqlError, bcore.StreamLimitError } {
+    let budget_active = parsed.budget.lines > 0 || parsed.budget.max_bytes > 0
     match parsed.cmd {
         .Info => {
             let info = collect_info(parsed.db_path)?
-            let b = if parsed.json { format_info_json(info) } else { format_info_text(info) }
-            (0u8, move b)
+            if !parsed.json {
+                let raw = format_info_text(info)
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(raw.into_str_lossy())
+                    let out = std.bytes.Bytes.with_capacity(bounded.len())
+                    out.push_str(bounded)
+                    return (0u8, move out)
+                }
+                return (0u8, move raw)
+            }
+            let truncated = false
+            if parsed.budget.lines > 0 && info.tables.len() > parsed.budget.lines {
+                while info.tables.len() > parsed.budget.lines {
+                    let _ = info.tables.pop() ?? TableCount { name: "", rows: 0 }
+                }
+                truncated = true
+            }
+            loop {
+                if truncated { info.complete = false }
+                let b = format_info_json(info)
+                if budget_active { b = inject_json_truncated(b, truncated) }
+                if parsed.budget.max_bytes == 0 || b.len() <= parsed.budget.max_bytes {
+                    return (0u8, move b)
+                }
+                if info.tables.is_empty() { fail bcore.StreamLimitError { max_bytes: parsed.budget.max_bytes } }
+                let _ = info.tables.pop() ?? TableCount { name: "", rows: 0 }
+                truncated = true
+            }
         },
         .Tables => {
             let rep = collect_tables(parsed.db_path)?
-            let b = if parsed.json { format_tables_json(rep) } else { format_tables_text(rep) }
-            (0u8, move b)
+            if !parsed.json {
+                let raw = format_tables_text(rep)
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(raw.into_str_lossy())
+                    let out = std.bytes.Bytes.with_capacity(bounded.len())
+                    out.push_str(bounded)
+                    return (0u8, move out)
+                }
+                return (0u8, move raw)
+            }
+            let truncated = false
+            if parsed.budget.lines > 0 && rep.tables.len() > parsed.budget.lines {
+                while rep.tables.len() > parsed.budget.lines {
+                    let _ = rep.tables.pop() ?? TableEntry { name: "", kind: "", column_count: 0, row_count: .None }
+                }
+                truncated = true
+            }
+            loop {
+                let b = format_tables_json(rep)
+                if budget_active { b = inject_json_truncated(b, truncated) }
+                if parsed.budget.max_bytes == 0 || b.len() <= parsed.budget.max_bytes {
+                    return (0u8, move b)
+                }
+                if rep.tables.is_empty() { fail bcore.StreamLimitError { max_bytes: parsed.budget.max_bytes } }
+                let _ = rep.tables.pop() ?? TableEntry { name: "", kind: "", column_count: 0, row_count: .None }
+                truncated = true
+            }
         },
         .Schema => {
             let rep = collect_schema(parsed.db_path, parsed.extra)?
-            let b = if parsed.json { format_schema_json(rep) } else { format_schema_text(rep) }
-            (0u8, move b)
+            if !parsed.json {
+                let raw = format_schema_text(rep)
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(raw.into_str_lossy())
+                    let out = std.bytes.Bytes.with_capacity(bounded.len())
+                    out.push_str(bounded)
+                    return (0u8, move out)
+                }
+                return (0u8, move raw)
+            }
+            let truncated = false
+            if parsed.budget.lines > 0 && rep.objects.len() > parsed.budget.lines {
+                while rep.objects.len() > parsed.budget.lines {
+                    let _ = rep.objects.pop() ?? SchemaObject { kind: "", name: "", tbl_name: "", sql: "", columns: [] }
+                }
+                truncated = true
+            }
+            loop {
+                let b = format_schema_json(rep)
+                if budget_active { b = inject_json_truncated(b, truncated) }
+                if parsed.budget.max_bytes == 0 || b.len() <= parsed.budget.max_bytes {
+                    return (0u8, move b)
+                }
+                if rep.objects.is_empty() { fail bcore.StreamLimitError { max_bytes: parsed.budget.max_bytes } }
+                let _ = rep.objects.pop() ?? SchemaObject { kind: "", name: "", tbl_name: "", sql: "", columns: [] }
+                truncated = true
+            }
         },
         .Snap => {
             let rep = collect_snap(parsed.db_path, parsed.sample, parsed.max_cell)?
-            let b = if parsed.json { format_snap_json(rep) } else { format_snap_text(rep) }
-            (0u8, move b)
+            if !parsed.json {
+                let raw = format_snap_text(rep)
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(raw.into_str_lossy())
+                    let out = std.bytes.Bytes.with_capacity(bounded.len())
+                    out.push_str(bounded)
+                    return (0u8, move out)
+                }
+                return (0u8, move raw)
+            }
+            let truncated = false
+            if parsed.budget.lines > 0 && rep.tables.len() > parsed.budget.lines {
+                while rep.tables.len() > parsed.budget.lines {
+                    let _ = rep.tables.pop() ?? SnapTable { name: "", rows: 0, columns: [], indexes: [], sample_keys: [], sample_rows: [], sample_truncated: false }
+                }
+                truncated = true
+            }
+            loop {
+                if truncated { rep.info.complete = false }
+                let b = format_snap_json(rep)
+                if budget_active { b = inject_json_truncated(b, truncated) }
+                if parsed.budget.max_bytes == 0 || b.len() <= parsed.budget.max_bytes {
+                    return (0u8, move b)
+                }
+                if !rep.tables.is_empty() {
+                    let _ = rep.tables.pop() ?? SnapTable { name: "", rows: 0, columns: [], indexes: [], sample_keys: [], sample_rows: [], sample_truncated: false }
+                    truncated = true
+                } else if !rep.views.is_empty() {
+                    let _ = rep.views.pop() ?? ""
+                    truncated = true
+                } else {
+                    fail bcore.StreamLimitError { max_bytes: parsed.budget.max_bytes }
+                }
+            }
         },
         .Diff => {
             let db_b = parsed.extra ?? ""
             let rep = collect_diff(parsed.db_path, db_b)?
             let rc: u8 = if rep.identical { 0u8 } else { 1u8 }
-            let b = if parsed.json { format_diff_json(rep) } else { format_diff_text(rep) }
-            (rc, move b)
+            if !parsed.json {
+                let b = format_diff_text(rep)
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(b.into_str_lossy())
+                    let out = std.bytes.Bytes.with_capacity(bounded.len())
+                    out.push_str(bounded)
+                    return (rc, move out)
+                }
+                return (rc, move b)
+            }
+            let truncated = false
+            if parsed.budget.lines > 0 {
+                let cap = parsed.budget.lines
+                if rep.tables_added.len() > cap { rep.tables_added.truncate(cap); truncated = true }
+                if rep.tables_removed.len() > cap { rep.tables_removed.truncate(cap); truncated = true }
+                if rep.table_diffs.len() > cap { rep.table_diffs.truncate(cap); truncated = true }
+                if rep.indexes_added.len() > cap { rep.indexes_added.truncate(cap); truncated = true }
+                if rep.indexes_removed.len() > cap { rep.indexes_removed.truncate(cap); truncated = true }
+                if rep.indexes_changed.len() > cap { rep.indexes_changed.truncate(cap); truncated = true }
+                if rep.views_added.len() > cap { rep.views_added.truncate(cap); truncated = true }
+                if rep.views_removed.len() > cap { rep.views_removed.truncate(cap); truncated = true }
+                if rep.views_changed.len() > cap { rep.views_changed.truncate(cap); truncated = true }
+                if rep.row_count_deltas.len() > cap { rep.row_count_deltas.truncate(cap); truncated = true }
+            }
+            loop {
+                let b = format_diff_json(rep)
+                if budget_active { b = inject_json_truncated(b, truncated) }
+                if parsed.budget.max_bytes == 0 || b.len() <= parsed.budget.max_bytes {
+                    return (rc, move b)
+                }
+                if !rep.table_diffs.is_empty() {
+                    rep.table_diffs.truncate(rep.table_diffs.len() - 1)
+                    truncated = true
+                } else if !rep.row_count_deltas.is_empty() {
+                    rep.row_count_deltas.truncate(rep.row_count_deltas.len() - 1)
+                    truncated = true
+                } else if !rep.indexes_changed.is_empty() {
+                    rep.indexes_changed.truncate(rep.indexes_changed.len() - 1)
+                    truncated = true
+                } else if !rep.indexes_added.is_empty() {
+                    rep.indexes_added.truncate(rep.indexes_added.len() - 1)
+                    truncated = true
+                } else if !rep.indexes_removed.is_empty() {
+                    rep.indexes_removed.truncate(rep.indexes_removed.len() - 1)
+                    truncated = true
+                } else if !rep.views_changed.is_empty() {
+                    rep.views_changed.truncate(rep.views_changed.len() - 1)
+                    truncated = true
+                } else if !rep.views_added.is_empty() {
+                    rep.views_added.truncate(rep.views_added.len() - 1)
+                    truncated = true
+                } else if !rep.views_removed.is_empty() {
+                    rep.views_removed.truncate(rep.views_removed.len() - 1)
+                    truncated = true
+                } else if !rep.tables_added.is_empty() {
+                    rep.tables_added.truncate(rep.tables_added.len() - 1)
+                    truncated = true
+                } else if !rep.tables_removed.is_empty() {
+                    rep.tables_removed.truncate(rep.tables_removed.len() - 1)
+                    truncated = true
+                } else {
+                    fail bcore.StreamLimitError { max_bytes: parsed.budget.max_bytes }
+                }
+            }
         },
         .Query => {
             let sql = parsed.extra ?? ""
             let fmt: QueryFormat = if parsed.ndjson { .Ndjson } else if parsed.json { .Json } else { .Tsv }
-            let b = execute_query(parsed.db_path, sql, fmt, parsed.limit, parsed.max_cell)?
+            let eff_limit: Option<u64> = match (parsed.limit, parsed.budget.lines) {
+                (.Some(l), 0) => .Some(l),
+                (.None, 0) => .None,
+                (.Some(l), bl) => .Some(if l < bl { l } else { bl }),
+                (.None, bl) => .Some(bl),
+            }
+            let json_max = if fmt is .Json { parsed.budget.max_bytes } else { 0u64 }
+            let b = execute_query_budgeted(parsed.db_path, sql, fmt, eff_limit, parsed.max_cell, json_max)?
+            if fmt is .Tsv && budget_active {
+                let (bounded, _) = parsed.budget.apply_text(b.into_str_lossy())
+                let out = std.bytes.Bytes.with_capacity(bounded.len())
+                out.push_str(bounded)
+                return (0u8, move out)
+            }
+            if fmt is .Ndjson {
+                b = apply_ndjson_budget(b, parsed.budget.lines, parsed.budget.max_bytes)?
+            }
             (0u8, move b)
         },
         .Help => (0u8, std.bytes.Bytes.new()),
@@ -238,26 +485,34 @@ priv fn execute_cmd(parsed: CliArgs) -> (u8, std.bytes.Bytes) needs { std.sys.Fs
 
 /// Executes `bsql` with the provided arguments.
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
-    let parsed = match parse_args(args) {
-        .Ok(c) => c,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln(msg)
-            return 2u8
-        },
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bsql", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bsql", bcore.format_version_output("bsql", bcore.TOOLKIT_VERSION, vjson))
+    }
+
+    let parsed = parse_args_inner(args) catch {
+        e => return bio.emit_cli_error("bsql", json_hint, "usage_error", e.msg, .None, 2u8),
     }
     if parsed.cmd is .Help {
-        return bstdio.write_stdout("bsql", usage_text())
+        return bio.write_stdout("bsql", usage_text())
     }
     let is_diff = parsed.cmd is .Diff
+    let err_rc: u8 = if is_diff { 2u8 } else { 1u8 }
     let (rc, out) = try {
         execute_cmd(parsed)?
     } catch {
+        bcore.StreamLimitError { max_bytes } => {
+            return bio.emit_cli_error("bsql", parsed.json || parsed.ndjson, "io_limit", "output exceeds --max-bytes (${max_bytes} bytes)", .None, 2u8)
+        },
         e => {
-            std.sys.Stdio.eprintln("bsql: ${format_error(e)}")
-            return if is_diff { 2u8 } else { 1u8 }
+            let (code, msg, path_opt) = error_to_cli_parts(e, parsed.db_path)
+            return bio.emit_cli_error("bsql", parsed.json, code, msg, path_opt, err_rc)
         },
     }
-    let wrc = bstdio.write_stdout_bytes("bsql", out.view_of())
+    let wrc = bio.write_stdout_bytes("bsql", out.view_of())
     if wrc != 0u8 {
         // `diff` reserves exit 1 for detected differences; any output failure is an error (2).
         if is_diff { 2u8 } else { wrc }

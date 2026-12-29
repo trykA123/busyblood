@@ -1,0 +1,201 @@
+/// Bounded-memory line streaming for `bjsonl` (zero-copy mmap for regular files, 64 KiB chunks for streams).
+namespace bjsonl
+
+/// Chunk size (64 KiB) used when reading stdin, FIFOs, or zero-size pseudo-files.
+pub const STREAM_CHUNK_BYTES: u64 = 65_536
+
+/// Hard cap (16 MiB) for any single un-terminated JSONL line to prevent OOM on hostile inputs.
+pub const MAX_LINE_BYTES: u64 = 16_777_216
+
+/// Typed error raised while scanning or strictly parsing a JSONL stream.
+@derive(Eq, Show)
+pub enum ScanError {
+    Io { err: std.sys.IoError },
+    TtyInput,
+    LineTooLong { line: u64, max_bytes: u64 },
+    Parse { line: u64, msg: str },
+}
+
+/// Strips a single trailing `\r` from a line slice (CRLF normalization).
+@inline
+priv fn strip_cr(raw: [u8]) -> [u8] {
+    let n = raw.len()
+    if n > 0 && raw[n - 1] == '\r' {
+        raw[0..n - 1]
+    } else {
+        raw
+    }
+}
+
+/// Scans an in-memory byte slice line-by-line without allocating per line.
+/// Invokes `on_line(line_no_1based, line_bytes)` and stops early when it returns `false`.
+pub fn scan_slice_lines(
+    raw: [u8],
+    on_line: (u64, [u8]) -> bool fails E,
+) fails { ScanError, E } {
+    let n = raw.len()
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    while pos < n {
+        let start = pos
+        while pos < n && raw[pos] != '\n' {
+            pos += 1
+        }
+        let end = pos
+        if pos < n && raw[pos] == '\n' {
+            pos += 1
+        }
+        line_no += 1
+        let line = strip_cr(raw[start..end])
+        if line.len() > MAX_LINE_BYTES {
+            fail ScanError.LineTooLong { line: line_no, max_bytes: MAX_LINE_BYTES }
+        }
+        if !on_line(line_no, line)? {
+            return ()
+        }
+    }
+}
+
+/// Processes one newly read chunk into `carry`, invoking `on_line` for every complete `\n`-terminated line.
+/// Returns `false` if `on_line` requested early stop.
+priv fn feed_chunk(
+    mut carry: std.bytes.Bytes,
+    chunk: [u8],
+    mut line_no: u64,
+    on_line: (u64, [u8]) -> bool fails E,
+) -> bool fails { ScanError, E } {
+    let n = chunk.len()
+    let pos: u64 = 0
+    while pos < n {
+        let start = pos
+        while pos < n && chunk[pos] != '\n' {
+            pos += 1
+        }
+        let has_nl = pos < n && chunk[pos] == '\n'
+        let seg = chunk[start..pos]
+        if has_nl {
+            pos += 1
+            line_no += 1
+            if carry.is_empty() {
+                let line = strip_cr(seg)
+                if line.len() > MAX_LINE_BYTES {
+                    fail ScanError.LineTooLong { line: line_no, max_bytes: MAX_LINE_BYTES }
+                }
+                if !on_line(line_no, line)? {
+                    return false
+                }
+            } else {
+                if seg.len() > MAX_LINE_BYTES || carry.len() > MAX_LINE_BYTES - seg.len() {
+                    fail ScanError.LineTooLong { line: line_no, max_bytes: MAX_LINE_BYTES }
+                }
+                carry.push_bytes(seg)
+                let line = strip_cr(carry.view_of())
+                let keep = on_line(line_no, line)?
+                carry.clear()
+                if !keep {
+                    return false
+                }
+            }
+        } else {
+            if seg.len() > MAX_LINE_BYTES || carry.len() > MAX_LINE_BYTES - seg.len() {
+                fail ScanError.LineTooLong { line: line_no + 1, max_bytes: MAX_LINE_BYTES }
+            }
+            carry.push_bytes(seg)
+        }
+    }
+    true
+}
+
+/// Streams stdin in 64 KiB chunks without buffering the entire payload in memory.
+pub fn scan_stdin_lines(
+    reject_tty: bool,
+    on_line: (u64, [u8]) -> bool fails E,
+) needs { std.sys.Stdio } fails { ScanError, E } {
+    if reject_tty && bio.stdin_is_tty() {
+        fail ScanError.TtyInput
+    }
+    let chunk = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
+    let carry = std.bytes.Bytes.with_capacity(4096)
+    let line_no: u64 = 0
+    loop {
+        chunk.clear()
+        let got = std.sys.Stdio.read_in(mut chunk) catch {
+            e => fail ScanError.Io { err: e },
+        }
+        if got == 0 {
+            break
+        }
+        if !feed_chunk(mut carry, chunk.view_of(), mut line_no, on_line)? {
+            return ()
+        }
+    }
+    if !carry.is_empty() {
+        line_no += 1
+        let line = strip_cr(carry.view_of())
+        let _ = on_line(line_no, line)?
+    }
+}
+
+/// Streams an open file descriptor in 64 KiB chunks (for FIFOs, pipes, and 0-size pseudo-files).
+priv fn scan_fd_lines(
+    fd: std.os.Fd,
+    path: str,
+    on_line: (u64, [u8]) -> bool fails E,
+) needs { std.sys.Fs } fails { ScanError, E } {
+    let chunk = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
+    let carry = std.bytes.Bytes.with_capacity(4096)
+    let line_no: u64 = 0
+    loop {
+        chunk.clear()
+        let got = std.sys.Fs.read_some(fd, mut chunk) catch {
+            e => fail ScanError.Io { err: bcore.with_fallback_path(e, path) },
+        }
+        if got == 0 {
+            break
+        }
+        if !feed_chunk(mut carry, chunk.view_of(), mut line_no, on_line)? {
+            return ()
+        }
+    }
+    if !carry.is_empty() {
+        line_no += 1
+        let line = strip_cr(carry.view_of())
+        let _ = on_line(line_no, line)?
+    }
+}
+
+/// Streams a CLI input (`None` or `"-"` -> stdin; regular non-empty file -> zero-copy `mmap_ro_fd`;
+/// FIFO/pipe/zero-size pseudo-file -> 64 KiB chunked fd reader). Rejects directories (`IsDir`).
+pub fn scan_input_lines(
+    path_opt: Option<str>,
+    on_line: (u64, [u8]) -> bool fails E,
+) needs { std.sys.Fs, std.sys.Stdio } fails { ScanError, E } {
+    match path_opt {
+        .None => scan_stdin_lines(true, on_line)?,
+        .Some(path) => {
+            if path == "-" {
+                scan_stdin_lines(false, on_line)?
+            } else {
+                let fd = std.sys.Fs.open(path, .Read) catch {
+                    e => fail ScanError.Io { err: bcore.with_fallback_path(e, path) },
+                }
+                defer std.sys.Fs.close_quiet(move fd)
+                let st = std.sys.Fs.stat_fd(fd) catch {
+                    e => fail ScanError.Io { err: bcore.with_fallback_path(e, path) },
+                }
+                if st.kind == .Dir {
+                    fail ScanError.Io { err: std.sys.IoError { kind: .IsDir, path: path.clone() } }
+                }
+                if st.kind == .File && st.len > 0 {
+                    let mapped = std.sys.Fs.mmap_ro_fd(fd) catch {
+                        e => fail ScanError.Io { err: bcore.with_fallback_path(e, path) },
+                    }
+                    defer bcore.close_read_map_quiet(move mapped)
+                    scan_slice_lines(mapped.view_of(), on_line)?
+                } else {
+                    scan_fd_lines(fd, path, on_line)?
+                }
+            }
+        },
+    }
+}

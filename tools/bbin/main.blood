@@ -27,7 +27,7 @@ pub enum Command {
 pub fn help_text() -> str {
     "bbin - Zero-FFI binary ABI, ISA, GLIBC, RELR, and portability auditor\n\n"
         .concat("Usage:\n")
-        .concat("  bbin [inspect] FILE... [--scan-isa] [--json]\n")
+        .concat("  bbin [inspect|info] FILE... [--scan-isa] [--json]\n")
         .concat("  bbin check FILE... [--max-glibc VER] [--no-relr] [--max-isa x86-64|v2|v3|v4] [--no-home-paths] [--json]\n")
         .concat("  bbin compare FILE_A FILE_B [--scan-isa] [--json]\n")
         .concat("  bbin --help\n\n")
@@ -39,6 +39,10 @@ pub fn help_text() -> str {
         .concat("  --max-isa LEVEL          Fail check if declared or scanned x86-64 ISA exceeds x86-64|v2|v3|v4\n")
         .concat("  --no-home-paths          Fail check if string sections leak /home/ or /Users/ paths\n")
         .concat("  --json[=true|false]      Emit compact structured JSON output\n")
+        .concat("  --lines N                Cap output lines/items (`0` = unlimited)\n")
+        .concat("  --max-bytes N            Cap output bytes (`0` = unlimited)\n")
+        .concat("  --quiet                  Suppress non-error informational notices\n")
+        .concat("  -V, --version            Print version information\n")
         .concat("  --                       Terminate options; treat remaining arguments as file paths\n")
         .concat("  -h, --help               Show this help message\n\n")
         .concat("Exit codes: 0 ok/compliant, 1 policy violation (check), 2 usage/IO/malformed input\n")
@@ -46,7 +50,7 @@ pub fn help_text() -> str {
 
 /// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
 /// Honors `--` option termination strictly so `bbin -- --help` treats `--help` as a file operand.
-pub fn parse_args(args: Vec<str>) -> Command fails { BinError } {
+priv fn parse_args_with_budget(args: Vec<str>) -> (Command, bcore.OutputBudget) fails { BinError } {
     if args.is_empty() {
         fail .Usage { msg: "missing subcommand or FILE argument" }
     }
@@ -57,10 +61,10 @@ pub fn parse_args(args: Vec<str>) -> Command fails { BinError } {
             if args.len() > 1 {
                 fail .Usage { msg: "unexpected extra argument '${args[1]}' after 'help'" }
             }
-            return .Help
+            return (.Help, bcore.OutputBudget.default())
         }
-        if first == "inspect" || first == "check" || first == "compare" {
-            sub = move first
+        if first == "inspect" || first == "info" || first == "check" || first == "compare" {
+            sub = if first == "info" { "inspect" } else { move first }
             cur.advance()
         }
     }
@@ -72,15 +76,18 @@ pub fn parse_args(args: Vec<str>) -> Command fails { BinError } {
     let no_relr = false
     let max_isa: Option<IsaLevel> = .None
     let no_home_paths = false
+    let budget = bcore.OutputBudget.default()
 
     while cur.next() is .Some(item) {
         match item {
             .Flag { name, inline } => {
                 if name == "--help" || name == "-h" {
                     bcore.reject_flag_value(name, inline) catch { e => fail .Usage { msg: e.msg } }
-                    return .Help
+                    return (.Help, bcore.OutputBudget.default())
                 } else if name == "--json" {
                     json = bcore.parse_bool_flag("--json", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if budget.parse_flag(mut cur, name, inline.clone()) catch { e => fail .Usage { msg: e.msg } } {
+                    ()
                 } else if name == "--scan-isa" {
                     scan_isa = bcore.parse_bool_flag("--scan-isa", move inline) catch { e => fail .Usage { msg: e.msg } }
                 } else if name == "--no-relr" {
@@ -119,18 +126,18 @@ pub fn parse_args(args: Vec<str>) -> Command fails { BinError } {
         if files.len() != 2 {
             fail .Usage { msg: "'compare' requires exactly 2 FILE arguments (got ${files.len()})" }
         }
-        return .Compare {
+        return (.Compare {
             file_a: files[0].clone(),
             file_b: files[1].clone(),
             scan_isa,
             json,
-        }
+        }, budget)
     }
     if files.is_empty() {
         fail .Usage { msg: "missing FILE argument for '$sub'" }
     }
     if sub == "check" {
-        .Check {
+        (.Check {
             files: move files,
             policy: CheckPolicy {
                 max_glibc: move max_glibc,
@@ -140,35 +147,65 @@ pub fn parse_args(args: Vec<str>) -> Command fails { BinError } {
                 scan_isa,
             },
             json,
-        }
+        }, budget)
     } else {
-        .Inspect {
+        (.Inspect {
             files: move files,
             scan_isa,
             json,
-        }
+        }, budget)
     }
 }
 
-priv fn open_binary_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { BinError } {
-    bfile.open_ro_map(path) catch {
-        e => fail .Io { msg: bcore.format_io_error(e) },
+/// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
+/// Honors `--` option termination strictly so `bbin -- --help` treats `--help` as a file operand.
+priv fn parse_args(args: Vec<str>) -> Command fails { BinError } {
+    let (cmd, _) = parse_args_with_budget(args)?
+    cmd
+}
+
+priv struct CliFail {
+    priv code: str,
+    priv msg: str,
+    priv path: Option<str>,
+}
+
+priv fn open_binary_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { CliFail } {
+    bio.open_ro_map(path) catch {
+        e => {
+            let p = if e.path.is_empty() { path.clone() } else { e.path.clone() }
+            fail CliFail { code: bcore.io_error_code(e.kind), msg: bcore.format_io_error_with_path(e, path), path: .Some(p) }
+        },
     }
 }
 
-priv fn inspect_file(path: str, scan_isa: bool) -> BinInfo needs { std.sys.Fs } fails { BinError } {
-    let rmap = open_binary_map(path)?
-    defer bcore.close_read_map_quiet(move rmap)
-    inspect_bytes(path, rmap.view_of(), scan_isa)?
+priv fn map_bin_err(e: BinError) -> CliFail {
+    match e {
+        .Usage { msg } => CliFail { code: "usage_error", msg: msg.clone(), path: .None },
+        .Io { msg } => CliFail { code: "io_error", msg: msg.clone(), path: .None },
+        .Malformed { path, reason } => CliFail { code: "malformed_input", msg: "$path: $reason", path: .Some(path.clone()) },
+        .Unsupported { path, reason } => CliFail { code: "parse_error", msg: "$path: $reason", path: .Some(path.clone()) },
+    }
 }
 
-priv fn check_file(path: str, policy: CheckPolicy) -> FileCheckResult needs { std.sys.Fs } fails { BinError } {
+priv fn inspect_file(path: str, scan_isa: bool) -> BinInfo needs { std.sys.Fs } fails { CliFail } {
     let rmap = open_binary_map(path)?
     defer bcore.close_read_map_quiet(move rmap)
-    check_bytes(path, rmap.view_of(), policy)?
+    inspect_bytes(path, rmap.view_of(), scan_isa) catch {
+        e => fail map_bin_err(e),
+    }
 }
 
-priv fn execute(cmd: Command) -> (str, u8) needs { std.sys.Fs } fails { BinError } {
+priv fn check_file(path: str, policy: CheckPolicy) -> FileCheckResult needs { std.sys.Fs } fails { CliFail } {
+    let rmap = open_binary_map(path)?
+    defer bcore.close_read_map_quiet(move rmap)
+    check_bytes(path, rmap.view_of(), policy) catch {
+        e => fail map_bin_err(e),
+    }
+}
+
+priv fn execute(cmd: Command, budget: bcore.OutputBudget) -> (str, u8) needs { std.sys.Fs } fails { CliFail } {
+    let budget_active = budget.lines > 0 || budget.max_bytes > 0
     match cmd {
         .Help => (help_text(), 0),
         .Inspect { files, scan_isa, json } => {
@@ -176,12 +213,28 @@ priv fn execute(cmd: Command) -> (str, u8) needs { std.sys.Fs } fails { BinError
             for p in files.view_of() {
                 infos.push(inspect_file(p, scan_isa)?)
             }
-            let out = if json {
-                format_inspect_json(infos.view_of())
+            if json {
+                let trunc = false
+                if budget.lines > 0 && infos.len() > budget.lines {
+                    infos.truncate(budget.lines)
+                    trunc = true
+                }
+                loop {
+                    let out = format_inspect_json_budget(infos.view_of(), budget_active || trunc, trunc)
+                    if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+                        return (out, 0)
+                    }
+                    if infos.is_empty() {
+                        fail CliFail { code: "io_limit", msg: "JSON output exceeds --max-bytes (${budget.max_bytes} bytes)", path: .None }
+                    }
+                    infos.truncate(infos.len() - 1)
+                    trunc = true
+                }
+                ("", 2)
             } else {
-                format_inspect_text(infos.view_of())
+                let (out, _) = budget.apply_text(format_inspect_text(infos.view_of()))
+                (out, 0)
             }
-            (out, 0)
         },
         .Check { files, policy, json } => {
             let results: Vec<FileCheckResult> = Vec.with_capacity(files.len())
@@ -193,41 +246,78 @@ priv fn execute(cmd: Command) -> (str, u8) needs { std.sys.Fs } fails { BinError
                 }
                 results.push(move fr)
             }
-            let report = CheckReport { compliant: all_ok, files: move results }
-            let out = if json {
-                format_check_json(report)
-            } else {
-                format_check_text(report)
-            }
             let rc: u8 = if all_ok { 0 } else { 1 }
-            (out, rc)
+            if json {
+                let trunc = false
+                if budget.lines > 0 && results.len() > budget.lines {
+                    results.truncate(budget.lines)
+                    trunc = true
+                }
+                loop {
+                    let out = format_check_json_parts(all_ok, results.view_of(), budget_active || trunc, trunc)
+                    if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+                        return (out, rc)
+                    }
+                    if results.is_empty() {
+                        fail CliFail { code: "io_limit", msg: "JSON output exceeds --max-bytes (${budget.max_bytes} bytes)", path: .None }
+                    }
+                    results.truncate(results.len() - 1)
+                    trunc = true
+                }
+                ("", 2)
+            } else {
+                let report = CheckReport { compliant: all_ok, files: move results }
+                let (out, _) = budget.apply_text(format_check_text(report))
+                (out, rc)
+            }
         },
         .Compare { file_a, file_b, scan_isa, json } => {
             let info_a = inspect_file(file_a, scan_isa)?
             let info_b = inspect_file(file_b, scan_isa)?
             let cmp = compare_infos(info_a, info_b)
-            let out = if json {
-                format_compare_json(cmp)
+            if json {
+                let out = format_compare_json_budget(cmp, budget_active, false)
+                if budget.max_bytes > 0 && out.len() > budget.max_bytes {
+                    fail CliFail { code: "io_limit", msg: "JSON output exceeds --max-bytes (${budget.max_bytes} bytes)", path: .None }
+                }
+                (out, 0)
             } else {
-                format_compare_text(cmp)
+                let (out, _) = budget.apply_text(format_compare_text(cmp))
+                (out, 0)
             }
-            (out, 0)
         },
+    }
+}
+
+priv fn cmd_json_mode(cmd: Command) -> bool {
+    match cmd {
+        .Help => false,
+        .Inspect { json, .. } => json,
+        .Check { json, .. } => json,
+        .Compare { json, .. } => json,
     }
 }
 
 /// Runs `bbin` against `args` (excluding argv[0]), returning the process exit code.
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let cmd = parse_args(args) catch {
-        e => return bstdio.fail_usage("bbin", e.message()),
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bbin", json_hint, "usage_error", e.msg, .None, 2u8),
     }
-    let (output, rc) = execute(cmd) catch {
-        e => {
-            std.sys.Stdio.eprintln("bbin: ${e.message()}")
-            return 2
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bbin", bcore.format_version_output("bbin", bcore.TOOLKIT_VERSION, vjson))
+    }
+
+    let (cmd, budget) = parse_args_with_budget(args) catch {
+        e => return bio.emit_cli_error("bbin", json_hint, "usage_error", e.message(), .None, 2u8),
+    }
+    let json_mode = cmd_json_mode(cmd)
+    let (output, rc) = execute(cmd, budget) catch {
+        CliFail { code, msg, path } => {
+            return bio.emit_cli_error("bbin", json_mode, code, msg, path, 2u8)
         },
     }
-    let io_rc = bstdio.write_stdout("bbin", output)
+    let io_rc = bio.write_stdout("bbin", output)
     if io_rc != 0 {
         return 2
     }

@@ -7,9 +7,9 @@ Package {
     test_caps: [.Fs, .Stdio, .Random, .Scheduler]
     deps: [
         Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Path { path: "../../libs/bjson" }, caps: [] }
         Dep { name: "bseed", source: .Path { path: "../../libs/bseed" }, caps: [.Random] }
-        Dep { name: "bstdio", source: .Path { path: "../../libs/bstdio" }, caps: [.Stdio] }
-        Dep { name: "binput", source: .Path { path: "../../libs/binput" }, caps: [.Fs, .Stdio] }
+        Dep { name: "bio", source: .Path { path: "../../libs/bio" }, caps: [.Fs, .Stdio] }
         Dep { name: "ansi", source: .Blood, caps: [] }
     ]
     test_deps: [

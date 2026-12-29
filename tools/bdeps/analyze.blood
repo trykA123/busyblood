@@ -1,0 +1,410 @@
+/// Dependency graph queries (`summary`, `why`, `impact`, `dups`, `cycles`) and Mermaid builder.
+namespace bdeps
+
+/// Hub entry for `summary` (package with highest number of dependents).
+@derive(Eq, Show)
+pub struct HubEntry {
+    pub id: str,
+    pub dependents: u64,
+    pub dependencies: u64,
+}
+
+/// Summary report for `bdeps summary`.
+@derive(Eq, Show)
+pub struct SummaryReport {
+    pub format: str,
+    pub packages: u64,
+    pub unique_names: u64,
+    pub edges: u64,
+    pub roots: u64,
+    pub leaves: u64,
+    pub duplicate_names: u64,
+    pub cyclic: bool,
+    pub top_hubs: Vec<HubEntry>,
+}
+
+/// Shortest path report for `bdeps why`.
+@derive(Eq, Show)
+pub struct WhyReport {
+    pub format: str,
+    pub from: str,
+    pub to: str,
+    pub found: bool,
+    pub hops: u64,
+    pub path: Vec<str>,
+    pub mermaid: Option<str>,
+}
+
+/// One impacted dependent package for `bdeps impact`.
+@derive(Eq, Show)
+pub struct ImpactNode {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub distance: u64,
+}
+
+/// Blast-radius report for `bdeps impact`.
+@derive(Eq, Show)
+pub struct ImpactReport {
+    pub format: str,
+    pub target: str,
+    pub direct_dependents: u64,
+    pub transitive_dependents: u64,
+    pub affected_count: u64,
+    pub affected: Vec<ImpactNode>,
+    pub mermaid: Option<str>,
+}
+
+/// One duplicated package group with SemVer-ordered versions.
+@derive(Eq, Show)
+pub struct DupGroup {
+    pub name: str,
+    pub versions: Vec<str>,
+}
+
+/// Report for `bdeps dups`.
+@derive(Eq, Show)
+pub struct DupsReport {
+    pub format: str,
+    pub duplicate_packages: u64,
+    pub groups: Vec<DupGroup>,
+}
+
+/// Report for `bdeps cycles`.
+@derive(Eq, Show)
+pub struct CyclesReport {
+    pub format: str,
+    pub cyclic: bool,
+    pub cycle_count: u64,
+    pub cycles: Vec<Vec<str>>,
+}
+
+/// Resolves a user package selector (`name@version` or bare `name`) into all matching `NodeId`s.
+pub fn resolve_selector(dg: DepGraph, sel: str) -> Vec<graph.NodeId> {
+    if dg.id_map.get_cloned_str(sel) is .Some(list) {
+        return list
+    }
+    match dg.name_map.get_cloned_str(sel) {
+        .Some(list) => list,
+        .None => [],
+    }
+}
+
+priv fn compare_versions(a: str, b: str) -> Ordering {
+    let va = try semver.Version.parse(a)
+    let vb = try semver.Version.parse(b)
+    match (va, vb) {
+        (.Ok(sa), .Ok(sb)) => {
+            let ord = semver.Version.cmp_precedence(sa, sb)
+            if ord == .Equal {
+                if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            } else {
+                ord
+            }
+        },
+        _ => {
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        },
+    }
+}
+
+priv fn escape_mermaid_label(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '[' || b == ']' {
+            out.push("_")
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn build_mermaid_edges(dg: DepGraph, pairs: [(u64, u64)]) -> str {
+    let out = std.text.with_capacity(64 + pairs.len() * 48)
+    out.push("flowchart LR\n")
+    for p in pairs {
+        let (a, b) = p
+        let la = escape_mermaid_label(dg.nodes[a].id)
+        let lb = escape_mermaid_label(dg.nodes[b].id)
+        out.push("  n$a[\"$la\"] --> n$b[\"$lb\"]\n")
+    }
+    out
+}
+
+/// Computes high-level summary statistics and top hub packages.
+pub fn analyze_summary(dg: DepGraph) -> SummaryReport {
+    let n = dg.nodes.len()
+    let roots: u64 = 0
+    let leaves: u64 = 0
+    let hubs: Vec<HubEntry> = Vec.with_capacity(n)
+    for i in 0..n {
+        let nid = graph.NodeId.from_u32(i.to_u32())
+        let in_d = (try dg.g.in_degree(nid)).ok() ?? 0
+        let out_d = (try dg.g.out_degree(nid)).ok() ?? 0
+        if in_d == 0 { roots += 1 }
+        if out_d == 0 { leaves += 1 }
+        hubs.push(HubEntry { id: dg.nodes[i].id.clone(), dependents: in_d, dependencies: out_d })
+    }
+    hubs.sort_by({ a, b =>
+        if a.dependents > b.dependents { .Less }
+        else if a.dependents < b.dependents { .Greater }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    })
+    let dups = analyze_dups(dg)
+    let top_n = if hubs.len() > 20 { 20 } else { hubs.len() }
+    let top_hubs: Vec<HubEntry> = Vec.with_capacity(top_n)
+    for i in 0..top_n {
+        top_hubs.push(hubs[i].clone())
+    }
+    SummaryReport {
+        format: dg.format.clone(),
+        packages: n,
+        unique_names: dg.name_map.len(),
+        edges: dg.g.edge_count(),
+        roots,
+        leaves,
+        duplicate_names: dups.duplicate_packages,
+        cyclic: dg.g.is_cyclic(),
+        top_hubs,
+    }
+}
+
+/// Finds the shortest dependency path from `from_sel` to `to_sel` using `DiGraph.bfs_tree`.
+pub fn analyze_why(dg: DepGraph, from_sel: str, to_sel: str, emit_mermaid: bool) -> Result<WhyReport, str> {
+    let starts = resolve_selector(dg, from_sel)
+    if starts.is_empty() {
+        return .Err("package '$from_sel' not found in lockfile")
+    }
+    let targets = resolve_selector(dg, to_sel)
+    if targets.is_empty() {
+        return .Err("package '$to_sel' not found in lockfile")
+    }
+    let best: Option<Vec<graph.NodeId>> = .None
+    for s in starts {
+        let .Ok(tree) = try dg.g.bfs_tree(s) else { continue }
+        for t in targets {
+            if tree.path_to(t) is .Some(path) {
+                let take_it = match best {
+                    .None => true,
+                    .Some(cur) => path.len() < cur.len(),
+                }
+                if take_it {
+                    best = .Some(move path)
+                }
+            }
+        }
+    }
+    match best {
+        .None => .Ok(WhyReport {
+            format: dg.format.clone(),
+            from: from_sel.clone(),
+            to: to_sel.clone(),
+            found: false,
+            hops: 0,
+            path: [],
+            mermaid: if emit_mermaid { .Some("flowchart LR\n") } else { .None },
+        }),
+        .Some(ids) => {
+            let names: Vec<str> = Vec.with_capacity(ids.len())
+            let pairs: Vec<(u64, u64)> = []
+            for i in 0..ids.len() {
+                let idx = ids[i].index()
+                names.push(dg.nodes[idx].id.clone())
+                if i + 1 < ids.len() {
+                    pairs.push((idx, ids[i + 1].index()))
+                }
+            }
+            let hops = if names.len() > 0 { names.len() - 1 } else { 0 }
+            let mm: Option<str> = if emit_mermaid {
+                if pairs.is_empty() {
+                    let only = ids[0].index()
+                    let lbl = escape_mermaid_label(dg.nodes[only].id)
+                    .Some("flowchart LR\n  n$only[\"$lbl\"]\n")
+                } else {
+                    .Some(build_mermaid_edges(dg, pairs.view_of()))
+                }
+            } else {
+                .None
+            }
+            .Ok(WhyReport {
+                format: dg.format.clone(),
+                from: from_sel.clone(),
+                to: to_sel.clone(),
+                found: true,
+                hops,
+                path: names,
+                mermaid: mm,
+            })
+        },
+    }
+}
+
+/// Computes the reverse BFS blast radius of all dependents affected by `pkg_sel`.
+pub fn analyze_impact(mut dg: DepGraph, pkg_sel: str, emit_mermaid: bool) -> Result<ImpactReport, str> {
+    let seeds = resolve_selector(dg, pkg_sel)
+    if seeds.is_empty() {
+        return .Err("package '$pkg_sel' not found in lockfile")
+    }
+    let n = dg.nodes.len()
+    let best_dist: Vec<u64> = Vec.filled<u64>(n, std.u64.MAX)
+    let is_seed: Vec<bool> = Vec.filled<bool>(n, false)
+    for s in seeds {
+        is_seed[s.index()] = true
+        best_dist[s.index()] = 0
+    }
+
+    // Reverse edges in-place (O(1) zero-alloc in pkg/graph), traverse, then restore.
+    dg.g.reverse()
+    let rev_edges: Vec<(u64, u64)> = []
+    for s in seeds {
+        let .Ok(tree) = try dg.g.bfs_tree(s) else { continue }
+        let .Ok(visited) = try dg.g.bfs(s) else { continue }
+        for v in visited {
+            let vi = v.index()
+            if tree.distance(v) is .Some(d) {
+                if d < best_dist[vi] {
+                    best_dist[vi] = d
+                }
+                if emit_mermaid && d > 0 {
+                    if tree.predecessor(v) is .Some(pred) {
+                        rev_edges.push((vi, pred.index()))
+                    }
+                }
+            }
+        }
+    }
+    dg.g.reverse()
+
+    let raw_affected: Vec<ImpactNode> = []
+    for i in 0..n {
+        let d = best_dist[i]
+        if d > 0 && d < std.u64.MAX && !is_seed[i] {
+            let nd = dg.nodes[i]
+            raw_affected.push(ImpactNode {
+                id: nd.id.clone(),
+                name: nd.name.clone(),
+                version: nd.version.clone(),
+                distance: d,
+            })
+        }
+    }
+    raw_affected.sort_by({ a, b =>
+        if a.distance < b.distance { .Less }
+        else if a.distance > b.distance { .Greater }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    })
+
+    // Deduplicate display labels when multiple install paths share `name@version` (keeping min distance).
+    let seen_ids: std.SecureMap<str, bool> = std.SecureMap.with_key_and_capacity(dg.sip_key, raw_affected.len() + 1)
+    let affected: Vec<ImpactNode> = Vec.with_capacity(raw_affected.len())
+    let direct: u64 = 0
+    let transitive: u64 = 0
+    for item in raw_affected {
+        if seen_ids.contains_str(item.id) {
+            continue
+        }
+        seen_ids.insert(item.id.clone(), true)
+        if item.distance == 1 { direct += 1 } else { transitive += 1 }
+        affected.push(item.clone())
+    }
+
+    let mm: Option<str> = if emit_mermaid {
+        if rev_edges.is_empty() {
+            let s0 = seeds[0].index()
+            let lbl = escape_mermaid_label(dg.nodes[s0].id)
+            .Some("flowchart LR\n  n$s0[\"$lbl\"]\n")
+        } else {
+            .Some(build_mermaid_edges(dg, rev_edges.view_of()))
+        }
+    } else {
+        .None
+    }
+
+    .Ok(ImpactReport {
+        format: dg.format.clone(),
+        target: pkg_sel.clone(),
+        direct_dependents: direct,
+        transitive_dependents: transitive,
+        affected_count: affected.len(),
+        affected,
+        mermaid: mm,
+    })
+}
+
+/// Finds all package names appearing with more than 1 distinct version, ordered via SemVer precedence.
+pub fn analyze_dups(dg: DepGraph) -> DupsReport {
+    let ks = dg.name_map.keys_view()
+    let vs = dg.name_map.values_view()
+    let groups: Vec<DupGroup> = []
+    for i in 0..ks.len() {
+        let ids = vs[i]
+        if ids.len() <= 1 { continue }
+        let vers: Vec<str> = []
+        for nid in ids {
+            let v = dg.nodes[nid.index()].version.clone()
+            if !vers.contains(v) {
+                vers.push(move v)
+            }
+        }
+        if vers.len() > 1 {
+            vers.sort_by({ a, b => compare_versions(a, b) })
+            groups.push(DupGroup { name: ks[i].clone(), versions: vers })
+        }
+    }
+    groups.sort_by({ a, b =>
+        if a.versions.len() > b.versions.len() { .Less }
+        else if a.versions.len() < b.versions.len() { .Greater }
+        else if a.name < b.name { .Less }
+        else if a.name > b.name { .Greater }
+        else { .Equal }
+    })
+    DupsReport {
+        format: dg.format.clone(),
+        duplicate_packages: groups.len(),
+        groups,
+    }
+}
+
+/// Finds all directed cycles using iterative `DiGraph.tarjan_scc` (SCCs with len > 1 or self-loops).
+pub fn analyze_cycles(dg: DepGraph) -> CyclesReport {
+    let comps = dg.g.tarjan_scc()
+    let cycles: Vec<Vec<str>> = []
+    for i in 0..comps.len() {
+        let comp = comps.component(i)
+        if comp.len() > 1 {
+            let names: Vec<str> = Vec.with_capacity(comp.len())
+            for nid in comp {
+                names.push(dg.nodes[nid.index()].id.clone())
+            }
+            names.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+            cycles.push(move names)
+        } else if comp.len() == 1 {
+            let u = comp[0]
+            if dg.g.find_edge(u, u).is_some() {
+                cycles.push([dg.nodes[u.index()].id.clone()])
+            }
+        }
+    }
+    cycles.sort_by({ a, b =>
+        if a.len() > b.len() { .Less }
+        else if a.len() < b.len() { .Greater }
+        else if !a.is_empty() && !b.is_empty() {
+            if a[0] < b[0] { .Less } else if a[0] > b[0] { .Greater } else { .Equal }
+        } else {
+            .Equal
+        }
+    })
+    CyclesReport {
+        format: dg.format.clone(),
+        cyclic: !cycles.is_empty(),
+        cycle_count: cycles.len(),
+        cycles,
+    }
+}

@@ -1,0 +1,297 @@
+/// CLI entry point for `bjsonl`: streaming bounded-memory JSONL / NDJSON analyzer.
+namespace bjsonl
+
+@derive(Copy, Eq)
+priv enum Subcmd {
+    Schema,
+    Top,
+    Slice,
+    Audit,
+    Help,
+}
+
+priv struct CliConfig {
+    priv cmd: Subcmd,
+    priv input: Option<str>,
+    priv field: Option<str>,
+    priv grep: Option<str>,
+    priv sample: u64,
+    priv top_n: u64,
+    priv from_line: u64,
+    priv strict: bool,
+    priv as_json: bool,
+    priv budget: bcore.OutputBudget,
+}
+
+@cold
+priv fn help_text() -> str {
+    "bjsonl - streaming bounded-memory JSONL / NDJSON schema, top, slice, and transcript audit CLI\n\n"
+        .concat("USAGE:\n")
+        .concat("  bjsonl schema <FILE|-> [--sample N] [--strict] [--json]\n")
+        .concat("  bjsonl top <FILE|-> --field <KEY> [--top N] [--strict] [--json]\n")
+        .concat("  bjsonl slice <FILE|-> [--from N] [--lines N] [--grep STR] [--strict] [--json]\n")
+        .concat("  bjsonl audit <FILE|-> [--top N] [--strict] [--json]\n\n")
+        .concat("ALIASES:\n")
+        .concat("  info, inspect   Aliases for 'schema'\n\n")
+        .concat("OPTIONS:\n")
+        .concat("  --field KEY     Field name or dot-path for 'top'\n")
+        .concat("  --top N         Maximum histogram rows (default: 20)\n")
+        .concat("  --sample N      Stop schema inference after N valid records\n")
+        .concat("  --from N        1-based start line for 'slice' (default: 1)\n")
+        .concat("  --grep STR      Literal substring filter for 'slice'\n")
+        .concat("  --strict        Fail with exit 1 on the first malformed JSON line\n")
+        .concat("  --json          Emit compact JSON output\n")
+        .concat("  --lines N       Cap output lines (0 = unlimited)\n")
+        .concat("  --max-bytes N   Cap output bytes (0 = unlimited)\n")
+        .concat("  --quiet         Suppress non-error notices\n")
+        .concat("  -V, --version   Print version information\n")
+        .concat("  -h, --help      Show this help message\n")
+}
+
+priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
+    if args.is_empty() {
+        fail bcore.FlagError { msg: "missing subcommand (expected schema, top, slice, or audit)" }
+    }
+    let cur = bcore.ArgCursor.new(args)
+    let cmd: Subcmd = .Schema
+    let cmd_set = false
+    let pos: Vec<str> = []
+    let field: Option<str> = .None
+    let grep: Option<str> = .None
+    let sample: u64 = 0
+    let top_n: u64 = 20
+    let from_line: u64 = 1
+    let strict = false
+    let as_json = false
+    let budget = bcore.OutputBudget.default()
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline)?
+                    return CliConfig {
+                        cmd: .Help, input: .None, field: .None, grep: .None,
+                        sample: 0, top_n: 20, from_line: 1, strict: false,
+                        as_json: false, budget: bcore.OutputBudget.default(),
+                    }
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline)?
+                } else if name == "--strict" {
+                    strict = bcore.parse_bool_flag("--strict", move inline)?
+                } else if name == "--field" {
+                    field = .Some(cur.take_value("--field", move inline)?)
+                } else if name == "--grep" {
+                    grep = .Some(cur.take_value("--grep", move inline)?)
+                } else if name == "--top" {
+                    top_n = cur.take_u64("--top", move inline)?
+                } else if name == "--sample" {
+                    sample = cur.take_u64("--sample", move inline)?
+                } else if name == "--from" {
+                    from_line = cur.take_u64("--from", move inline)?
+                } else if budget.parse_flag(mut cur, name, inline.clone())? {
+                    ()
+                } else {
+                    fail bcore.FlagError { msg: "unknown option '$name'" }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && !cmd_set && pos.is_empty() {
+                    if value == "help" {
+                        return CliConfig {
+                            cmd: .Help, input: .None, field: .None, grep: .None,
+                            sample: 0, top_n: 20, from_line: 1, strict: false,
+                            as_json: false, budget: bcore.OutputBudget.default(),
+                        }
+                    } else if value == "schema" || value == "info" || value == "inspect" {
+                        cmd = .Schema; cmd_set = true; continue
+                    } else if value == "top" {
+                        cmd = .Top; cmd_set = true; continue
+                    } else if value == "slice" {
+                        cmd = .Slice; cmd_set = true; continue
+                    } else if value == "audit" {
+                        cmd = .Audit; cmd_set = true; continue
+                    } else {
+                        fail bcore.FlagError { msg: "unknown subcommand '$value' (expected schema, top, slice, or audit)" }
+                    }
+                }
+                pos.push(move value)
+            },
+        }
+    }
+
+    if !cmd_set {
+        fail bcore.FlagError { msg: "missing subcommand (expected schema, top, slice, or audit)" }
+    }
+    if pos.len() > 1 {
+        fail bcore.FlagError { msg: "unexpected extra argument '${pos[1]}'" }
+    }
+    let input: Option<str> = if pos.len() == 1 { .Some(pos[0].clone()) } else { .None }
+    if cmd is .Top {
+        let valid_field = match field {
+            .Some(f) => !f.is_empty(),
+            .None => false,
+        }
+        if !valid_field {
+            fail bcore.FlagError { msg: "top requires --field <KEY>" }
+        }
+    }
+    CliConfig {
+        cmd, input, field, grep, sample, top_n, from_line, strict, as_json, budget,
+    }
+}
+
+@cold
+priv fn emit_scan_error(err: ScanError, path_opt: Option<str>, as_json: bool) -> u8 needs { std.sys.Stdio } {
+    match err {
+        .TtyInput => bio.emit_cli_error(
+            "bjsonl", as_json, "tty_input",
+            bcore.CliError.TtyInput.message(),
+            .None, 2u8,
+        ),
+        .Io { err: ioe } => {
+            let p: Option<str> = if !ioe.path.is_empty() { .Some(ioe.path.clone()) } else { path_opt }
+            bio.emit_cli_error(
+                "bjsonl", as_json, bcore.io_error_code(ioe.kind),
+                bcore.format_io_error(ioe), p, 1u8,
+            )
+        },
+        .LineTooLong { line, max_bytes } => {
+            let ce = bjson.CliErrorJson {
+                code: "io_limit",
+                message: "line $line exceeds maximum line length ($max_bytes bytes)",
+                path: path_opt.clone(),
+                line: .Some(line.to_u32()),
+                col: .None,
+                legacy_error_field: false,
+            }
+            bio.emit_cli_error_full("bjsonl", as_json, ce, 1u8)
+        },
+        .Parse { line, msg } => {
+            let ce = bjson.CliErrorJson {
+                code: "parse_error",
+                message: msg.clone(),
+                path: path_opt.clone(),
+                line: .Some(line.to_u32()),
+                col: .None,
+                legacy_error_field: false,
+            }
+            bio.emit_cli_error_full("bjsonl", as_json, ce, 1u8)
+        },
+    }
+}
+
+priv fn emit_output(raw: str, as_json: bool, budget: bcore.OutputBudget) -> u8 needs { std.sys.Stdio } {
+    if as_json {
+        return bio.write_stdout("bjsonl", raw)
+    }
+    let (bounded, _) = budget.apply_text(raw)
+    bio.write_stdout("bjsonl", bounded)
+}
+
+/// Executes `bjsonl` with explicit arguments (excluding argv[0]).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bjsonl", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bjsonl", bcore.format_version_output("bjsonl", bcore.TOOLKIT_VERSION, vjson))
+    }
+
+    let cfg = parse_args(args) catch {
+        e => return bio.emit_cli_error("bjsonl", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if cfg.cmd is .Help {
+        return bio.write_stdout("bjsonl", help_text())
+    }
+
+    let sip_key = bseed.random_sip_key() catch {
+        e => return bio.emit_cli_error("bjsonl", cfg.as_json, "io_error", bseed.format_random_error(e), .None, 1u8),
+    }
+
+    match cfg.cmd {
+        .Schema => {
+            let acc = SchemaAcc.new(sip_key, cfg.sample)
+            let scan_res = try scan_input_lines(cfg.input.clone(), { ln, raw =>
+                acc.feed_line(ln, raw, cfg.strict)?
+            })
+            if scan_res is .Err(e) {
+                return emit_scan_error(e, cfg.input, cfg.as_json)
+            }
+            let report = acc.finish(cfg.budget.lines)
+            if cfg.as_json {
+                match format_schema_json(report, cfg.budget) {
+                    .Ok(s) => emit_output(s, true, cfg.budget),
+                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, cfg.input, 2u8),
+                }
+            } else {
+                emit_output(format_schema_text(report), false, cfg.budget)
+            }
+        },
+        .Top => {
+            let field = cfg.field ?? ""
+            let acc = TopAcc.new(sip_key, field)
+            let scan_res = try scan_input_lines(cfg.input.clone(), { ln, raw =>
+                acc.feed_line(ln, raw, cfg.strict)?
+                true
+            })
+            if scan_res is .Err(e) {
+                return emit_scan_error(e, cfg.input, cfg.as_json)
+            }
+            let report = acc.finish(cfg.top_n)
+            if cfg.as_json {
+                match format_top_json(report, cfg.budget) {
+                    .Ok(s) => emit_output(s, true, cfg.budget),
+                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, cfg.input, 2u8),
+                }
+            } else {
+                emit_output(format_top_text(report), false, cfg.budget)
+            }
+        },
+        .Slice => {
+            let acc = SliceAcc.new(cfg.from_line, cfg.budget.lines, cfg.grep)
+            let scan_res = try scan_input_lines(cfg.input.clone(), { ln, raw =>
+                acc.feed_line(ln, raw, cfg.strict)?
+            })
+            if scan_res is .Err(e) {
+                return emit_scan_error(e, cfg.input, cfg.as_json)
+            }
+            let report = acc.finish()
+            if cfg.as_json {
+                match format_slice_json(report, cfg.budget) {
+                    .Ok(s) => emit_output(s, true, cfg.budget),
+                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, cfg.input, 2u8),
+                }
+            } else {
+                emit_output(format_slice_text(report), false, cfg.budget)
+            }
+        },
+        .Audit => {
+            let acc = AuditAcc.new(sip_key)
+            let scan_res = try scan_input_lines(cfg.input.clone(), { ln, raw =>
+                acc.feed_line(ln, raw, cfg.strict)?
+                true
+            })
+            if scan_res is .Err(e) {
+                return emit_scan_error(e, cfg.input, cfg.as_json)
+            }
+            let report = acc.finish(cfg.top_n)
+            if cfg.as_json {
+                match format_audit_json(report, cfg.budget) {
+                    .Ok(s) => emit_output(s, true, cfg.budget),
+                    .Err(msg) => bio.emit_cli_error("bjsonl", true, "io_limit", msg, cfg.input, 2u8),
+                }
+            } else {
+                emit_output(format_audit_text(report), false, cfg.budget)
+            }
+        },
+        .Help => bio.write_stdout("bjsonl", help_text()),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live } {
+        run_cli(std.os.args())
+    }
+}

@@ -1,0 +1,18 @@
+/// bwatch: bounded one-shot filesystem waiter with debounce coalescing, gitignore support, and overflow reporting.
+Package {
+    name: "bwatch"
+    src: "."
+    entry: "bwatch.main"
+    caps: [.Env, .Fs, .Clock, .Stdio]
+    test_caps: [.Env, .Fs, .Clock, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Path { path: "../../libs/bjson" }, caps: [] }
+        Dep { name: "bio", source: .Path { path: "../../libs/bio" }, caps: [.Fs, .Stdio] }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../../libs/btest" }, caps: [] }
+    ]
+}

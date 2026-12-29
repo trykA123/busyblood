@@ -1,0 +1,17 @@
+/// bjsonl: streaming bounded-memory JSONL / NDJSON schema, top-value, slice, and transcript audit CLI.
+Package {
+    name: "bjsonl"
+    src: "."
+    entry: "bjsonl.main"
+    caps: [.Env, .Fs, .Stdio, .Random]
+    test_caps: [.Env, .Fs, .Stdio, .Random]
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Path { path: "../../libs/bjson" }, caps: [] }
+        Dep { name: "bseed", source: .Path { path: "../../libs/bseed" }, caps: [.Random] }
+        Dep { name: "bio", source: .Path { path: "../../libs/bio" }, caps: [.Fs, .Stdio] }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../../libs/btest" }, caps: [] }
+    ]
+}

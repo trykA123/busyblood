@@ -1,0 +1,14 @@
+/// bio: unified bounded file mapping, pseudo-file probing, broken-pipe-safe stdio, and input selection.
+Package {
+    name: "bio"
+    src: "."
+    caps: [.Fs, .Stdio]
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Path { path: "../bjson" }, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../btest" }, caps: [] }
+    ]
+}

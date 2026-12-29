@@ -195,7 +195,7 @@ test "cli: -- option termination and boolean --json=true|false contract" {
     assert(c3 is .Audit { archive: .Some("--help"), .. })
 
     let c4 = parse_args(["inspect", "a.tar", "--json=true", "--top=5", "--prefix", "src/"])?
-    assert(c4 is .Inspect { archive: .Some("a.tar"), top_n: 5, prefix: .Some("src/"), json: true })
+    assert(c4 is .Inspect { archive: .Some("a.tar"), top_n: 5, prefix: .Some("src/"), json: true, .. })
 
     let c5 = parse_args(["inspect", "a.tar", "--json=false"])?
     assert(c5 is .Inspect { json: false, .. })
@@ -505,7 +505,8 @@ test "regression: zip64 unresolved sentinel, local header mismatch/extra overlap
     provide { std.sys.MemFs, std.sys.Stdio.Capture, btest.FailingRandom } {
         std.sys.Fs.write("/safe.tar", raw_tar)?
         assert(run(["audit", "/safe.tar", "--json"]) == 2u8)
-        assert(std.sys.Stdio.Capture.stderr_text()?.contains("randomness"))
+        assert(std.sys.Stdio.Capture.stderr_text()? == "")
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("randomness"))
     }
 
     // 2. P1 #4: AuditState member-count budget, retained-byte budget, and deep path (>128 components)
@@ -769,6 +770,154 @@ test "regression r2: ZIP data-descriptor flag/descriptor validation and USTAR pr
             std.sys.Stdio.Capture.clear_stdout()
             assert(run(["audit", p.clone(), "--json"]) == 1u8)
             assert(std.sys.Stdio.Capture.stdout_text()?.contains("ustar prefix field"))
+        }
+    }
+}
+
+test "barc m2: version flags, info alias, CliErrorJson, and barc cat across tar/tar.gz/tar.zst/zip" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        assert(run(["--version"]) == 0u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("barc ${bcore.TOOLKIT_VERSION}"))
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert(run(["-V", "--json"]) == 0u8)
+        let vc = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert(vc.field("name")?.as_str()? == "barc")
+        assert(vc.field("version")?.as_str()? == bcore.TOOLKIT_VERSION)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert(run(["--version=bad", "--json"]) == 2u8)
+        assert(std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "usage_error")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Create tar, tar.gz, tar.zst, and zip with text + binary entries
+        let t: Vec<u8> = []
+        append_tar_entry(mut t, b"dir/hello.txt", '0', b"", b"line1\nline2\nline3\n")
+        append_tar_entry(mut t, b"bin.dat", '0', b"", b"\x00\x01\x02\xff")
+        append_tar_eoa(mut t, 2)
+        std.sys.Fs.write("/m2.tar", t)?
+        std.sys.Fs.write("/m2.tar.gz", std.compress.gzip.compress(t.view_of()))?
+        std.sys.Fs.write("/m2.tar.zst", std.compress.zstd.compress(t.view_of()))?
+        std.sys.Fs.write("/m2.zip", make_raw_zip(b"dir/hello.txt", b"line1\nline2\nline3\n", true, 0o100644u32 << 16u32, false, false, b""))?
+
+        // `info` alias for `inspect`
+        assert(run(["info", "/m2.tar", "--json"]) == 0u8)
+        assert(std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("format")?.as_str()? == "tar")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // `cat` across all 4 archive formats
+        for arch in ["/m2.tar", "/m2.tar.gz", "/m2.tar.zst", "/m2.zip"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert(run(["cat", arch.clone(), "dir/hello.txt", "--lines", "2", "--json"]) == 0u8)
+            let ccur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+            assert(ccur.field("ok")?.as_bool()? == true)
+            assert(ccur.field("size")?.as_u64()? == 18)
+            assert(ccur.field("shown_bytes")?.as_u64()? == 12)
+            assert(ccur.field("truncated")?.as_bool()? == true)
+            assert(ccur.field("binary")?.as_bool()? == false)
+            assert(ccur.field("content")?.as_str()? == "line1\nline2\n")
+        }
+
+        // `cat` binary entry encodes base64 in --json
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["cat", "/m2.tar", "bin.dat", "--json"]) == 0u8)
+        let bcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert(bcur.field("binary")?.as_bool()? == true)
+        assert(bcur.field("encoding")?.as_str()? == "base64")
+        assert(bcur.field("content")?.as_str()? == "AAEC/w==")
+
+        // `cat` --max-bytes cap
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["cat", "/m2.zip", "dir/hello.txt", "--max-bytes", "5"]) == 0u8)
+        assert(std.sys.Stdio.Capture.stdout_text()? == "line1")
+
+        // `cat` missing entry -> exit 1 with code: entry_not_found
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert(run(["cat", "/m2.tar", "nope.txt", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stderr_text()? == "")
+        assert(std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "entry_not_found")
+
+        // `cat` rejects Zip-Slip target operand -> exit 2
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["cat", "/m2.tar", "../evil.txt", "--json"]) == 2u8)
+        assert(std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "usage_error")
+
+        // Missing archive -> exit 2 with io_not_found on stdout, empty stderr
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert(run(["inspect", "/missing.tar", "--json"]) == 2u8)
+        assert(std.sys.Stdio.Capture.stderr_text()? == "")
+        assert(std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_not_found")
+    }
+}
+
+test "barc r1 regressions: inspect --top emits truncated; cat preserves UTF-8 boundaries and --lines across tar/gz/zst/zip" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        // Multi-byte UTF-8 text: 'c'(1) 'a'(1) 'f'(1) 'é'(2: bytes 3..5) '\n'(1: byte 5) '日'(3: bytes 6..9) '🚀'(4: bytes 9..13) '\n'(1: byte 13) "end\n"
+        let utf8_body = std.bytes.of_str("caf\u{00e9}\n\u{65e5}\u{1f680}\nend\n")
+        let t: Vec<u8> = []
+        append_tar_entry(mut t, b"u.txt", '0', b"", utf8_body.view_of())
+        append_tar_entry(mut t, b"bin.dat", '0', b"", b"ab\xff\xfe\x01")
+        append_tar_eoa(mut t, 2)
+        std.sys.Fs.write("/u.tar", t)?
+        std.sys.Fs.write("/u.tar.gz", std.compress.gzip.compress(t.view_of()))?
+        std.sys.Fs.write("/u.tar.zst", std.compress.zstd.compress(t.view_of()))?
+        std.sys.Fs.write("/u.zip", make_raw_zip(b"u.txt", utf8_body.view_of(), true, 0o100644u32 << 16u32, false, false, b""))?
+        std.sys.Fs.write("/b.zip", make_raw_zip(b"bin.dat", b"ab\xff\xfe\x01", true, 0o100644u32 << 16u32, false, false, b""))?
+
+        // 1. inspect --top alone emits truncated: true / false accurately
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["inspect", "/u.tar", "--top", "1", "--json"]) == 0u8)
+        let it1 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert(it1.field("truncated")?.as_bool()? == true)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["inspect", "/u.tar", "--top", "10", "--json"]) == 0u8)
+        let it2 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert(it2.field("truncated")?.as_bool()? == false)
+
+        // 2. Across tar, tar.gz, tar.zst, and zip: mid-UTF-8 --max-bytes stays text (binary: false), valid UTF-8, and honors --lines
+        for arch in ["/u.tar", "/u.tar.gz", "/u.tar.zst", "/u.zip"] {
+            // Cut inside 2-byte 'é' (max-bytes=4 -> backs off to "caf", 3 bytes)
+            std.sys.Stdio.Capture.clear_stdout()
+            assert(run(["cat", arch.clone(), "u.txt", "--max-bytes", "4", "--json"]) == 0u8)
+            let c4 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+            assert(c4.field("binary")?.as_bool()? == false)
+            assert(c4.field("truncated")?.as_bool()? == true)
+            assert(c4.field("shown_bytes")?.as_u64()? == 3)
+            assert(c4.field("content")?.as_str()? == "caf")
+
+            // Cut inside 3-byte '日' with --lines 1 (max-bytes=7 -> backs off to "café\n", lines=1 keeps line 1)
+            std.sys.Stdio.Capture.clear_stdout()
+            assert(run(["cat", arch.clone(), "u.txt", "--lines", "1", "--max-bytes", "7", "--json"]) == 0u8)
+            let c7 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+            assert(c7.field("binary")?.as_bool()? == false)
+            assert(c7.field("truncated")?.as_bool()? == true)
+            assert(c7.field("shown_bytes")?.as_u64()? == 6)
+            assert(c7.field("content")?.as_str()? == "caf\u{00e9}\n")
+
+            // Cut inside 4-byte '🚀' (max-bytes=11) with --lines 1 -> keeps exact 1 line valid UTF-8
+            std.sys.Stdio.Capture.clear_stdout()
+            assert(run(["cat", arch.clone(), "u.txt", "--lines", "1", "--max-bytes", "11", "--json"]) == 0u8)
+            let c11 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+            assert(c11.field("binary")?.as_bool()? == false)
+            assert(c11.field("truncated")?.as_bool()? == true)
+            assert(c11.field("content")?.as_str()? == "caf\u{00e9}\n")
+
+            // Raw text mode cut inside 4-byte '🚀' (max-bytes=11) emits valid UTF-8 "café\n日"
+            std.sys.Stdio.Capture.clear_stdout()
+            assert(run(["cat", arch.clone(), "u.txt", "--max-bytes", "11"]) == 0u8)
+            assert(std.sys.Stdio.Capture.stdout_text()? == "caf\u{00e9}\n\u{65e5}")
+        }
+
+        // 3. Genuine binary bytes cut by --max-bytes remain binary Base64 (never misclassified as text)
+        for barch in ["/u.tar", "/b.zip"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert(run(["cat", barch.clone(), "bin.dat", "--max-bytes", "3", "--json"]) == 0u8)
+            let cb = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+            assert(cb.field("binary")?.as_bool()? == true)
+            assert(cb.field("encoding")?.as_str()? == "base64")
         }
     }
 }

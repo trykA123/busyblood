@@ -1,0 +1,169 @@
+/// Unit and CLI integration tests for `busyblood`.
+namespace busyblood
+
+priv fn matched_tool(q: str) -> str {
+    match resolve_for_query(q) {
+        .Some(m) => m.tool,
+        .None => "",
+    }
+}
+
+test "tool_catalog covers all 20 tools plus busyblood and resolve_for_query maps extensions and topics" {
+    let cat = tool_catalog()
+    assert cat.len() == 21
+
+    assert matched_tool(".yml") == "byq"
+    assert matched_tool("YAML") == "byq"
+    assert matched_tool(".xml") == "bxml"
+    assert matched_tool(".jsonl") == "bjsonl"
+    assert matched_tool(".ndjson") == "bjsonl"
+    assert matched_tool("Cargo.lock") == "bdeps"
+    assert matched_tool("package.lock") == "bdeps"
+    assert matched_tool("package-lock.json") == "bdeps"
+    assert matched_tool("pty") == "bpty"
+    assert matched_tool("vt") == "bpty"
+    assert matched_tool("watch") == "bwatch"
+    assert matched_tool("inotify") == "bwatch"
+    assert matched_tool(".sqlite") == "bsql"
+    assert matched_tool(".db") == "bsql"
+    assert matched_tool(".env") == "benv"
+    assert matched_tool(".toml") == "benv"
+    assert matched_tool(".png") == "bimg"
+    assert matched_tool("svg") == "bimg"
+    assert matched_tool(".mmd") == "bmermaid"
+    assert matched_tool(".pdf") == "bpdf"
+    assert matched_tool(".parquet") == "bparq"
+    assert matched_tool(".gguf") == "bgguf"
+    assert matched_tool(".tar.gz") == "barc"
+    assert matched_tool(".zip") == "barc"
+    assert matched_tool(".log") == "blog"
+    assert matched_tool(".md") == "bdoc"
+    assert matched_tool("elf") == "bbin"
+    assert matched_tool("git") == "bgit"
+    assert matched_tool("diff") == "bdiff"
+    assert matched_tool("code") == "bmap"
+    assert resolve_for_query("unknown_xyz").is_none()
+
+    // Capability inventory matches package.blood manifests: 0 .Net, .Process ONLY bpty, .Clock ONLY bsql/bpty/bwatch
+    let saw_bsql = false
+    let saw_barc = false
+    let saw_bb = false
+    let saw_bpty = false
+    let saw_bwatch = false
+    let saw_bjsonl = false
+    let saw_bdeps = false
+    for t in cat {
+        assert !t.caps.contains("Net")
+        if t.caps.contains("Process") {
+            assert t.name == "bpty"
+        }
+        if t.caps.contains("Clock") {
+            assert t.name == "bsql" || t.name == "bpty" || t.name == "bwatch"
+        }
+        if t.name == "bsql" {
+            saw_bsql = true
+            assert t.caps.contains("Random") && t.caps.contains("Clock")
+        } else if t.name == "barc" {
+            saw_barc = true
+            assert t.caps.contains("Random")
+        } else if t.name == "bjsonl" {
+            saw_bjsonl = true
+            assert t.caps.len() == 4 && t.caps.contains("Random")
+        } else if t.name == "bdeps" {
+            saw_bdeps = true
+            assert t.caps.len() == 3
+        } else if t.name == "bpty" {
+            saw_bpty = true
+            assert t.caps.contains("Process") && t.caps.contains("Clock")
+        } else if t.name == "bwatch" {
+            saw_bwatch = true
+            assert t.caps.contains("Clock") && !t.caps.contains("Process")
+        } else if t.name == "busyblood" {
+            saw_bb = true
+            assert t.caps.len() == 2 && t.caps.contains("Env") && t.caps.contains("Stdio")
+        }
+    }
+    assert saw_bsql && saw_barc && saw_bb && saw_bpty && saw_bwatch && saw_bjsonl && saw_bdeps
+}
+
+test "busyblood CLI cheatsheet, list, for, version, help, budget, and error JSON" {
+    provide { std.sys.Stdio.Capture } {
+        // 1. Default / --cheatsheet
+        assert run_cli([]) == 0
+        let cs = std.sys.Stdio.Capture.stdout_text()?
+        assert cs.contains("blog") && cs.contains("bimg") && cs.contains("busyblood")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["--cheatsheet"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == cs
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. --list text & --json
+        assert run_cli(["--list"]) == 0
+        let list_txt = std.sys.Stdio.Capture.stdout_text()?
+        assert list_txt.contains("bparq") && list_txt.contains("bmermaid")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["--list", "--json"]) == 0
+        let cur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert cur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+        assert cur.field("total")?.as_u64()? == 21
+        assert cur.field("shown")?.as_u64()? == 21
+        assert cur.field("tools")?.index(0)?.field("name")?.as_str()? == "blog"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 3. --list --lines 3 --json sets truncated=true
+        assert run_cli(["--list", "--lines", "3", "--json"]) == 0
+        let lcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert lcur.field("shown")?.as_u64()? == 3
+        assert lcur.field("truncated")?.as_bool()? == true
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 4. for <ext|topic> [--json] and unknown -> exit 1
+        assert run_cli(["for", ".yml", "--json"]) == 0
+        let fcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert fcur.field("ok")?.as_bool()?
+        assert fcur.field("tool")?.as_str()? == "byq"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["for", "nope_ext", "--json"]) == 1
+        let ecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !ecur.field("ok")?.as_bool()?
+        assert ecur.field("code")?.as_str()? == "entry_not_found"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 5. --version, -V, --version --json, --version=x
+        assert run_cli(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("busyblood ${bcore.TOOLKIT_VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["-V"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("busyblood ${bcore.TOOLKIT_VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["--version", "--json"]) == 0
+        let vcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vcur.field("name")?.as_str()? == "busyblood"
+        assert vcur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["--version=1", "--json"]) == 2
+        let vecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vecur.field("code")?.as_str()? == "usage_error"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 6. --help and -- --help
+        assert run_cli(["--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("USAGE:")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["--", "--help", "--json"]) == 2
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 7. --max-bytes too small fails closed with io_limit
+        assert run_cli(["--list", "--max-bytes", "8", "--json"]) == 2
+        let mcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert mcur.field("code")?.as_str()? == "io_limit"
+    }
+}

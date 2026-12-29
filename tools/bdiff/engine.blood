@@ -80,18 +80,6 @@ pub fn compute_summary(a: [u8], b: [u8], context: u64) -> DiffSummary {
     }
 }
 
-/// Appends `raw` as a quoted JSON string via `bjson.push_json_bytes_lossy`.
-@inline
-pub fn push_json_bytes(mut out: std.bytes.Bytes, raw: [u8]) {
-    bjson.push_json_bytes_lossy(mut out, raw)
-}
-
-/// Appends a UTF-8 `str` as a JSON string literal via `bjson.push_json_str_lossy`.
-@inline
-pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
-    bjson.push_json_str_lossy(mut out, s)
-}
-
 /// Renders compact human-readable stat output.
 pub fn format_stat_text(old_label: str, new_label: str, s: DiffSummary) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + 96)
@@ -130,13 +118,42 @@ pub fn format_stat_text(old_label: str, new_label: str, s: DiffSummary) -> std.b
     out
 }
 
+/// Renders compact tab-separated porcelain stat output (`added\tremoved\thunks\told\tnew\n`).
+@cold
+pub fn format_stat_porcelain(old_label: str, new_label: str, s: DiffSummary) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + 32)
+    out.push_u64(s.added)
+    out.push_byte('\t')
+    out.push_u64(s.removed)
+    out.push_byte('\t')
+    out.push_u64(s.hunk_count)
+    out.push_byte('\t')
+    out.push_str(old_label)
+    out.push_byte('\t')
+    out.push_str(new_label)
+    out.push_byte('\n')
+    out
+}
+
 /// Renders deterministic compact JSON for `stat` (and `diff --stat --json`).
 pub fn format_stat_json(old_label: str, new_label: str, s: DiffSummary) -> std.bytes.Bytes {
+    format_stat_json_budget(old_label, new_label, s, false, false)
+}
+
+/// Renders deterministic compact JSON for `stat` with optional `"truncated"` field.
+@cold
+priv fn format_stat_json_budget(
+    old_label: str,
+    new_label: str,
+    s: DiffSummary,
+    emit_truncated: bool,
+    truncated: bool,
+) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + 192)
     out.push_str("{\"old\":")
-    push_json_str(mut out, old_label)
+    bjson.push_json_str_lossy(mut out, old_label)
     out.push_str(",\"new\":")
-    push_json_str(mut out, new_label)
+    bjson.push_json_str_lossy(mut out, new_label)
     out.push_str(",\"identical\":")
     out.push_str(if s.identical { "true" } else { "false" })
     out.push_str(",\"binary\":")
@@ -151,6 +168,10 @@ pub fn format_stat_json(old_label: str, new_label: str, s: DiffSummary) -> std.b
     out.push_u64(s.removed)
     out.push_str(",\"hunk_count\":")
     out.push_u64(s.hunk_count)
+    if emit_truncated {
+        out.push_str(",\"truncated\":")
+        out.push_str(if truncated { "true" } else { "false" })
+    }
     out.push_str("}\n")
     out
 }
@@ -221,7 +242,7 @@ priv fn push_json_hunk_line(
         .None => out.push_str("null"),
     }
     out.push_str(",\"text\":")
-    push_json_bytes(mut out, body)
+    bjson.push_json_bytes_lossy(mut out, body)
     if !has_nl {
         out.push_str(",\"no_newline\":true")
     }
@@ -229,15 +250,33 @@ priv fn push_json_hunk_line(
 }
 
 /// Renders structured deterministic JSON for `bdiff diff --json`.
-pub fn format_diff_json(a: [u8], b: [u8], old_label: str, new_label: str, context: u64) -> std.bytes.Bytes {
+priv fn format_diff_json(a: [u8], b: [u8], old_label: str, new_label: str, context: u64) -> std.bytes.Bytes {
+    format_diff_json_budget(a, b, old_label, new_label, context, 0, 0) catch {
+        bcore.StreamLimitError { .. } => std.bytes.Bytes.new(),
+    }
+}
+
+/// Renders structured deterministic JSON for `bdiff diff --json`, enforcing `--lines` and `--max-bytes`.
+/// Fails with `bcore.StreamLimitError` if even the minimal JSON envelope exceeds `max_bytes`.
+@cold
+pub fn format_diff_json_budget(
+    a: [u8],
+    b: [u8],
+    old_label: str,
+    new_label: str,
+    context: u64,
+    max_lines: u64,
+    max_bytes: u64,
+) -> std.bytes.Bytes fails { bcore.StreamLimitError } {
+    let budget_active = max_lines > 0 || max_bytes > 0
     let same = bytes_identical(a, b)
     let bin = is_binary(a) || (!same && is_binary(b))
     if same || bin {
-        let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + 200)
+        let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + 210)
         out.push_str("{\"old\":")
-        push_json_str(mut out, old_label)
+        bjson.push_json_str_lossy(mut out, old_label)
         out.push_str(",\"new\":")
-        push_json_str(mut out, new_label)
+        bjson.push_json_str_lossy(mut out, new_label)
         out.push_str(",\"identical\":")
         out.push_str(if same { "true" } else { "false" })
         out.push_str(",\"binary\":")
@@ -246,31 +285,36 @@ pub fn format_diff_json(a: [u8], b: [u8], old_label: str, new_label: str, contex
         out.push_u64(a.len)
         out.push_str(",\"new_bytes\":")
         out.push_u64(b.len)
-        out.push_str(",\"added\":0,\"removed\":0,\"hunk_count\":0,\"hunks\":[]}\n")
+        out.push_str(",\"added\":0,\"removed\":0,\"hunk_count\":0,\"hunks\":[]")
+        if budget_active {
+            out.push_str(",\"truncated\":false")
+        }
+        out.push_str("}\n")
+        if max_bytes > 0 && out.len() > max_bytes {
+            fail bcore.StreamLimitError { max_bytes }
+        }
         return out
     }
     let c = diff.compare(a, b, diff.Options {}, context)
     let added: u64 = 0
     let removed: u64 = 0
-    let hunks_buf = std.bytes.Bytes.with_capacity(512)
-    let hunk_count: u64 = 0
+    let hunk_jsons: Vec<std.bytes.Bytes> = []
     let at: u64 = 0
     while c.next(a, b, context, mut at) is .Some(sec) {
-        if hunk_count > 0 { hunks_buf.push_byte(',') }
-        hunk_count += 1
+        let hb = std.bytes.Bytes.with_capacity(256)
         let a_count = sec.a1 - sec.a0
         let b_count = sec.b1 - sec.b0
         let a_start = if a_count == 0 { sec.a0 } else { sec.a0 + 1 }
         let b_start = if b_count == 0 { sec.b0 } else { sec.b0 + 1 }
-        hunks_buf.push_str("{\"old_start\":")
-        hunks_buf.push_u64(a_start)
-        hunks_buf.push_str(",\"old_count\":")
-        hunks_buf.push_u64(a_count)
-        hunks_buf.push_str(",\"new_start\":")
-        hunks_buf.push_u64(b_start)
-        hunks_buf.push_str(",\"new_count\":")
-        hunks_buf.push_u64(b_count)
-        hunks_buf.push_str(",\"lines\":[")
+        hb.push_str("{\"old_start\":")
+        hb.push_u64(a_start)
+        hb.push_str(",\"old_count\":")
+        hb.push_u64(a_count)
+        hb.push_str(",\"new_start\":")
+        hb.push_u64(b_start)
+        hb.push_str(",\"new_count\":")
+        hb.push_u64(b_count)
+        hb.push_str(",\"lines\":[")
         let first_line = true
         let parts = sec.parts()
         for k in 0..parts {
@@ -282,7 +326,7 @@ pub fn format_diff_json(a: [u8], b: [u8], old_label: str, new_label: str, contex
                         let bi = e.b_start + j
                         let lo = c.left[ai]
                         let hi = c.left[ai + 1]
-                        push_json_hunk_line(mut hunks_buf, first_line, "context", .Some(ai + 1), .Some(bi + 1), a[lo..hi])
+                        push_json_hunk_line(mut hb, first_line, "context", .Some(ai + 1), .Some(bi + 1), a[lo..hi])
                         first_line = false
                     }
                 },
@@ -292,7 +336,7 @@ pub fn format_diff_json(a: [u8], b: [u8], old_label: str, new_label: str, contex
                         let ai = e.a_start + j
                         let lo = c.left[ai]
                         let hi = c.left[ai + 1]
-                        push_json_hunk_line(mut hunks_buf, first_line, "delete", .Some(ai + 1), .None, a[lo..hi])
+                        push_json_hunk_line(mut hb, first_line, "delete", .Some(ai + 1), .None, a[lo..hi])
                         first_line = false
                     }
                 },
@@ -302,31 +346,59 @@ pub fn format_diff_json(a: [u8], b: [u8], old_label: str, new_label: str, contex
                         let bi = e.b_start + j
                         let lo = c.right[bi]
                         let hi = c.right[bi + 1]
-                        push_json_hunk_line(mut hunks_buf, first_line, "insert", .None, .Some(bi + 1), b[lo..hi])
+                        push_json_hunk_line(mut hb, first_line, "insert", .None, .Some(bi + 1), b[lo..hi])
                         first_line = false
                     }
                 },
             }
         }
-        hunks_buf.push_str("]}")
+        hb.push_str("]}")
+        hunk_jsons.push(move hb)
     }
-    let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + hunks_buf.len() + 200)
-    out.push_str("{\"old\":")
-    push_json_str(mut out, old_label)
-    out.push_str(",\"new\":")
-    push_json_str(mut out, new_label)
-    out.push_str(",\"identical\":false,\"binary\":false,\"old_bytes\":")
-    out.push_u64(a.len)
-    out.push_str(",\"new_bytes\":")
-    out.push_u64(b.len)
-    out.push_str(",\"added\":")
-    out.push_u64(added)
-    out.push_str(",\"removed\":")
-    out.push_u64(removed)
-    out.push_str(",\"hunk_count\":")
-    out.push_u64(hunk_count)
-    out.push_str(",\"hunks\":[")
-    out.push_bytes(hunks_buf.view_of())
-    out.push_str("]}\n")
-    out
+
+    let total_hunks = hunk_jsons.len()
+    let keep_hunks = total_hunks
+    let truncated = false
+    if max_lines > 0 && keep_hunks > max_lines {
+        keep_hunks = max_lines
+        truncated = true
+    }
+
+    loop {
+        let hunks_buf = std.bytes.Bytes.with_capacity(512)
+        for hi in 0..keep_hunks {
+            if hi > 0 { hunks_buf.push_byte(',') }
+            hunks_buf.push_bytes(hunk_jsons[hi].view_of())
+        }
+        let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + hunks_buf.len() + 240)
+        out.push_str("{\"old\":")
+        bjson.push_json_str_lossy(mut out, old_label)
+        out.push_str(",\"new\":")
+        bjson.push_json_str_lossy(mut out, new_label)
+        out.push_str(",\"identical\":false,\"binary\":false,\"old_bytes\":")
+        out.push_u64(a.len)
+        out.push_str(",\"new_bytes\":")
+        out.push_u64(b.len)
+        out.push_str(",\"added\":")
+        out.push_u64(added)
+        out.push_str(",\"removed\":")
+        out.push_u64(removed)
+        out.push_str(",\"hunk_count\":")
+        out.push_u64(total_hunks)
+        if budget_active {
+            out.push_str(",\"truncated\":")
+            out.push_str(if truncated { "true" } else { "false" })
+        }
+        out.push_str(",\"hunks\":[")
+        out.push_bytes(hunks_buf.view_of())
+        out.push_str("]}\n")
+        if max_bytes == 0 || out.len() <= max_bytes {
+            return out
+        }
+        if keep_hunks == 0 {
+            fail bcore.StreamLimitError { max_bytes }
+        }
+        keep_hunks -= 1
+        truncated = true
+    }
 }

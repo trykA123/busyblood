@@ -1,0 +1,251 @@
+/// Text and compact JSON renderers for `bjsonl` honoring `--lines` and `--max-bytes` budgets.
+namespace bjsonl
+
+priv fn push_count_array(mut w: bjson.PrettyJson, items: [CountEntry], count: u64) {
+    if count == 0 {
+        w.empty_array()
+        return ()
+    }
+    w.begin_array()
+    for i in 0..count {
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("value", true); w.str_val(items[i].name)
+        w.key("count", false); w.u64_val(items[i].count)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Renders `SchemaReport` as compact JSON respecting `budget.max_bytes`.
+pub fn format_schema_json(r: SchemaReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let count = r.fields.len()
+    if budget.lines > 0 && budget.lines < count {
+        count = budget.lines
+    }
+    loop {
+        let w = bjson.PrettyJson.with_capacity(256 + count * 64, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(true)
+        w.key("lines_total", false); w.u64_val(r.lines_total)
+        w.key("valid_lines", false); w.u64_val(r.valid_lines)
+        w.key("malformed_lines", false); w.u64_val(r.malformed_lines)
+        w.key("empty_lines", false); w.u64_val(r.empty_lines)
+        w.key("non_object_lines", false); w.u64_val(r.non_object_lines)
+        w.key("fields_total", false); w.u64_val(r.fields_total)
+        w.key("shown", false); w.u64_val(count)
+        w.key("truncated", false); w.bool_val(r.truncated || count < r.fields.len())
+        w.key("fields", false)
+        if count == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..count {
+                let f = r.fields[i]
+                w.sep(i == 0)
+                w.begin_object()
+                w.key("path", true); w.str_val(f.path)
+                w.key("count", false); w.u64_val(f.count)
+                w.key("types", false)
+                w.begin_array()
+                for j in 0..f.types.len() {
+                    w.sep(j == 0)
+                    w.str_val(f.types[j])
+                }
+                w.end_array()
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+        w.newline()
+        let out = w.into_str()
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+            return .Ok(move out)
+        }
+        if count == 0 {
+            return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)")
+        }
+        count -= 1
+    }
+}
+
+/// Renders `SchemaReport` as human-readable text.
+pub fn format_schema_text(r: SchemaReport) -> str {
+    let out = std.text.with_capacity(256 + r.fields.len() * 48)
+    out.push("lines: ${r.lines_total} valid=${r.valid_lines} malformed=${r.malformed_lines} fields=${r.fields_total}\n")
+    for f in r.fields {
+        let ts = std.text.join(f.types, "|")
+        out.push("  ${f.path} (${f.count}): $ts\n")
+    }
+    out
+}
+
+/// Renders `TopReport` as compact JSON respecting `budget.max_bytes`.
+pub fn format_top_json(r: TopReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let count = r.values.len()
+    if budget.lines > 0 && budget.lines < count {
+        count = budget.lines
+    }
+    loop {
+        let w = bjson.PrettyJson.with_capacity(256 + count * 48, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(true)
+        w.key("field", false); w.str_val(r.field)
+        w.key("lines_total", false); w.u64_val(r.lines_total)
+        w.key("valid_lines", false); w.u64_val(r.valid_lines)
+        w.key("malformed_lines", false); w.u64_val(r.malformed_lines)
+        w.key("matched_lines", false); w.u64_val(r.matched_lines)
+        w.key("missing_field", false); w.u64_val(r.missing_field)
+        w.key("distinct_values", false); w.u64_val(r.distinct_values)
+        w.key("shown", false); w.u64_val(count)
+        w.key("truncated", false); w.bool_val(r.truncated || count < r.values.len())
+        w.key("values", false); push_count_array(mut w, r.values.view_of(), count)
+        w.end_object()
+        w.newline()
+        let out = w.into_str()
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+            return .Ok(move out)
+        }
+        if count == 0 {
+            return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)")
+        }
+        count -= 1
+    }
+}
+
+/// Renders `TopReport` as human-readable text.
+pub fn format_top_text(r: TopReport) -> str {
+    let out = std.text.with_capacity(192 + r.values.len() * 40)
+    out.push("field: ${r.field} matched=${r.matched_lines} missing=${r.missing_field} distinct=${r.distinct_values}\n")
+    for v in r.values {
+        out.push("  ${v.count}\t${v.name}\n")
+    }
+    out
+}
+
+/// Renders `SliceReport` as compact JSON respecting `budget.max_bytes`.
+pub fn format_slice_json(r: SliceReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let count = r.records.len()
+    loop {
+        let w = bjson.PrettyJson.with_capacity(256 + count * 96, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(true)
+        w.key("from", false); w.u64_val(r.from)
+        w.key("lines_total", false); w.u64_val(r.lines_total)
+        w.key("matched_lines", false); w.u64_val(r.matched_lines)
+        w.key("malformed_lines", false); w.u64_val(r.malformed_lines)
+        w.key("shown", false); w.u64_val(count)
+        w.key("truncated", false); w.bool_val(r.truncated || count < r.records.len())
+        w.key("records", false)
+        if count == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..count {
+                let rec = r.records[i]
+                w.sep(i == 0)
+                w.begin_object()
+                w.key("line", true); w.u64_val(rec.line)
+                w.key("valid", false); w.bool_val(rec.valid)
+                w.key("raw", false); w.str_val(rec.raw)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+        w.newline()
+        let out = w.into_str()
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+            return .Ok(move out)
+        }
+        if count == 0 {
+            return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)")
+        }
+        count -= 1
+    }
+}
+
+/// Renders `SliceReport` as raw JSONL lines.
+pub fn format_slice_text(r: SliceReport) -> str {
+    let out = std.text.with_capacity(r.records.len() * 80)
+    for rec in r.records {
+        out.push(rec.raw)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn push_tool_array(mut w: bjson.PrettyJson, items: [CountEntry], count: u64) {
+    if count == 0 {
+        w.empty_array()
+        return ()
+    }
+    w.begin_array()
+    for i in 0..count {
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("name", true); w.str_val(items[i].name)
+        w.key("count", false); w.u64_val(items[i].count)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Renders `AuditReport` as compact JSON respecting `budget.max_bytes`.
+pub fn format_audit_json(r: AuditReport, budget: bcore.OutputBudget) -> Result<str, str> {
+    let nt = r.top_tools.len()
+    let nf = r.top_fallbacks.len()
+    if budget.lines > 0 {
+        if budget.lines < nt { nt = budget.lines }
+        if budget.lines < nf { nf = budget.lines }
+    }
+    loop {
+        let w = bjson.PrettyJson.with_capacity(256 + (nt + nf) * 48, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(true)
+        w.key("lines_total", false); w.u64_val(r.lines_total)
+        w.key("valid_lines", false); w.u64_val(r.valid_lines)
+        w.key("malformed_lines", false); w.u64_val(r.malformed_lines)
+        w.key("busyblood_total", false); w.u64_val(r.busyblood_total)
+        w.key("fallback_total", false); w.u64_val(r.fallback_total)
+        w.key("adoption_pct", false); w.raw(bcore.fmt_fixed2(r.adoption_pct))
+        w.key("top_tools", false); push_tool_array(mut w, r.top_tools.view_of(), nt)
+        w.key("top_fallbacks", false); push_tool_array(mut w, r.top_fallbacks.view_of(), nf)
+        let trunc = r.truncated || nt < r.top_tools.len() || nf < r.top_fallbacks.len()
+        w.key("truncated", false); w.bool_val(trunc)
+        w.end_object()
+        w.newline()
+        let out = w.into_str()
+        if budget.max_bytes == 0 || out.len() <= budget.max_bytes {
+            return .Ok(move out)
+        }
+        if nt > 0 {
+            nt -= 1
+        } else if nf > 0 {
+            nf -= 1
+        } else {
+            return .Err("JSON output exceeds --max-bytes (${budget.max_bytes} bytes)")
+        }
+    }
+}
+
+/// Renders `AuditReport` as human-readable telemetry summary.
+pub fn format_audit_text(r: AuditReport) -> str {
+    let out = std.text.with_capacity(256)
+    out.push("lines: ${r.lines_total} valid=${r.valid_lines} malformed=${r.malformed_lines}\n")
+    out.push("calls: busyblood=${r.busyblood_total} fallback=${r.fallback_total} adoption=${bcore.fmt_fixed2(r.adoption_pct)}%\n")
+    if !r.top_tools.is_empty() {
+        out.push("top_tools:\n")
+        for t in r.top_tools {
+            out.push("  ${t.count}\t${t.name}\n")
+        }
+    }
+    if !r.top_fallbacks.is_empty() {
+        out.push("top_fallbacks:\n")
+        for f in r.top_fallbacks {
+            out.push("  ${f.count}\t${f.name}\n")
+        }
+    }
+    out
+}

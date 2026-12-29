@@ -15,6 +15,7 @@ pub enum Subcmd {
     Log
     Files
     Branches
+    Diff
     Help
 }
 
@@ -23,28 +24,54 @@ pub enum Subcmd {
 pub struct CliArgs {
     pub cmd: Subcmd
     pub path: str
+    pub has_c_dir: bool
+    pub has_pos_path: bool
+    pub c_dirs: Vec<str>
+    pub rev_range: Option<str>
+    pub changed_hunks: Option<str>
+    pub exts: Vec<str>
     pub log_n: u64
     pub max_files: u64
+    pub max_files_set: bool
     pub prefix: str
     pub json: bool
+    pub assert_clean: bool
+    pub collapse_untracked: bool
+    pub exclude_untracked_dirs: Vec<str>
+    pub stat: bool
+    pub porcelain: bool
+    pub budget: bcore.OutputBudget
 }
 
 /// Builds usage help text for `bgit`.
 pub fn usage_text() -> str {
     let s: str = "bgit - one-shot read-only Git repository and worktree snapshotter\n\n"
     s.push("Usage:\n")
-    s.push("  bgit [-C PATH] [snap] [PATH] [--log N] [--max-files N] [--json]\n")
-    s.push("  bgit [-C PATH] status [PATH] [--max-files N] [--json]\n")
+    s.push("  bgit [-C PATH] [snap] [PATH] [--log N] [--max-files N] [--changed-hunks A..B] [--ext EXT] [--assert-clean] [--json]\n")
+    s.push("  bgit [-C PATH] status [PATH] [--max-files N] [--porcelain] [--stat] [--assert-clean] [--json]\n")
+    s.push("  bgit [-C PATH] diff [<A..B>] [PATH] [--ext EXT] [--stat] [--json]\n")
     s.push("  bgit [-C PATH] log [PATH] [-n N] [--json]\n")
     s.push("  bgit [-C PATH] files [PATH] [--prefix P] [--json]\n")
     s.push("  bgit [-C PATH] branches [PATH] [--json]\n\n")
     s.push("Options:\n")
-    s.push("  -C PATH          Run as if bgit was started in PATH (before or after subcommand)\n")
-    s.push("  --log N, -n N    Number of commits to show (default: 5)\n")
-    s.push("  --max-files N    Max file paths per status bucket (default: 50)\n")
-    s.push("  --prefix P       Filter tracked files by path prefix (for `files`)\n")
-    s.push("  --json           Emit structured JSON output\n")
-    s.push("  -h, --help       Show this help message\n")
+    s.push("  -C PATH                   Run as if bgit was started in PATH (before or after subcommand)\n")
+    s.push("  --log N, -n N             Number of commits to show (default: 5)\n")
+    s.push("  --max-files N             Max file paths per status bucket (default: 50)\n")
+    s.push("  --assert-clean            Exit 1 if working tree has staged, unstaged, untracked, or conflict changes\n")
+    s.push("  --no-collapse-untracked   Do not collapse build/large untracked directories\n")
+    s.push("  --all-untracked           Alias for --no-collapse-untracked\n")
+    s.push("  --exclude-untracked-dir D Collapse untracked files under directory D\n")
+    s.push("  --changed-hunks A..B      Attach diff hunks for rev range A..B in `snap`\n")
+    s.push("  --ext EXT                 Filter diff/changed-hunks by extension (repeatable, comma-separated)\n")
+    s.push("  --stat                    Emit per-file +/- summary (for `status` / `diff`)\n")
+    s.push("  --porcelain               Emit Git porcelain v1 status lines (for `status`)\n")
+    s.push("  --prefix P                Filter tracked files by path prefix (for `files`)\n")
+    s.push("  --lines N                 Cap output lines (`0` = unlimited)\n")
+    s.push("  --max-bytes N             Cap output bytes (`0` = unlimited)\n")
+    s.push("  --quiet                   Suppress non-error informational warnings\n")
+    s.push("  --json                    Emit structured JSON output\n")
+    s.push("  -V, --version             Print version information\n")
+    s.push("  -h, --help                Show this help message\n")
     s
 }
 
@@ -55,24 +82,32 @@ priv fn match_subcmd(word: str) -> Option<Subcmd> {
     if word == "log" { return .Some(.Log) }
     if word == "files" { return .Some(.Files) }
     if word == "branches" { return .Some(.Branches) }
+    if word == "diff" { return .Some(.Diff) }
     if word == "help" { return .Some(.Help) }
     .None
 }
 
-/// Combines a `-C` directory with a previously specified `-C` directory, matching `git -C`.
-priv fn push_c_path(cur: Option<str>, next_dir: str) -> Result<Option<str>, str> {
+/// Combines a `-C` directory with previously specified `-C` directories, matching `git -C`,
+/// and records every intermediate directory for fail-closed validation.
+priv fn push_c_path(mut c_dirs: Vec<str>, next_dir: str) -> Result<(), str> {
     if next_dir.len() == 0 {
         return .Err("bgit: -C requires a non-empty path")
     }
-    match cur {
-        .Some(prev) => {
-            if std.path.is_abs(next_dir) {
-                .Ok(.Some(next_dir.clone()))
-            } else {
-                .Ok(.Some(std.path.join(prev, next_dir)))
-            }
-        },
-        .None => .Ok(.Some(next_dir.clone())),
+    let step_path: str = if c_dirs.is_empty() || std.path.is_abs(next_dir) {
+        next_dir.clone()
+    } else {
+        std.path.join(c_dirs[c_dirs.len() - 1], next_dir)
+    }
+    c_dirs.push(move step_path)
+    .Ok(())
+}
+
+priv fn push_ext_arg(mut exts: Vec<str>, raw: str) {
+    for part in raw.split(",") {
+        let p = part.trim()
+        if !p.is_empty() {
+            exts.push(p)
+        }
     }
 }
 
@@ -81,12 +116,22 @@ pub fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
     let cur = bcore.ArgCursor.new(args)
     let cmd: Subcmd = .Snap
     let cmd_explicit = false
-    let c_path: Option<str> = .None
+    let c_dirs: Vec<str> = []
     let pos_path: Option<str> = .None
+    let rev_range: Option<str> = .None
+    let changed_hunks: Option<str> = .None
+    let exts: Vec<str> = []
     let log_n: u64 = DEFAULT_LOG_N
     let max_files: u64 = DEFAULT_MAX_FILES
+    let max_files_set = false
     let prefix: str = ""
     let json = false
+    let assert_clean = false
+    let collapse_untracked = true
+    let exclude_untracked_dirs: Vec<str> = []
+    let stat = false
+    let porcelain = false
+    let budget = bcore.OutputBudget.default()
     let help = false
 
     while cur.next() is .Some(item) {
@@ -94,28 +139,44 @@ pub fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
             .Flag { name, inline } => {
                 if name == "-C" {
                     let v = cur.take_value("-C", move inline) catch { e => return .Err("bgit: ${e.msg}") }
-                    match push_c_path(c_path, v) {
-                        .Ok(updated) => c_path = updated,
-                        .Err(e) => return .Err(e),
-                    }
+                    if push_c_path(mut c_dirs, v) is .Err(e) { return .Err(e) }
                 } else if bcore.strip_short_attached(name, "-C") is .Some(v) {
                     let full_path = match inline {
                         .Some(rest) => "${v}=${rest}",
                         .None => move v,
                     }
-                    match push_c_path(c_path, full_path) {
-                        .Ok(updated) => c_path = updated,
-                        .Err(e) => return .Err(e),
-                    }
+                    if push_c_path(mut c_dirs, full_path) is .Err(e) { return .Err(e) }
                 } else if name == "--help" || name == "-h" {
                     bcore.reject_flag_value(name, inline) catch { e => return .Err("bgit: ${e.msg}") }
                     help = true
                 } else if name == "--json" {
                     json = bcore.parse_bool_flag("--json", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                } else if name == "--assert-clean" {
+                    assert_clean = bcore.parse_bool_flag("--assert-clean", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                } else if name == "--no-collapse-untracked" || name == "--all-untracked" {
+                    let v = bcore.parse_bool_flag(name, move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                    collapse_untracked = !v
+                } else if name == "--exclude-untracked-dir" {
+                    let d = cur.take_value("--exclude-untracked-dir", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                    if d.trim().is_empty() { return .Err("bgit: --exclude-untracked-dir requires a non-empty path") }
+                    exclude_untracked_dirs.push(d.trim())
+                } else if name == "--changed-hunks" {
+                    let rng = cur.take_value("--changed-hunks", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                    changed_hunks = .Some(move rng)
+                } else if name == "--ext" {
+                    let e_val = cur.take_value("--ext", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                    push_ext_arg(mut exts, e_val)
+                } else if name == "--stat" {
+                    stat = bcore.parse_bool_flag("--stat", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                } else if name == "--porcelain" {
+                    porcelain = bcore.parse_bool_flag("--porcelain", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                } else if budget.parse_flag(mut cur, name, inline.clone()) catch { e => return .Err("bgit: ${e.msg}") } {
+                    ()
                 } else if name == "--log" || name == "-n" {
                     log_n = cur.take_u64(name, move inline) catch { e => return .Err("bgit: ${e.msg}") }
                 } else if name == "--max-files" {
                     max_files = cur.take_u64("--max-files", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                    max_files_set = true
                 } else if name == "--prefix" {
                     prefix = cur.take_value("--prefix", move inline) catch { e => return .Err("bgit: ${e.msg}") }
                 } else {
@@ -123,12 +184,16 @@ pub fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
                 }
             },
             .Pos { value, after_dd } => {
-                if !after_dd && !cmd_explicit && pos_path is .None {
+                if !after_dd && !cmd_explicit && pos_path is .None && rev_range is .None {
                     if match_subcmd(value) is .Some(sc) {
                         cmd = sc
                         cmd_explicit = true
                         continue
                     }
+                }
+                if cmd is .Diff && rev_range is .None && value.contains("..") {
+                    rev_range = .Some(move value)
+                    continue
                 }
                 if pos_path is .Some(_) {
                     return .Err("bgit: unexpected extra argument '${value}'")
@@ -139,73 +204,773 @@ pub fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
     }
 
     if help { cmd = .Help }
-    let path: str = match (c_path, pos_path) {
-        (.Some(base), .Some(rel)) => if std.path.is_abs(rel) { rel } else { std.path.join(base, rel) },
-        (.Some(base), .None) => base,
-        (.None, .Some(p)) => p,
-        (.None, .None) => ".",
+    if !(cmd is .Help) {
+        if changed_hunks is .Some(ch) {
+            if !(cmd is .Snap) {
+                return .Err("bgit: --changed-hunks is only valid for 'snap'")
+            }
+            let _ = parse_rev_range_pair(ch) catch { _ => return .Err("bgit: invalid --changed-hunks range '$ch' (expected <base>..<head>)") }
+        }
+        if cmd is .Diff {
+            if rev_range is .Some(rr) {
+                let _ = parse_rev_range_pair(rr) catch { _ => return .Err("bgit: invalid revision range '$rr' (expected <base>..<head>)") }
+            }
+        }
+        if assert_clean && !(cmd is .Snap | .Status) {
+            return .Err("bgit: --assert-clean is only valid for 'snap' or 'status'")
+        }
+        if porcelain && !(cmd is .Status) {
+            return .Err("bgit: --porcelain is only valid for 'status'")
+        }
+        if porcelain && json {
+            return .Err("bgit: --porcelain and --json are mutually exclusive")
+        }
+        if porcelain && stat {
+            return .Err("bgit: --porcelain and --stat are mutually exclusive")
+        }
     }
-    .Ok(CliArgs { cmd, path, log_n, max_files, prefix, json })
+
+    let has_c_dir = !c_dirs.is_empty()
+    let has_pos_path = pos_path.is_some()
+    let path: str = match (has_c_dir, pos_path) {
+        (true, .Some(rel)) => if std.path.is_abs(rel) { rel } else { std.path.join(c_dirs[c_dirs.len() - 1], rel) },
+        (true, .None) => c_dirs[c_dirs.len() - 1].clone(),
+        (false, .Some(p)) => p,
+        (false, .None) => ".",
+    }
+    .Ok(CliArgs {
+        cmd,
+        path,
+        has_c_dir,
+        has_pos_path,
+        c_dirs,
+        rev_range,
+        changed_hunks,
+        exts,
+        log_n,
+        max_files,
+        max_files_set,
+        prefix,
+        json,
+        assert_clean,
+        collapse_untracked,
+        exclude_untracked_dirs,
+        stat,
+        porcelain,
+        budget,
+    })
 }
 
-priv fn execute_cmd(parsed: CliArgs) -> Result<str, str> needs { std.sys.Fs } {
+priv struct ExecErr {
+    priv code: str,
+    priv msg: str,
+    priv path: Option<str>,
+    priv rc: u8,
+}
+
+@cold
+priv fn git_error_code(e: git.Error) -> str {
+    match e {
+        .NotARepo => "not_a_repo",
+        .BadRevSpec | .RefNotFound | .BadRef | .ObjectNotFound | .AmbiguousPrefix | .InvalidOid => "parse_error",
+        _ => "parse_error",
+    }
+}
+
+@cold
+priv fn inject_dirty_json(raw: str) -> str {
+    if raw.starts_with("{") {
+        let rest = raw[1..raw.len()]
+        "{\"ok\":false,\"code\":\"dirty_worktree\",\"message\":\"working tree is dirty\",$rest"
+    } else {
+        raw.clone()
+    }
+}
+
+@cold
+priv fn inject_truncated_json(raw: str, truncated: bool) -> str {
+    if raw.ends_with("}\n") {
+        let pre = raw[0..raw.len() - 2]
+        if truncated { "${pre},\"truncated\":true}\n" } else { "${pre},\"truncated\":false}\n" }
+    } else {
+        raw.clone()
+    }
+}
+
+@cold
+priv fn encode_json_envelope(raw: str, dirty_fail: bool, emit_trunc: bool, truncated: bool) -> str {
+    let s = "${raw}\n"
+    if dirty_fail { s = inject_dirty_json(s) }
+    if emit_trunc { s = inject_truncated_json(s, truncated) }
+    s
+}
+
+@cold
+priv fn io_limit_err(max_bytes: u64) -> ExecErr {
+    ExecErr { code: "io_limit", msg: "JSON output exceeds --max-bytes (${max_bytes} bytes)", path: .None, rc: 2u8 }
+}
+
+@cold
+priv fn max_status_bucket_len(st: StatusSummary) -> u64 {
+    let m = st.staged_files.len()
+    if st.unstaged_files.len() > m { m = st.unstaged_files.len() }
+    if st.untracked_files.len() > m { m = st.untracked_files.len() }
+    if st.untracked_dirs.len() > m { m = st.untracked_dirs.len() }
+    if st.conflict_files.len() > m { m = st.conflict_files.len() }
+    m
+}
+
+@cold
+priv fn cap_status_summary(orig: StatusSummary, cap: u64) -> (StatusSummary, bool) {
+    let trimmed = false
+    let staged_files = if orig.staged_files.len() > cap { trimmed = true; orig.staged_files.slice(0, cap) } else { orig.staged_files.clone() }
+    let unstaged_files = if orig.unstaged_files.len() > cap { trimmed = true; orig.unstaged_files.slice(0, cap) } else { orig.unstaged_files.clone() }
+    let untracked_files = if orig.untracked_files.len() > cap { trimmed = true; orig.untracked_files.slice(0, cap) } else { orig.untracked_files.clone() }
+    let untracked_dirs = if orig.untracked_dirs.len() > cap { trimmed = true; orig.untracked_dirs.slice(0, cap) } else { orig.untracked_dirs.clone() }
+    let conflict_files = if orig.conflict_files.len() > cap { trimmed = true; orig.conflict_files.slice(0, cap) } else { orig.conflict_files.clone() }
+    let capped = StatusSummary {
+        clean: orig.clean,
+        staged: orig.staged,
+        unstaged: orig.unstaged,
+        untracked: orig.untracked,
+        conflicts: orig.conflicts,
+        max_files: orig.max_files,
+        staged_files,
+        unstaged_files,
+        untracked_files,
+        untracked_dirs,
+        conflict_files,
+    }
+    (move capped, trimmed)
+}
+
+@cold
+priv fn encode_files_json_budget(rep: FilesReport, budget: bcore.OutputBudget) -> str fails { ExecErr } {
+    let emit_trunc = budget.lines > 0 || budget.max_bytes > 0
+    let orig = rep.files.clone()
+    let keep = if budget.lines > 0 && orig.len() > budget.lines { budget.lines } else { orig.len() }
+    let truncated = keep < orig.len()
+    let cur = FilesReport { root: rep.root.clone(), prefix: rep.prefix.clone(), count: rep.count, files: orig.slice(0, keep) }
+    let s = encode_json_envelope(std.json.encode(cur), false, emit_trunc, truncated)
+    if budget.max_bytes == 0 || s.len() <= budget.max_bytes { return s }
+
+    let z = FilesReport { root: rep.root.clone(), prefix: rep.prefix.clone(), count: rep.count, files: [] }
+    let s0 = encode_json_envelope(std.json.encode(z), false, true, orig.len() > 0)
+    if s0.len() > budget.max_bytes { fail io_limit_err(budget.max_bytes) }
+    let best = move s0
+    let lo: u64 = 0
+    let hi: u64 = keep
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let c = FilesReport { root: rep.root.clone(), prefix: rep.prefix.clone(), count: rep.count, files: orig.slice(0, mid) }
+        let cand = encode_json_envelope(std.json.encode(c), false, true, mid < orig.len())
+        if cand.len() <= budget.max_bytes {
+            best = move cand
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    best
+}
+
+@cold
+priv fn encode_log_json_budget(rep: LogReport, budget: bcore.OutputBudget) -> str fails { ExecErr } {
+    let emit_trunc = budget.lines > 0 || budget.max_bytes > 0
+    let orig = rep.commits.clone()
+    let keep = if budget.lines > 0 && orig.len() > budget.lines { budget.lines } else { orig.len() }
+    let truncated = keep < orig.len()
+    let cur = LogReport { root: rep.root.clone(), branch: rep.branch.clone(), head_short: rep.head_short.clone(), commits: orig.slice(0, keep) }
+    let s = encode_json_envelope(std.json.encode(cur), false, emit_trunc, truncated)
+    if budget.max_bytes == 0 || s.len() <= budget.max_bytes { return s }
+
+    let z = LogReport { root: rep.root.clone(), branch: rep.branch.clone(), head_short: rep.head_short.clone(), commits: [] }
+    let s0 = encode_json_envelope(std.json.encode(z), false, true, orig.len() > 0)
+    if s0.len() > budget.max_bytes { fail io_limit_err(budget.max_bytes) }
+    let best = move s0
+    let lo: u64 = 0
+    let hi: u64 = keep
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let c = LogReport { root: rep.root.clone(), branch: rep.branch.clone(), head_short: rep.head_short.clone(), commits: orig.slice(0, mid) }
+        let cand = encode_json_envelope(std.json.encode(c), false, true, mid < orig.len())
+        if cand.len() <= budget.max_bytes {
+            best = move cand
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    best
+}
+
+@cold
+priv fn encode_branches_json_budget(rep: BranchesReport, budget: bcore.OutputBudget) -> str fails { ExecErr } {
+    let emit_trunc = budget.lines > 0 || budget.max_bytes > 0
+    let orig = rep.branches.clone()
+    let keep = if budget.lines > 0 && orig.len() > budget.lines { budget.lines } else { orig.len() }
+    let truncated = keep < orig.len()
+    let cur = BranchesReport { root: rep.root.clone(), head: rep.head.clone(), count: rep.count, branches: orig.slice(0, keep) }
+    let s = encode_json_envelope(std.json.encode(cur), false, emit_trunc, truncated)
+    if budget.max_bytes == 0 || s.len() <= budget.max_bytes { return s }
+
+    let z = BranchesReport { root: rep.root.clone(), head: rep.head.clone(), count: rep.count, branches: [] }
+    let s0 = encode_json_envelope(std.json.encode(z), false, true, orig.len() > 0)
+    if s0.len() > budget.max_bytes { fail io_limit_err(budget.max_bytes) }
+    let best = move s0
+    let lo: u64 = 0
+    let hi: u64 = keep
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let c = BranchesReport { root: rep.root.clone(), head: rep.head.clone(), count: rep.count, branches: orig.slice(0, mid) }
+        let cand = encode_json_envelope(std.json.encode(c), false, true, mid < orig.len())
+        if cand.len() <= budget.max_bytes {
+            best = move cand
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    best
+}
+
+@cold
+priv fn encode_diff_json_budget(rep: DiffReport, budget: bcore.OutputBudget) -> str fails { ExecErr } {
+    let emit_trunc = budget.lines > 0 || budget.max_bytes > 0
+    let orig = rep.files.clone()
+    let keep = if budget.lines > 0 && orig.len() > budget.lines { budget.lines } else { orig.len() }
+    let truncated = keep < orig.len()
+    let cur = DiffReport {
+        root: rep.root.clone(),
+        range: rep.range.clone(),
+        files_changed: rep.files_changed,
+        total_added: rep.total_added,
+        total_removed: rep.total_removed,
+        files: orig.slice(0, keep),
+    }
+    let s = encode_json_envelope(std.json.encode(cur), false, emit_trunc, truncated)
+    if budget.max_bytes == 0 || s.len() <= budget.max_bytes { return s }
+
+    let z = DiffReport {
+        root: rep.root.clone(),
+        range: rep.range.clone(),
+        files_changed: rep.files_changed,
+        total_added: rep.total_added,
+        total_removed: rep.total_removed,
+        files: [],
+    }
+    let s0 = encode_json_envelope(std.json.encode(z), false, true, orig.len() > 0)
+    if s0.len() > budget.max_bytes { fail io_limit_err(budget.max_bytes) }
+    let best = move s0
+    let lo: u64 = 0
+    let hi: u64 = keep
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let c = DiffReport {
+            root: rep.root.clone(),
+            range: rep.range.clone(),
+            files_changed: rep.files_changed,
+            total_added: rep.total_added,
+            total_removed: rep.total_removed,
+            files: orig.slice(0, mid),
+        }
+        let cand = encode_json_envelope(std.json.encode(c), false, true, mid < orig.len())
+        if cand.len() <= budget.max_bytes {
+            best = move cand
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    best
+}
+
+@cold
+priv fn encode_status_json_budget(
+    rep: StatusReport,
+    dirty_fail: bool,
+    max_files_set: bool,
+    budget: bcore.OutputBudget,
+) -> str fails { ExecErr } {
+    let orig_st = rep.status.clone()
+    let init_trunc = status_is_truncated(orig_st)
+    let emit_trunc = budget.lines > 0 || budget.max_bytes > 0 || max_files_set || init_trunc
+    let max_len = max_status_bucket_len(orig_st)
+    let cap = if budget.lines > 0 && max_len > budget.lines { budget.lines } else { max_len }
+    let (cur_st, trimmed) = cap_status_summary(orig_st, cap)
+    let cur = StatusReport {
+        root: rep.root.clone(),
+        branch: rep.branch.clone(),
+        detached: rep.detached,
+        unborn: rep.unborn,
+        head_short: rep.head_short.clone(),
+        status: move cur_st,
+    }
+    let s = encode_json_envelope(std.json.encode(cur), dirty_fail, emit_trunc, init_trunc || trimmed)
+    if budget.max_bytes == 0 || s.len() <= budget.max_bytes { return s }
+
+    let (z_st, z_trim) = cap_status_summary(orig_st, 0)
+    let z = StatusReport {
+        root: rep.root.clone(),
+        branch: rep.branch.clone(),
+        detached: rep.detached,
+        unborn: rep.unborn,
+        head_short: rep.head_short.clone(),
+        status: move z_st,
+    }
+    let s0 = encode_json_envelope(std.json.encode(z), dirty_fail, true, init_trunc || z_trim)
+    if s0.len() > budget.max_bytes { fail io_limit_err(budget.max_bytes) }
+    let best = move s0
+    let lo: u64 = 0
+    let hi: u64 = cap
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let (m_st, m_trim) = cap_status_summary(orig_st, mid)
+        let c = StatusReport {
+            root: rep.root.clone(),
+            branch: rep.branch.clone(),
+            detached: rep.detached,
+            unborn: rep.unborn,
+            head_short: rep.head_short.clone(),
+            status: move m_st,
+        }
+        let cand = encode_json_envelope(std.json.encode(c), dirty_fail, true, init_trunc || m_trim)
+        if cand.len() <= budget.max_bytes {
+            best = move cand
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    best
+}
+
+@cold
+priv fn encode_status_stat_json_budget(
+    rep: StatusStatReport,
+    dirty_fail: bool,
+    max_files_set: bool,
+    budget: bcore.OutputBudget,
+) -> str fails { ExecErr } {
+    let orig_st = rep.status.clone()
+    let orig_stats = rep.stats.clone()
+    let init_trunc = status_is_truncated(orig_st)
+    let emit_trunc = budget.lines > 0 || budget.max_bytes > 0 || max_files_set || init_trunc
+    let max_len = max_status_bucket_len(orig_st)
+    if orig_stats.len() > max_len { max_len = orig_stats.len() }
+    let cap = if budget.lines > 0 && max_len > budget.lines { budget.lines } else { max_len }
+    let (cur_st, st_trim) = cap_status_summary(orig_st, cap)
+    let cur_stats = if orig_stats.len() > cap { orig_stats.slice(0, cap) } else { orig_stats.clone() }
+    let trimmed = st_trim || cur_stats.len() < orig_stats.len()
+    let cur = StatusStatReport {
+        root: rep.root.clone(),
+        branch: rep.branch.clone(),
+        detached: rep.detached,
+        unborn: rep.unborn,
+        head_short: rep.head_short.clone(),
+        status: move cur_st,
+        files_changed: rep.files_changed,
+        total_added: rep.total_added,
+        total_removed: rep.total_removed,
+        stats: move cur_stats,
+    }
+    let s = encode_json_envelope(std.json.encode(cur), dirty_fail, emit_trunc, init_trunc || trimmed)
+    if budget.max_bytes == 0 || s.len() <= budget.max_bytes { return s }
+
+    let (z_st, z_trim) = cap_status_summary(orig_st, 0)
+    let z = StatusStatReport {
+        root: rep.root.clone(),
+        branch: rep.branch.clone(),
+        detached: rep.detached,
+        unborn: rep.unborn,
+        head_short: rep.head_short.clone(),
+        status: move z_st,
+        files_changed: rep.files_changed,
+        total_added: rep.total_added,
+        total_removed: rep.total_removed,
+        stats: [],
+    }
+    let s0 = encode_json_envelope(std.json.encode(z), dirty_fail, true, init_trunc || z_trim || !orig_stats.is_empty())
+    if s0.len() > budget.max_bytes { fail io_limit_err(budget.max_bytes) }
+    let best = move s0
+    let lo: u64 = 0
+    let hi: u64 = cap
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let (m_st, m_trim) = cap_status_summary(orig_st, mid)
+        let m_stats = if orig_stats.len() > mid { orig_stats.slice(0, mid) } else { orig_stats.clone() }
+        let c = StatusStatReport {
+            root: rep.root.clone(),
+            branch: rep.branch.clone(),
+            detached: rep.detached,
+            unborn: rep.unborn,
+            head_short: rep.head_short.clone(),
+            status: move m_st,
+            files_changed: rep.files_changed,
+            total_added: rep.total_added,
+            total_removed: rep.total_removed,
+            stats: move m_stats,
+        }
+        let cand = encode_json_envelope(std.json.encode(c), dirty_fail, true, init_trunc || m_trim || c.stats.len() < orig_stats.len())
+        if cand.len() <= budget.max_bytes {
+            best = move cand
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    best
+}
+
+@cold
+priv fn build_capped_snap(snap: RepoSnap, cap: u64) -> (RepoSnap, bool) {
+    let (st, st_trim) = cap_status_summary(snap.status, cap)
+    let trimmed = st_trim
+    let commits = if snap.commits.len() > cap { trimmed = true; snap.commits.slice(0, cap) } else { snap.commits.clone() }
+    let worktrees = if snap.worktrees.len() > cap { trimmed = true; snap.worktrees.slice(0, cap) } else { snap.worktrees.clone() }
+    let changed_hunks: Option<DiffReport> = match snap.changed_hunks {
+        .Some(ch) => {
+            let files = if ch.files.len() > cap { trimmed = true; ch.files.slice(0, cap) } else { ch.files.clone() }
+            .Some(DiffReport {
+                root: ch.root.clone(),
+                range: ch.range.clone(),
+                files_changed: ch.files_changed,
+                total_added: ch.total_added,
+                total_removed: ch.total_removed,
+                files: move files,
+            })
+        },
+        .None => .None,
+    }
+    let out = RepoSnap {
+        root: snap.root.clone(),
+        git_dir: snap.git_dir.clone(),
+        common_dir: snap.common_dir.clone(),
+        bare: snap.bare,
+        branch: snap.branch.clone(),
+        detached: snap.detached,
+        unborn: snap.unborn,
+        head_oid: snap.head_oid.clone(),
+        head_short: snap.head_short.clone(),
+        status: move st,
+        commits: move commits,
+        worktrees: move worktrees,
+        changed_hunks: move changed_hunks,
+    }
+    (move out, trimmed)
+}
+
+@cold
+priv fn encode_snap_json_budget(
+    snap: RepoSnap,
+    dirty_fail: bool,
+    max_files_set: bool,
+    budget: bcore.OutputBudget,
+) -> str fails { ExecErr } {
+    let init_trunc = status_is_truncated(snap.status)
+    let emit_trunc = budget.lines > 0 || budget.max_bytes > 0 || max_files_set || init_trunc
+    let max_len = max_status_bucket_len(snap.status)
+    if snap.commits.len() > max_len { max_len = snap.commits.len() }
+    if snap.worktrees.len() > max_len { max_len = snap.worktrees.len() }
+    if snap.changed_hunks is .Some(ch) && ch.files.len() > max_len { max_len = ch.files.len() }
+
+    let cap = if budget.lines > 0 && max_len > budget.lines { budget.lines } else { max_len }
+    let (cur, trimmed) = build_capped_snap(snap, cap)
+    let s = encode_json_envelope(std.json.encode(cur), dirty_fail, emit_trunc, init_trunc || trimmed)
+    if budget.max_bytes == 0 || s.len() <= budget.max_bytes { return s }
+
+    let (z, z_trim) = build_capped_snap(snap, 0)
+    let s0 = encode_json_envelope(std.json.encode(z), dirty_fail, true, init_trunc || z_trim)
+    if s0.len() > budget.max_bytes { fail io_limit_err(budget.max_bytes) }
+    let best = move s0
+    let lo: u64 = 0
+    let hi: u64 = cap
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let (c, m_trim) = build_capped_snap(snap, mid)
+        let cand = encode_json_envelope(std.json.encode(c), dirty_fail, true, init_trunc || m_trim)
+        if cand.len() <= budget.max_bytes {
+            best = move cand
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    best
+}
+
+priv fn execute_cmd(parsed: CliArgs) -> (u8, str) needs { std.sys.Fs } fails { ExecErr } {
+    let budget_active = parsed.budget.lines > 0 || parsed.budget.max_bytes > 0
+    let require_dir = parsed.has_c_dir && !parsed.has_pos_path
     match parsed.cmd {
-        .Help => .Ok(usage_text()),
-        .Snap => try {
-            let snap = collect_snap(parsed.path, parsed.log_n, parsed.max_files)?
-            .Ok(if parsed.json { "${std.json.encode(snap)}\n" } else { format_snap_text(snap) })
-        } catch {
-            std.sys.IoError { kind, .. } => .Err(kind.message()),
-            e => .Err(format_git_error(e)),
+        .Help => (0u8, usage_text()),
+        .Snap => {
+            let snap = collect_snap_opts(
+                parsed.path,
+                require_dir,
+                parsed.c_dirs.view_of(),
+                parsed.log_n,
+                parsed.max_files,
+                parsed.collapse_untracked,
+                parsed.exclude_untracked_dirs.view_of(),
+                parsed.changed_hunks,
+                parsed.exts.view_of(),
+            ) catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let p_use = if ep.is_empty() { parsed.path.clone() } else { ep.clone() }
+                    fail ExecErr {
+                        code: bcore.io_error_code(kind),
+                        msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, p_use),
+                        path: .Some(p_use),
+                        rc: 1u8,
+                    }
+                },
+                e => {
+                    let code = git_error_code(e)
+                    let rc: u8 = if code == "usage_error" { 2u8 } else { 1u8 }
+                    fail ExecErr { code, msg: format_git_error(e), path: .Some(parsed.path.clone()), rc }
+                },
+            }
+            let dirty_fail = parsed.assert_clean && !snap.status.clean
+            let rc: u8 = if dirty_fail { 1u8 } else { 0u8 }
+            let out = if parsed.json {
+                encode_snap_json_budget(snap, dirty_fail, parsed.max_files_set, parsed.budget)?
+            } else {
+                let t = format_snap_text(snap)
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(t)
+                    bounded
+                } else { t }
+            }
+            (rc, out)
         },
-        .Status => try {
-            let rep = collect_status(parsed.path, parsed.max_files)?
-            .Ok(if parsed.json { "${std.json.encode(rep)}\n" } else { format_status_text(rep) })
-        } catch {
-            std.sys.IoError { kind, .. } => .Err(kind.message()),
-            e => .Err(format_git_error(e)),
+        .Status => {
+            if parsed.porcelain {
+                let por = collect_status_porcelain(
+                    parsed.path,
+                    require_dir,
+                    parsed.c_dirs.view_of(),
+                    parsed.collapse_untracked,
+                    parsed.exclude_untracked_dirs.view_of(),
+                ) catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        let p_use = if ep.is_empty() { parsed.path.clone() } else { ep.clone() }
+                        fail ExecErr {
+                            code: bcore.io_error_code(kind),
+                            msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, p_use),
+                            path: .Some(p_use),
+                            rc: 1u8,
+                        }
+                    },
+                    e => fail ExecErr { code: git_error_code(e), msg: format_git_error(e), path: .Some(parsed.path.clone()), rc: 1u8 },
+                }
+                let rc: u8 = if parsed.assert_clean && !por.is_empty() { 1u8 } else { 0u8 }
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(por)
+                    return (rc, bounded)
+                }
+                return (rc, por)
+            }
+            if parsed.stat {
+                let rep = collect_status_stat(
+                    parsed.path,
+                    require_dir,
+                    parsed.c_dirs.view_of(),
+                    parsed.max_files,
+                    parsed.collapse_untracked,
+                    parsed.exclude_untracked_dirs.view_of(),
+                ) catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        let p_use = if ep.is_empty() { parsed.path.clone() } else { ep.clone() }
+                        fail ExecErr {
+                            code: bcore.io_error_code(kind),
+                            msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, p_use),
+                            path: .Some(p_use),
+                            rc: 1u8,
+                        }
+                    },
+                    e => fail ExecErr { code: git_error_code(e), msg: format_git_error(e), path: .Some(parsed.path.clone()), rc: 1u8 },
+                }
+                let dirty_fail = parsed.assert_clean && !rep.status.clean
+                let rc: u8 = if dirty_fail { 1u8 } else { 0u8 }
+                let out = if parsed.json {
+                    encode_status_stat_json_budget(rep, dirty_fail, parsed.max_files_set, parsed.budget)?
+                } else {
+                    let t = format_status_stat_text(rep)
+                    if budget_active {
+                        let (bounded, _) = parsed.budget.apply_text(t)
+                        bounded
+                    } else { t }
+                }
+                return (rc, out)
+            }
+            let rep = collect_status_opts(
+                parsed.path,
+                require_dir,
+                parsed.c_dirs.view_of(),
+                parsed.max_files,
+                parsed.collapse_untracked,
+                parsed.exclude_untracked_dirs.view_of(),
+            ) catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let p_use = if ep.is_empty() { parsed.path.clone() } else { ep.clone() }
+                    fail ExecErr {
+                        code: bcore.io_error_code(kind),
+                        msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, p_use),
+                        path: .Some(p_use),
+                        rc: 1u8,
+                    }
+                },
+                e => fail ExecErr { code: git_error_code(e), msg: format_git_error(e), path: .Some(parsed.path.clone()), rc: 1u8 },
+            }
+            let dirty_fail = parsed.assert_clean && !rep.status.clean
+            let rc: u8 = if dirty_fail { 1u8 } else { 0u8 }
+            let out = if parsed.json {
+                encode_status_json_budget(rep, dirty_fail, parsed.max_files_set, parsed.budget)?
+            } else {
+                let t = format_status_text(rep)
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(t)
+                    bounded
+                } else { t }
+            }
+            (rc, out)
         },
-        .Log => try {
-            let rep = collect_log(parsed.path, parsed.log_n)?
-            .Ok(if parsed.json { "${std.json.encode(rep)}\n" } else { format_log_text(rep) })
-        } catch {
-            std.sys.IoError { kind, .. } => .Err(kind.message()),
-            e => .Err(format_git_error(e)),
+        .Diff => {
+            let rep = collect_diff(
+                parsed.path,
+                require_dir,
+                parsed.c_dirs.view_of(),
+                parsed.rev_range,
+                parsed.exts.view_of(),
+                !parsed.stat,
+            ) catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let p_use = if ep.is_empty() { parsed.path.clone() } else { ep.clone() }
+                    fail ExecErr {
+                        code: bcore.io_error_code(kind),
+                        msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, p_use),
+                        path: .Some(p_use),
+                        rc: 1u8,
+                    }
+                },
+                e => {
+                    let code = git_error_code(e)
+                    let rc: u8 = if code == "usage_error" { 2u8 } else { 1u8 }
+                    fail ExecErr { code, msg: format_git_error(e), path: .Some(parsed.path.clone()), rc }
+                },
+            }
+            let out = if parsed.json {
+                encode_diff_json_budget(rep, parsed.budget)?
+            } else {
+                let t = format_diff_text(rep, parsed.stat)
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(t)
+                    bounded
+                } else { t }
+            }
+            (0u8, out)
         },
-        .Files => try {
-            let rep = collect_files(parsed.path, parsed.prefix)?
-            .Ok(if parsed.json { "${std.json.encode(rep)}\n" } else { format_files_text(rep) })
-        } catch {
-            std.sys.IoError { kind, .. } => .Err(kind.message()),
-            std.Malformed { .. } => .Err("non-UTF-8 path in git index"),
-            e => .Err(format_index_error(e)),
+        .Log => {
+            let rep = collect_log_opts(parsed.path, require_dir, parsed.c_dirs.view_of(), parsed.log_n) catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let p_use = if ep.is_empty() { parsed.path.clone() } else { ep.clone() }
+                    fail ExecErr {
+                        code: bcore.io_error_code(kind),
+                        msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, p_use),
+                        path: .Some(p_use),
+                        rc: 1u8,
+                    }
+                },
+                e => fail ExecErr { code: git_error_code(e), msg: format_git_error(e), path: .Some(parsed.path.clone()), rc: 1u8 },
+            }
+            let out = if parsed.json {
+                encode_log_json_budget(rep, parsed.budget)?
+            } else {
+                let t = format_log_text(rep)
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(t)
+                    bounded
+                } else { t }
+            }
+            (0u8, out)
         },
-        .Branches => try {
-            let rep = collect_branches(parsed.path)?
-            .Ok(if parsed.json { "${std.json.encode(rep)}\n" } else { format_branches_text(rep) })
-        } catch {
-            std.sys.IoError { kind, .. } => .Err(kind.message()),
-            e => .Err(format_git_error(e)),
+        .Files => {
+            let rep = collect_files_opts(parsed.path, require_dir, parsed.c_dirs.view_of(), parsed.prefix) catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let p_use = if ep.is_empty() { parsed.path.clone() } else { ep.clone() }
+                    fail ExecErr {
+                        code: bcore.io_error_code(kind),
+                        msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, p_use),
+                        path: .Some(p_use),
+                        rc: 1u8,
+                    }
+                },
+                std.Malformed { .. } => fail ExecErr { code: "parse_error", msg: "non-UTF-8 path in git index", path: .Some(parsed.path.clone()), rc: 1u8 },
+                e => fail ExecErr { code: "not_a_repo", msg: format_index_error(e), path: .Some(parsed.path.clone()), rc: 1u8 },
+            }
+            let out = if parsed.json {
+                encode_files_json_budget(rep, parsed.budget)?
+            } else {
+                let t = format_files_text(rep)
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(t)
+                    bounded
+                } else { t }
+            }
+            (0u8, out)
+        },
+        .Branches => {
+            let rep = collect_branches_opts(parsed.path, require_dir, parsed.c_dirs.view_of()) catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let p_use = if ep.is_empty() { parsed.path.clone() } else { ep.clone() }
+                    fail ExecErr {
+                        code: bcore.io_error_code(kind),
+                        msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, p_use),
+                        path: .Some(p_use),
+                        rc: 1u8,
+                    }
+                },
+                e => fail ExecErr { code: git_error_code(e), msg: format_git_error(e), path: .Some(parsed.path.clone()), rc: 1u8 },
+            }
+            let out = if parsed.json {
+                encode_branches_json_budget(rep, parsed.budget)?
+            } else {
+                let t = format_branches_text(rep)
+                if budget_active {
+                    let (bounded, _) = parsed.budget.apply_text(t)
+                    bounded
+                } else { t }
+            }
+            (0u8, out)
         },
     }
 }
 
 /// Executes `bgit` with the provided arguments.
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bgit", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bgit", bcore.format_version_output("bgit", bcore.TOOLKIT_VERSION, vjson))
+    }
+
     let parsed: CliArgs = match parse_args(args) {
         .Ok(c) => c,
         .Err(msg) => {
-            std.sys.Stdio.eprintln(msg)
-            return 2u8
+            return bio.emit_cli_error("bgit", json_hint, "usage_error", msg, .None, 2u8)
         },
     }
-    match execute_cmd(parsed) {
-        .Ok(text) => bstdio.write_stdout("bgit", text),
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("bgit: ${parsed.path}: ${msg}")
-            1u8
+    let json_mode = parsed.json
+    let (rc, text) = execute_cmd(parsed) catch {
+        ExecErr { code, msg, path, rc } => {
+            return bio.emit_cli_error("bgit", json_mode, code, msg, path, rc)
         },
     }
+    let wrc = bio.write_stdout("bgit", text)
+    if wrc != 0u8 { wrc } else { rc }
 }
 
 pub fn main() -> u8 {

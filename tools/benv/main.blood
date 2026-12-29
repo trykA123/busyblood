@@ -15,14 +15,19 @@ priv struct CliConfig {
     priv mode: Mode,
     priv files: Vec<str>,
     priv as_json: bool,
+    priv only_issues: bool,
+    priv top: u64,
+    priv all: bool,
+    priv budget: bcore.OutputBudget,
 }
 
 priv struct ReadFail {
+    priv code: str,
     priv msg: str,
 }
 
 priv fn help_text() -> str {
-    "benv - zero-leak .env and TOML configuration auditor\n\nUSAGE:\n  benv check <FILE...> [--json]\n  benv diff <TARGET> <TEMPLATE> [--json]\n  benv layers <FILE...> [--json]\n\nOPTIONS:\n  --json[=true|false]  Emit structured JSON metadata output\n  --                   Terminate option parsing\n  -h, --help           Show this help message\n\nSECURITY:\n  benv never prints raw values, hostnames, usernames, emails, or secret substrings.\n"
+    "benv - zero-leak .env and TOML configuration auditor\n\nUSAGE:\n  benv check <FILE...> [--only-issues] [--top N] [--all] [--json]\n  benv diff <TARGET> <TEMPLATE> [--json]\n  benv layers <FILE...> [--json]\n\nOPTIONS:\n  --only-issues[=BOOL] Omit clean entries in `check --json` (default: false)\n  --top N              Max entries per file in `check --json` (default: 20; 0 = unlimited)\n  --all[=BOOL]         Include all entries in `check --json`\n  --lines N            Cap output lines/entries (`0` = unlimited)\n  --max-bytes N        Cap output bytes (`0` = unlimited)\n  --quiet              Suppress non-error informational warnings\n  --json[=true|false]  Emit structured JSON metadata output\n  -V, --version        Print version information\n  --                   Terminate option parsing\n  -h, --help           Show this help message\n\nSECURITY:\n  benv never prints raw values, hostnames, usernames, emails, or secret substrings.\n"
 }
 
 priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
@@ -34,6 +39,10 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
     let mode: Mode = .Check
     let files: Vec<str> = []
     let as_json = false
+    let only_issues = false
+    let top: u64 = 20
+    let all = false
+    let budget = bcore.OutputBudget.default()
 
     while cur.next() is .Some(item) {
         match item {
@@ -42,10 +51,34 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
                     if inline.is_some() {
                         fail bcore.FlagError { msg: "--help does not accept a value" }
                     }
-                    return CliConfig { mode: .Help, files: [], as_json: false }
+                    return CliConfig { mode: .Help, files: [], as_json: false, only_issues: false, top: 20, all: false, budget }
                 } else if name == "--json" {
                     as_json = bcore.parse_bool_flag("--json", move inline) catch {
                         _ => fail bcore.FlagError { msg: "invalid --json value (expected true or false)" },
+                    }
+                } else if name == "--only-issues" {
+                    only_issues = bcore.parse_bool_flag("--only-issues", move inline) catch {
+                        _ => fail bcore.FlagError { msg: "invalid --only-issues value (expected true or false)" },
+                    }
+                } else if name == "--all" {
+                    all = bcore.parse_bool_flag("--all", move inline) catch {
+                        _ => fail bcore.FlagError { msg: "invalid --all value (expected true or false)" },
+                    }
+                } else if name == "--top" {
+                    top = cur.take_u64("--top", move inline) catch {
+                        _ => fail bcore.FlagError { msg: "invalid --top value (expected non-negative integer)" },
+                    }
+                } else if name == "--lines" {
+                    budget.lines = cur.take_u64("--lines", move inline) catch {
+                        _ => fail bcore.FlagError { msg: "invalid --lines value (expected non-negative integer)" },
+                    }
+                } else if name == "--max-bytes" {
+                    budget.max_bytes = cur.take_u64("--max-bytes", move inline) catch {
+                        _ => fail bcore.FlagError { msg: "invalid --max-bytes value (expected non-negative integer)" },
+                    }
+                } else if name == "--quiet" {
+                    budget.quiet = bcore.parse_bool_flag("--quiet", move inline) catch {
+                        _ => fail bcore.FlagError { msg: "invalid --quiet value (expected true or false)" },
                     }
                 } else {
                     fail bcore.FlagError { msg: "unknown option (use --help)" }
@@ -54,7 +87,7 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
             .Pos { value, after_dd } => {
                 if !mode_set {
                     if !after_dd && value == "help" {
-                        return CliConfig { mode: .Help, files: [], as_json: false }
+                        return CliConfig { mode: .Help, files: [], as_json: false, only_issues: false, top: 20, all: false, budget }
                     }
                     if value == "check" {
                         mode = .Check
@@ -101,35 +134,35 @@ priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
         .Help => (),
     }
 
-    CliConfig { mode, files: move files, as_json }
+    CliConfig { mode, files: move files, as_json, only_issues, top, all, budget }
 }
 
 priv fn write_stdout_bytes(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
-    if bstdio.write_stdout_bytes("benv", bytes) != 0u8 { 2u8 } else { 0u8 }
+    if bio.write_stdout_bytes("benv", bytes) != 0u8 { 2u8 } else { 0u8 }
 }
 
 priv fn read_config_file(path: str, input_index: u64) -> str needs { std.sys.Fs } fails { ReadFail } {
     let label = "input #${input_index}"
     let fd = std.sys.Fs.open(path, .Read) catch {
-        e => fail ReadFail { msg: "$label: ${bcore.format_io_kind(e.kind)}" },
+        e => fail ReadFail { code: bcore.io_error_code(e.kind), msg: "$label: ${bcore.format_io_kind(e.kind)}" },
     }
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) catch {
-        e => fail ReadFail { msg: "$label: ${bcore.format_io_kind(e.kind)}" },
+        e => fail ReadFail { code: bcore.io_error_code(e.kind), msg: "$label: ${bcore.format_io_kind(e.kind)}" },
     }
     if st.kind == .Dir {
-        fail ReadFail { msg: "$label: is a directory" }
+        fail ReadFail { code: "io_is_dir", msg: "$label: is a directory" }
     }
     if st.len > MAX_FILE_BYTES {
-        fail ReadFail { msg: "$label: file exceeds 64 MiB limit" }
+        fail ReadFail { code: "io_limit", msg: "$label: file exceeds 64 MiB limit" }
     }
-    let out = bfile.read_fd_bounded(fd, label, MAX_FILE_BYTES) catch {
-        bcore.StreamLimitError { .. } => fail ReadFail { msg: "$label: file exceeds 64 MiB limit" },
-        e => fail ReadFail { msg: "$label: ${bcore.format_io_kind(e.kind)}" },
+    let out = bio.read_fd_bounded(fd, label, MAX_FILE_BYTES) catch {
+        bcore.StreamLimitError { .. } => fail ReadFail { code: "io_limit", msg: "$label: file exceeds 64 MiB limit" },
+        e => fail ReadFail { code: bcore.io_error_code(e.kind), msg: "$label: ${bcore.format_io_kind(e.kind)}" },
     }
     // Validate UTF-8 strictly without echoing any bytes or raw paths on failure.
     std.text.from_utf8_slice(out.view_of()) catch {
-        std.Malformed { .. } => fail ReadFail { msg: "$label: file is not valid UTF-8" },
+        std.Malformed { .. } => fail ReadFail { code: "malformed_input", msg: "$label: file is not valid UTF-8" },
     }
 }
 
@@ -140,18 +173,50 @@ priv fn safe_display_path(path: str, input_index: u64) -> str {
     path.clone()
 }
 
+@cold
+priv fn apply_text_budget_bytes(raw: std.bytes.Bytes, budget: bcore.OutputBudget) -> std.bytes.Bytes {
+    if budget.lines == 0 && budget.max_bytes == 0 {
+        return raw.clone()
+    }
+    let s = std.text.from_utf8_lossy(raw.view_of())
+    let (bounded, _) = budget.apply_text(s)
+    let out = std.bytes.Bytes.with_capacity(bounded.len())
+    out.push_str(bounded)
+    out
+}
+
+@cold
+priv fn inject_json_truncated(raw: std.bytes.Bytes, truncated: bool) -> std.bytes.Bytes {
+    let s = raw.view_of()
+    if s.len >= 2 && s[s.len - 2] == '}' && s[s.len - 1] == '\n' {
+        let out = std.bytes.Bytes.with_capacity(s.len + 20)
+        out.push_bytes(s[0..s.len - 2])
+        out.push_str(if truncated { ",\"truncated\":true}\n" } else { ",\"truncated\":false}\n" })
+        return out
+    }
+    raw.clone()
+}
+
 /// Runs the `benv` CLI with explicit arguments (testable under virtual `Fs`/`Stdio` layers).
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let cfg = try {
-        parse_args(args)?
-    } catch {
-        e => return bstdio.fail_usage("benv", e.msg),
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("benv", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if ver_opt is .Some(vjson) {
+        let vb: [u8] = bcore.format_version_output("benv", bcore.TOOLKIT_VERSION, vjson)
+        return write_stdout_bytes(vb)
+    }
+
+    let cfg = parse_args(args) catch {
+        e => return bio.emit_cli_error("benv", json_hint, "usage_error", e.msg, .None, 2u8),
     }
 
     if cfg.mode is .Help {
         let b: [u8] = help_text()
         return write_stdout_bytes(b)
     }
+    let budget_active = cfg.budget.lines > 0 || cfg.budget.max_bytes > 0
 
     match cfg.mode {
         .Check => {
@@ -160,13 +225,12 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             for i in 0..cfg.files.len() {
                 let p = cfg.files[i]
                 let ord = i + 1
+                let disp = safe_display_path(p, ord)
                 let text = read_config_file(p, ord) catch {
-                    ReadFail { msg } => {
-                        std.sys.Stdio.eprintln("benv: $msg")
-                        return 2u8
+                    ReadFail { code, msg } => {
+                        return bio.emit_cli_error("benv", cfg.as_json, code, msg, .Some(disp), 2u8)
                     },
                 }
-                let disp = safe_display_path(p, ord)
                 let audit = audit_text_with_display(p, disp, text)
                 if !audit.ok {
                     all_ok = false
@@ -174,9 +238,16 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 audits.push(move audit)
             }
             let out = if cfg.as_json {
-                format_check_json(audits.view_of())
+                format_check_json_with_opts(
+                    audits.view_of(),
+                    CheckJsonOpts { only_issues: cfg.only_issues, top: cfg.top, all: cfg.all, budget: cfg.budget },
+                ) catch {
+                    bcore.StreamLimitError { max_bytes } => {
+                        return bio.emit_cli_error("benv", true, "io_limit", "JSON output exceeds --max-bytes (${max_bytes} bytes)", .None, 2u8)
+                    },
+                }
             } else {
-                format_check_text(audits.view_of())
+                apply_text_budget_bytes(format_check_text(audits.view_of()), cfg.budget)
             }
             let wrc = write_stdout_bytes(out.view_of())
             if wrc != 0u8 {
@@ -187,22 +258,22 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         .Diff => {
             let target_path = cfg.files[0]
             let template_path = cfg.files[1]
+            let disp_target = safe_display_path(target_path, 1)
+            let disp_template = safe_display_path(template_path, 2)
             let target_text = read_config_file(target_path, 1) catch {
-                ReadFail { msg } => {
-                    std.sys.Stdio.eprintln("benv: $msg")
-                    return 2u8
+                ReadFail { code, msg } => {
+                    return bio.emit_cli_error("benv", cfg.as_json, code, msg, .Some(disp_target), 2u8)
                 },
             }
             let template_text = read_config_file(template_path, 2) catch {
-                ReadFail { msg } => {
-                    std.sys.Stdio.eprintln("benv: $msg")
-                    return 2u8
+                ReadFail { code, msg } => {
+                    return bio.emit_cli_error("benv", cfg.as_json, code, msg, .Some(disp_template), 2u8)
                 },
             }
             let rep = try {
                 diff_texts(
-                    InputFile { path: safe_display_path(target_path, 1), is_toml: is_toml_path(target_path), text: move target_text },
-                    InputFile { path: safe_display_path(template_path, 2), is_toml: is_toml_path(template_path), text: move template_text },
+                    InputFile { path: disp_target, is_toml: is_toml_path(target_path), text: move target_text },
+                    InputFile { path: disp_template, is_toml: is_toml_path(template_path), text: move template_text },
                 )?
             } catch {
                 AuditParseFail { errors } => {
@@ -218,9 +289,13 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 },
             }
             let out = if cfg.as_json {
-                format_diff_json(rep)
+                format_diff_json_with_budget(rep, cfg.budget) catch {
+                    bcore.StreamLimitError { max_bytes } => {
+                        return bio.emit_cli_error("benv", true, "io_limit", "JSON output exceeds --max-bytes (${max_bytes} bytes)", .None, 2u8)
+                    },
+                }
             } else {
-                format_diff_text(rep)
+                apply_text_budget_bytes(format_diff_text(rep), cfg.budget)
             }
             let wrc = write_stdout_bytes(out.view_of())
             if wrc != 0u8 {
@@ -233,13 +308,13 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             for i in 0..cfg.files.len() {
                 let p = cfg.files[i]
                 let ord = i + 1
+                let disp = safe_display_path(p, ord)
                 let text = read_config_file(p, ord) catch {
-                    ReadFail { msg } => {
-                        std.sys.Stdio.eprintln("benv: $msg")
-                        return 2u8
+                    ReadFail { code, msg } => {
+                        return bio.emit_cli_error("benv", cfg.as_json, code, msg, .Some(disp), 2u8)
                     },
                 }
-                inputs.push(InputFile { path: safe_display_path(p, ord), is_toml: is_toml_path(p), text: move text })
+                inputs.push(InputFile { path: disp, is_toml: is_toml_path(p), text: move text })
             }
             let rep = try {
                 layers_texts(inputs.view_of())?
@@ -257,9 +332,27 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 },
             }
             let out = if cfg.as_json {
-                format_layers_json(rep)
+                let truncated = false
+                if cfg.budget.lines > 0 && rep.entries.len() > cfg.budget.lines {
+                    while rep.entries.len() > cfg.budget.lines {
+                        let _ = try { let _ = rep.entries.pop()?; true } catch { std.NotFound { .. } => false }
+                    }
+                    truncated = true
+                }
+                loop {
+                    let jb = format_layers_json(rep)
+                    if budget_active { jb = inject_json_truncated(jb, truncated) }
+                    if cfg.budget.max_bytes == 0 || jb.len() <= cfg.budget.max_bytes {
+                        break move jb
+                    }
+                    if rep.entries.is_empty() {
+                        return bio.emit_cli_error("benv", true, "io_limit", "JSON output exceeds --max-bytes (${cfg.budget.max_bytes} bytes)", .None, 2u8)
+                    }
+                    let _ = try { let _ = rep.entries.pop()?; true } catch { std.NotFound { .. } => false }
+                    truncated = true
+                }
             } else {
-                format_layers_text(rep)
+                apply_text_budget_bytes(format_layers_text(rep), cfg.budget)
             }
             write_stdout_bytes(out.view_of())
         },

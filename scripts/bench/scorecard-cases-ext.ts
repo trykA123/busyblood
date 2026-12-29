@@ -279,10 +279,17 @@ export function buildScorecardCasesPart2(binDir: string, corpusDir: string): Wor
       bloodCmd: `${bin("benv")} check ${q(c("sample.env"))} --json`,
       verifyRecall: (out, bdir, cdir) => {
         const j = JSON.parse(out);
+        const allR = runSh(`${q(join(bdir, "benv"))} check ${q(join(cdir, "sample.env"))} --all --json`);
+        const allJ = allR.rc === 0 ? JSON.parse(allR.stdout) : null;
         const dr = runSh(`${q(join(bdir, "benv"))} diff ${q(join(cdir, "sample.env"))} ${q(join(cdir, "sample.env.example"))} --json`);
         const dj = dr.rc === 0 ? JSON.parse(dr.stdout) : null;
-        const checks = [j.ok === true, j.total_keys === 200, dj?.in_sync === true];
-        return makeRes(checks.filter(Boolean).length, checks.length, "200 keys + template diff sync verified");
+        const checks = [
+          j.ok === true && j.total_keys === 200,
+          j.shown_entries === 20 && j.truncated === true && Array.isArray(j.files?.[0]?.entries) && j.files[0].entries.length === 20,
+          Boolean(allJ && allJ.shown_entries === 200 && allJ.truncated === false && allJ.files?.[0]?.entries?.length === 200),
+          dj?.in_sync === true,
+        ];
+        return makeRes(checks.filter(Boolean).length, checks.length, "200 keys + top-20 default + --all recall + template diff sync");
       },
       verifyPrecision: (_out, bdir) =>
         withTempDir((d) => {

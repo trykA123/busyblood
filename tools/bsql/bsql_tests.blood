@@ -454,9 +454,9 @@ test "bsql fails closed under btest.FailingRandom and distinguishes WAL stat err
 
         // Non-regular directory at -wal path fails closed with rc=1 instead of reporting wal_bytes=0
         std.sys.Fs.make_dir_all("${db_path}-wal")?
-        let (c_wal, _, e_wal) = run_captured(["info", db_path.clone(), "--json"])?
-        assert c_wal == 1u8
-        assert e_wal.contains("-wal") && e_wal.contains("not a regular file")
+        let (c_wal, o_wal, e_wal) = run_captured(["info", db_path.clone(), "--json"])?
+        assert c_wal == 1u8 && e_wal == ""
+        assert o_wal.contains("-wal") && o_wal.contains("not a regular file")
         std.sys.Fs.remove("${db_path}-wal")?
 
         // FailingRandom fails closed on both info and query
@@ -468,7 +468,8 @@ test "bsql fails closed under btest.FailingRandom and distinguishes WAL stat err
         provide { btest.FailingRandom, std.sys.Stdio.Capture } {
             let rc_q = run(["query", db_path.clone(), "SELECT 1 AS x, 2 AS x", "--json"])
             assert rc_q == 1u8
-            assert std.sys.Stdio.Capture.stderr_text()?.contains("randomness")
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("randomness")
         }
 
         // CLI contract: --json=false -> plain text, --json=xyz -> rc=2, -- --help -> unknown subcommand/path (rc=2)
@@ -664,5 +665,99 @@ test "regression r2: bsql diff column order/UNIQUE/autoindex, header signedness,
         assert c6 == 2u8
         let (c7, _, _) = run_captured(["snap", dx, "--sample=9223372036854775808"])?
         assert c7 == 2u8
+    }
+}
+
+test "m2 contract: inspect alias, version flags, unified json errors, and output budgets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let (v1, vo1, ve1) = run_captured(["--version"])?
+        assert v1 == 0u8 && ve1 == "" && vo1.contains("bsql ${bcore.TOOLKIT_VERSION}")
+
+        let (v2, vo2, ve2) = run_captured(["-V", "--json"])?
+        assert v2 == 0u8 && ve2 == ""
+        let vc = std.json.Cursor.new(vo2)
+        assert vc.field("name")?.as_str()? == "bsql"
+        assert vc.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+
+        let (v3, vo3, ve3) = run_captured(["--version=bad", "--json"])?
+        assert v3 == 2u8 && ve3 == ""
+        assert std.json.Cursor.new(vo3).field("code")?.as_str()? == "usage_error"
+
+        let tmp = std.r#test.TempDir.with_prefix("bsql-m2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = tmp.join("m2.db")?
+        exec_fixture_sql(db, "CREATE TABLE t1(id INT); CREATE TABLE t2(id INT); INSERT INTO t1 VALUES (1),(2),(3);")?
+
+        // inspect alias for info
+        let (ci, oi, ei) = run_captured(["inspect", db.clone(), "--json"])?
+        assert ci == 0u8 && ei == ""
+        assert std.json.Cursor.new(oi).field("table_count")?.as_u64()? == 2
+
+        // missing file --json emits CliErrorJson on stdout, empty stderr, preserving exit codes
+        let missing = tmp.join("missing.db")?
+        let (cm1, om1, em1) = run_captured(["info", missing.clone(), "--json"])?
+        assert cm1 == 1u8 && em1 == ""
+        let mc1 = std.json.Cursor.new(om1)
+        assert !(mc1.field("ok")?.as_bool()?) && mc1.field("code")?.as_str()? == "io_not_found"
+
+        let (cm2, om2, em2) = run_captured(["diff", db.clone(), missing, "--json"])?
+        assert cm2 == 2u8 && em2 == ""
+        assert std.json.Cursor.new(om2).field("code")?.as_str()? == "io_not_found"
+
+        // read-only SQL rejection emits code: read_only in --json
+        let (cr, or_s, er_s) = run_captured(["query", db.clone(), "DROP TABLE t1", "--json"])?
+        assert cr == 1u8 && er_s == ""
+        assert std.json.Cursor.new(or_s).field("code")?.as_str()? == "read_only"
+
+        // --lines and --max-bytes
+        let (bl, ol, el) = run_captured(["tables", db.clone(), "--json", "--lines", "1"])?
+        assert bl == 0u8 && el == ""
+        let lc = std.json.Value.parse(ol)?
+        assert lc.get_view("truncated") is .Some(tv) && tv.as_bool() == .Some(true)
+        assert lc.get_view("tables") is .Some(tblv) && tblv.len() == 1
+
+        let (bm, om_b, em_b) = run_captured(["info", db.clone(), "--json", "--max-bytes", "20"])?
+        assert bm == 2u8 && em_b == ""
+        assert std.json.Cursor.new(om_b).field("code")?.as_str()? == "io_limit"
+
+        let (bn, on_s, _) = run_captured(["query", db.clone(), "SELECT id FROM t1 ORDER BY id", "--ndjson", "--lines", "2", "--quiet"])?
+        assert bn == 0u8 && on_s.lines().len() == 2
+
+        // P1 #3: query --json --max-bytes fits maximal complete rows (108B 1-row envelope inside 112B), fails rc=2 only if 0 rows cannot fit
+        let (bq1, oq1, eq1) = run_captured(["query", db.clone(), "SELECT id AS a FROM t1 ORDER BY id", "--json", "--max-bytes", "112"])?
+        assert bq1 == 0u8 && eq1 == "" && oq1.len() <= 112
+        let cq1 = std.json.Cursor.new(oq1)
+        assert cq1.field("row_count")?.as_u64()? == 1
+        assert cq1.field("truncated")?.as_bool()? == true
+        assert cq1.field("truncated_rows")?.as_bool()? == true
+        assert cq1.field("rows")?.index(0)?.field("a")?.as_i64()? == 1
+
+        let (bq0, oq0, eq0) = run_captured(["query", db.clone(), "SELECT id AS a FROM t1 ORDER BY id", "--json", "--max-bytes", "50"])?
+        assert bq0 == 2u8 && eq0 == ""
+        assert std.json.Cursor.new(oq0).field("code")?.as_str()? == "io_limit"
+
+        // P1 #3: info and snap set complete:false whenever truncated:true
+        let (bi_t, oi_t, ei_t) = run_captured(["info", db.clone(), "--json", "--lines", "1"])?
+        assert bi_t == 0u8 && ei_t == ""
+        let ci_t = std.json.Cursor.new(oi_t)
+        assert ci_t.field("truncated")?.as_bool()? == true
+        assert ci_t.field("complete")?.as_bool()? == false
+
+        let (bs_t, os_t, es_t) = run_captured(["snap", db, "--json", "--lines", "1"])?
+        assert bs_t == 0u8 && es_t == ""
+        let cs_t = std.json.Cursor.new(os_t)
+        assert cs_t.field("truncated")?.as_bool()? == true
+        assert cs_t.field("complete")?.as_bool()? == false
+
+        // Gate 2 fix: mode 0000 DB fails with io_denied instead of generic io_error
+        let denied_db = tmp.join("denied.db")?
+        let dfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(denied_db), .ReadWriteCreateNew, 0u32)?
+        std.sys.Fs.close_quiet(move dfd)
+        let (cd, od, ed) = run_captured(["info", denied_db.clone(), "--json"])?
+        assert cd == 1u8 && ed == ""
+        let dcur = std.json.Cursor.new(od)
+        assert !(dcur.field("ok")?.as_bool()?)
+        assert dcur.field("code")?.as_str()? == "io_denied"
+        assert dcur.field("path")?.as_str()? == denied_db
     }
 }

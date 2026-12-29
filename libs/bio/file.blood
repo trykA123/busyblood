@@ -1,5 +1,5 @@
 /// Narrow `std.sys.Fs` adapter for read-only file mapping and bounded descriptor reads.
-namespace bfile
+namespace bio
 
 /// Reads an already-opened descriptor `fd` up to `max_bytes`, failing with `bcore.StreamLimitError`
 /// if more than `max_bytes` are produced.
@@ -93,4 +93,26 @@ pub fn open_ro_map_or_stream(path: str, max_stream_bytes: u64) -> std.ReadMap ne
         bcore.StreamLimitError { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
         std.sys.IoError { kind, path: ep } => fail bcore.with_fallback_path(std.sys.IoError { kind, path: ep }, path),
     }
+}
+
+/// Reads a regular file (including zero-size `/proc/*` pseudo-files) up to `max_bytes` as UTF-8 text.
+/// Rejects directories (`IsDir`), non-regular files (`Invalid`), and oversized files (`StreamLimitError`).
+pub fn read_file_text_bounded(
+    path: str,
+    max_bytes: u64,
+) -> str needs { std.sys.Fs } fails { bcore.StreamLimitError, std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail bcore.with_fallback_path(e, path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail bcore.with_fallback_path(e, path) }
+    if st.kind == .Dir {
+        fail std.sys.IoError { kind: .IsDir, path: path.clone() }
+    }
+    if st.kind != .File {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    if st.len > max_bytes {
+        fail bcore.StreamLimitError { max_bytes }
+    }
+    let raw = read_fd_bounded(fd, path, max_bytes)?
+    std.bytes.Bytes.into_str(move raw)?
 }

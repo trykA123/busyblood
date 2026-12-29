@@ -20,6 +20,7 @@ pub struct CliArgs {
     pub stats: bool
     pub json: bool
     pub help: bool
+    pub budget: bcore.OutputBudget = bcore.OutputBudget.default()
 }
 
 /// Candidate source file discovered during directory traversal.
@@ -30,7 +31,7 @@ priv struct FileJob {
 
 /// Builds usage help text for `bmap`.
 pub fn usage_text() -> str {
-    "bmap - universal multi-language code skeleton and symbol outliner\n\nUsage:\n  bmap [PATH...] [OPTIONS]\n  bmap [PATH...] --focus <LITERAL> [--max-files N] [--max-matches N] [--json]\n\nOptions:\n  --lang LANG       Filter by language (rust, ts, js, kotlin, dart, python, go, c, cpp, sh, blood, sql, markdown)\n  --focus LITERAL   Fast literal scan grouped by enclosing declaration (no regex ReDoS)\n  --max-matches N   Maximum matching lines to emit in --focus mode (default: 200)\n  --max-files N     Maximum source files to map/search (default: 500)\n  --max-depth N     Maximum directory depth (default: 16)\n  --pub-only        Only emit public/exported symbols\n  --stats           Print per-language file/line/symbol counts\n  --json            Emit structured JSON output\n  -h, --help        Show this help message\n"
+    "bmap - universal multi-language code skeleton and symbol outliner\n\nUsage:\n  bmap [PATH...] [OPTIONS]\n  bmap [PATH...] --focus <LITERAL> [--max-files N] [--max-matches N] [--json]\n\nOptions:\n  --lang LANG       Filter by language (rust, ts, js, kotlin, dart, python, go, c, cpp, sh, blood, sql, markdown)\n  --focus LITERAL   Fast literal scan grouped by enclosing declaration (no regex ReDoS)\n  --max-matches N   Maximum matching lines to emit in --focus mode (default: 200)\n  --max-files N     Maximum source files to map/search (default: 500)\n  --max-depth N     Maximum directory depth (default: 16)\n  --pub-only        Only emit public/exported symbols\n  --stats           Print per-language file/line/symbol counts\n  --json            Emit structured JSON output\n  --lines N         Cap output lines/items (`0` = unlimited)\n  --max-bytes N     Cap output bytes (`0` = unlimited)\n  --quiet           Suppress non-error informational warnings\n  -V, --version     Print version information\n  -h, --help        Show this help message\n"
 }
 
 /// Parses CLI arguments (`std.os.args()` omits program name).
@@ -47,6 +48,7 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
     let stats = false
     let json = false
     let help = false
+    let budget = bcore.OutputBudget.default()
 
     while cur.next() is .Some(item) {
         match item {
@@ -60,6 +62,8 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
                     stats = bcore.parse_bool_flag("--stats", move inline)?
                 } else if name == "--json" {
                     json = bcore.parse_bool_flag("--json", move inline)?
+                } else if budget.parse_flag(mut cur, name, inline.clone())? {
+                    ()
                 } else if name == "--lang" {
                     let v = cur.take_value("--lang", move inline)?
                     let .Some(l) = Lang.from_name(v) else {
@@ -97,11 +101,11 @@ priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
     if paths.len() == 0 {
         paths.push(".")
     }
-    CliArgs { paths, lang, max_files, max_depth, focus, max_matches, pub_only, stats, json, help }
+    CliArgs { paths, lang, max_files, max_depth, focus, max_matches, pub_only, stats, json, help, budget }
 }
 
 /// Parses CLI arguments (`std.os.args()` omits program name).
-pub fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
+priv fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
     try {
         .Ok(parse_args_inner(args)?)
     } catch {
@@ -135,7 +139,14 @@ priv fn read_source_text(path: str) -> Option<str> needs { std.sys.Fs } {
         return .None
     }
     if st.len == 0 {
-        return .Some("")
+        let raw = bio.read_fd_bounded(fd, path, MAX_FILE_BYTES) catch {
+            std.sys.IoError { .. } | bcore.StreamLimitError { .. } => return .None,
+        }
+        if raw.is_empty() {
+            return .Some("")
+        }
+        if is_binary(raw.view_of()) { return .None }
+        return try { .Some(std.bytes.Bytes.into_str(move raw)?) } catch { std.Malformed { .. } => .None }
     }
     let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
     let off: u64 = 0
@@ -425,11 +436,45 @@ priv fn run_focus(parsed: CliArgs, needle: str, mut walker: walk.Walk) -> u8 nee
     let truncated_files = false
     if !walker_done && next_matching_job(mut walker, parsed.lang) is .Some(_) {
         truncated_files = true
-        std.sys.Stdio.eprintln("bmap: warning: reached --max-files limit (${parsed.max_files}); remaining files skipped")
+        if !parsed.budget.quiet {
+            std.sys.Stdio.eprintln("bmap: warning: reached --max-files limit (${parsed.max_files}); remaining files skipped")
+        }
     }
     let truncated_matches = shown_matches < total_matches
     let truncated = truncated_files || truncated_matches
     let searched_files: u64 = scanned_files + skipped_files
+
+    if parsed.json {
+        if parsed.budget.lines > 0 && focused_files.len() > parsed.budget.lines {
+            focused_files.truncate(parsed.budget.lines)
+            truncated = true
+            let kept: u64 = 0
+            for f in focused_files { kept += f.matches }
+            shown_matches = kept
+        }
+        loop {
+            let status: bcore.ScanStatus = if truncated {
+                let reason = if truncated_matches { "max-matches" } else if parsed.budget.max_bytes > 0 { "max-bytes" } else { "max-files" }
+                .Truncated { reason, shown: shown_matches, matched: total_matches }
+            } else if skipped_files > 0 {
+                .Incomplete { reason: "skipped-files", skipped: skipped_files }
+            } else {
+                .Complete
+            }
+            let out = format_focus_json(needle, focused_files, status, searched_files, skipped_files, total_matches, shown_matches)
+            if parsed.budget.max_bytes == 0 || out.len() <= parsed.budget.max_bytes {
+                return bio.write_stdout("bmap", out)
+            }
+            if focused_files.is_empty() {
+                return bio.emit_cli_error("bmap", true, "io_limit", "JSON output exceeds --max-bytes (${parsed.budget.max_bytes} bytes)", .None, 2u8)
+            }
+            focused_files.truncate(focused_files.len() - 1)
+            truncated = true
+            let kept: u64 = 0
+            for f in focused_files { kept += f.matches }
+            shown_matches = kept
+        }
+    }
 
     let status: bcore.ScanStatus = if truncated {
         let reason = if truncated_matches { "max-matches" } else { "max-files" }
@@ -440,39 +485,49 @@ priv fn run_focus(parsed: CliArgs, needle: str, mut walker: walk.Walk) -> u8 nee
         .Complete
     }
 
-    let out = if parsed.json {
-        format_focus_json(needle, focused_files, status, searched_files, skipped_files, total_matches, shown_matches)
-    } else {
-        format_focus_text(needle, focused_files, status, searched_files, skipped_files, total_matches, shown_matches)
-    }
-    bstdio.write_stdout("bmap", out)
+    let out = format_focus_text(needle, focused_files, status, searched_files, skipped_files, total_matches, shown_matches)
+    let (bounded, _) = parsed.budget.apply_text(out)
+    bio.write_stdout("bmap", bounded)
 }
 
 /// Executes `bmap` with the provided arguments.
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
-    let parsed: CliArgs = match parse_args(args) {
-        .Ok(c) => c,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln(msg)
-            return 2u8
-        },
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0) catch {
+        e => return bio.emit_cli_error("bmap", json_hint, "usage_error", e.msg, .None, 2u8),
     }
-    if parsed.help {
-        return bstdio.write_stdout("bmap", usage_text())
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bmap", bcore.format_version_output("bmap", bcore.TOOLKIT_VERSION, vjson))
     }
 
-    // Verify all explicit roots exist before walking
+    let parsed: CliArgs = parse_args_inner(args) catch {
+        e => return bio.emit_cli_error("bmap", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+    if parsed.help {
+        return bio.write_stdout("bmap", usage_text())
+    }
+
+    // Verify all explicit roots exist and are readable before walking
     for p in parsed.paths {
-        let ok: bool = try {
-            let _ = walk.root_stat(p)?
-            true
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("bmap: ${p}: ${kind.message()}")
-                false
+        let st: std.sys.Stat = walk.root_stat(p) catch {
+            std.sys.IoError { kind, path: ep } => {
+                let path_use = if ep.is_empty() { p.clone() } else { ep }
+                return bio.emit_cli_error("bmap", parsed.json, bcore.io_error_code(kind), bcore.format_io_error_with_path(std.sys.IoError { kind, path: path_use.clone() }, p), .Some(path_use), 1u8)
             },
         }
-        if !ok { return 1u8 }
+        let probe_err: Option<std.sys.IoError> = try {
+            let fd = std.sys.Fs.open(p, std.sys.OpenHow.ReadNonBlock)?
+            std.sys.Fs.close_quiet(move fd)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if probe_err is .Some(std.sys.IoError { kind, path: ep }) {
+            if kind is .Denied | .NotPermitted || st.kind is std.sys.FileKind.File {
+                let path_use = if ep.is_empty() { p.clone() } else { ep }
+                return bio.emit_cli_error("bmap", parsed.json, bcore.io_error_code(kind), bcore.format_io_error_with_path(std.sys.IoError { kind, path: path_use.clone() }, p), .Some(path_use), 1u8)
+            }
+        }
     }
 
     let opts: walk.Options = walk.Options.from_strs(parsed.paths)
@@ -509,28 +564,48 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio,
     let truncated = false
     if !walker_done && next_matching_job(mut walker, parsed.lang) is .Some(_) {
         truncated = true
-        std.sys.Stdio.eprintln("bmap: warning: reached --max-files limit (${parsed.max_files}); remaining files skipped")
+        if !parsed.budget.quiet {
+            std.sys.Stdio.eprintln("bmap: warning: reached --max-files limit (${parsed.max_files}); remaining files skipped")
+        }
     }
 
     let searched_files: u64 = mapped.len() + skipped_files
-    let status: bcore.ScanStatus = if truncated {
-        .Truncated { reason: "max-files", shown: mapped.len(), matched: searched_files + 1 }
-    } else if skipped_files > 0 {
-        .Incomplete { reason: "skipped-files", skipped: skipped_files }
-    } else {
-        .Complete
+    if parsed.json {
+        if parsed.budget.lines > 0 && mapped.len() > parsed.budget.lines {
+            mapped.truncate(parsed.budget.lines)
+            truncated = true
+        }
+        loop {
+            let status: bcore.ScanStatus = if truncated {
+                .Truncated { reason: if parsed.budget.max_bytes > 0 { "max-bytes" } else { "max-files" }, shown: mapped.len(), matched: searched_files + 1 }
+            } else if skipped_files > 0 {
+                .Incomplete { reason: "skipped-files", skipped: skipped_files }
+            } else {
+                .Complete
+            }
+            let totals: Totals = compute_totals(mapped)
+            let stats: Vec<LangStat> = if parsed.stats { compute_stats(mapped) } else { [] }
+            let out = format_json(mapped, totals, stats, status, searched_files, skipped_files)
+            if parsed.budget.max_bytes == 0 || out.len() <= parsed.budget.max_bytes {
+                return bio.write_stdout("bmap", out)
+            }
+            if mapped.is_empty() {
+                return bio.emit_cli_error("bmap", true, "io_limit", "JSON output exceeds --max-bytes (${parsed.budget.max_bytes} bytes)", .None, 2u8)
+            }
+            mapped.truncate(mapped.len() - 1)
+            truncated = true
+        }
     }
 
     let totals: Totals = compute_totals(mapped)
     let stats: Vec<LangStat> = if parsed.stats { compute_stats(mapped) } else { [] }
-    let out: str = if parsed.json {
-        format_json(mapped, totals, stats, status, searched_files, skipped_files)
-    } else if parsed.stats {
+    let out: str = if parsed.stats {
         format_stats_text(stats, totals)
     } else {
         format_text(mapped, totals, parsed.pub_only)
     }
-    bstdio.write_stdout("bmap", out)
+    let (bounded, _) = parsed.budget.apply_text(out)
+    bio.write_stdout("bmap", bounded)
 }
 
 pub fn main() -> u8 {

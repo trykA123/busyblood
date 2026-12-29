@@ -1,0 +1,333 @@
+/// Static tool registry, cheatsheet, and extension/topic router for `busyblood` (`caps: []`).
+namespace busyblood
+
+/// Metadata describing one tool in the `busyblood` suite.
+@derive(Eq, Show)
+pub struct ToolSpec {
+    pub name: str
+    pub category: str
+    pub summary: str
+    pub subcommands: Vec<str>
+    pub extensions: Vec<str>
+    pub caps: Vec<str>
+    pub example: str
+}
+
+/// Resolution result for `busyblood for <ext|topic>`.
+@derive(Eq, Show)
+pub struct ForMatch {
+    pub query: str
+    pub tool: str
+    pub category: str
+    pub summary: str
+    pub example: str
+    pub subcommands: Vec<str>
+}
+
+/// Returns the complete catalog of all 20 tools + `busyblood` meta-binary.
+pub fn tool_catalog() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "blog",
+            category: "logs",
+            summary: "ANSI-stripping log triage, deduplicator, and Cargo/Blood diagnostics parser",
+            subcommands: ["triage", "strip", "diagnostics"],
+            extensions: [".log", ".txt"],
+            caps: ["Env", "Fs", "Stdio", "Random", "Scheduler"],
+            example: "blog build.log --top 20 --json",
+        },
+        ToolSpec {
+            name: "bmap",
+            category: "code",
+            summary: "Multi-language code skeleton outliner and literal --focus searcher",
+            subcommands: ["outline", "focus", "stats"],
+            extensions: [".blood", ".rs", ".ts", ".js", ".py", ".go", ".c", ".cpp", ".kt", ".dart", ".sh", ".sql", ".md"],
+            caps: ["Env", "Fs", "Stdio", "Scheduler"],
+            example: "bmap src/ --pub-only --json",
+        },
+        ToolSpec {
+            name: "bdiff",
+            category: "diff",
+            summary: "Fast structured diff, stat, porcelain summary, and check analyzer",
+            subcommands: ["diff", "stat", "check"],
+            extensions: [".patch", ".diff"],
+            caps: ["Env", "Fs", "Stdio"],
+            example: "bdiff stat old.txt new.txt --json",
+        },
+        ToolSpec {
+            name: "bgit",
+            category: "vcs",
+            summary: "Zero-shell Git snapshot, status, log, diff, and untracked dir aggregator",
+            subcommands: ["snap", "status", "log", "diff"],
+            extensions: [".git"],
+            caps: ["Env", "Fs", "Stdio"],
+            example: "bgit snap --json",
+        },
+        ToolSpec {
+            name: "byq",
+            category: "config",
+            summary: "YAML 1.2.2 query, JSON converter, validator, and Docker Compose inspector",
+            subcommands: ["json", "get", "keys", "docs", "check", "services"],
+            extensions: [".yml", ".yaml"],
+            caps: ["Env", "Fs", "Stdio", "Random"],
+            example: "byq services compose.yml --json",
+        },
+        ToolSpec {
+            name: "bxml",
+            category: "data",
+            summary: "Streaming XML 1.0 to compact JSON converter, query, text, and stats",
+            subcommands: ["json", "query", "text", "stats"],
+            extensions: [".xml", ".svg", ".xsd", ".plist", ".nfo"],
+            caps: ["Env", "Fs", "Stdio", "Random"],
+            example: "bxml query manifest/item file.xml --json",
+        },
+        ToolSpec {
+            name: "bsql",
+            category: "database",
+            summary: "Read-only SQLite inspector, schema snapshot, diff, and query runner",
+            subcommands: ["info", "inspect", "snap", "diff", "query", "tables", "schema"],
+            extensions: [".sqlite", ".sqlite3", ".db"],
+            caps: ["Env", "Fs", "Stdio", "Random", "Clock"],
+            example: "bsql snap app.db --json",
+        },
+        ToolSpec {
+            name: "benv",
+            category: "config",
+            summary: "Secret-safe .env/TOML linter, layer auditor, and drift differ",
+            subcommands: ["check", "diff", "layers"],
+            extensions: [".env", ".toml"],
+            caps: ["Env", "Fs", "Stdio"],
+            example: "benv check .env --json",
+        },
+        ToolSpec {
+            name: "bdoc",
+            category: "docs",
+            summary: "GFM Markdown TOC, byte-faithful section slicer, tables, and link auditor",
+            subcommands: ["toc", "slice", "tables", "check"],
+            extensions: [".md", ".markdown"],
+            caps: ["Env", "Fs", "Stdio"],
+            example: "bdoc slice README.md --section Usage --json",
+        },
+        ToolSpec {
+            name: "bpdf",
+            category: "docs",
+            summary: "PDF metadata inspector, page text extractor, grep, split, and merge",
+            subcommands: ["info", "inspect", "text", "grep", "split", "merge"],
+            extensions: [".pdf"],
+            caps: ["Env", "Fs", "Stdio"],
+            example: "bpdf text doc.pdf --pages 1-3 --json",
+        },
+        ToolSpec {
+            name: "bparq",
+            category: "data",
+            summary: "Apache Parquet schema, row-group metadata, stats, and 128-bit sum inspector",
+            subcommands: ["info", "inspect", "schema", "rowgroups", "stats", "sum"],
+            extensions: [".parquet", ".parq"],
+            caps: ["Env", "Fs", "Stdio"],
+            example: "bparq info data.parquet --json",
+        },
+        ToolSpec {
+            name: "bgguf",
+            category: "ml",
+            summary: "Zero-copy GGUF model inspector, KV/tensor lister, and VRAM fit calculator",
+            subcommands: ["info", "inspect", "kv", "tensors"],
+            extensions: [".gguf"],
+            caps: ["Env", "Fs", "Stdio"],
+            example: "bgguf info model.gguf --vram 12.0 --json",
+        },
+        ToolSpec {
+            name: "bimg",
+            category: "media",
+            summary: "Image header/dims probe, pixel diff, contact sheet, contrast, resize, convert",
+            subcommands: ["info", "inspect", "dims", "diff", "sheet", "contrast", "resize", "convert"],
+            extensions: [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".qoi", ".ppm", ".gif", ".tga", ".tif", ".tiff", ".svg"],
+            caps: ["Env", "Fs", "Stdio"],
+            example: "bimg diff expected.png actual.png --json",
+        },
+        ToolSpec {
+            name: "bmermaid",
+            category: "media",
+            summary: "Mermaid diagram validator, SVG renderer, and Markdown block extractor",
+            subcommands: ["render", "check", "extract-md"],
+            extensions: [".mmd", ".mermaid"],
+            caps: ["Env", "Fs", "Stdio", "Scheduler"],
+            example: "bmermaid render diagram.mmd -o out.svg --json",
+        },
+        ToolSpec {
+            name: "bbin",
+            category: "binary",
+            summary: "Zero-FFI ELF64, PE, Mach-O, and AR ABI, ISA, GLIBC, and RELR auditor",
+            subcommands: ["inspect", "info", "check", "compare"],
+            extensions: [".elf", ".so", ".a", ".exe", ".dll", ".dylib", ".bin"],
+            caps: ["Env", "Fs", "Stdio"],
+            example: "bbin inspect bin/blog --json",
+        },
+        ToolSpec {
+            name: "barc",
+            category: "archive",
+            summary: "Zip-Slip and bomb-safe TAR/ZIP inspector, auditor, and bounded entry reader",
+            subcommands: ["inspect", "info", "audit", "cat"],
+            extensions: [".tar", ".tgz", ".tar.gz", ".tar.zst", ".tzst", ".zip", ".gz", ".zst"],
+            caps: ["Env", "Fs", "Stdio", "Random"],
+            example: "barc audit bundle.tar.gz --json",
+        },
+        ToolSpec {
+            name: "bjsonl",
+            category: "data",
+            summary: "Streaming bounded-memory JSONL/NDJSON schema, top values, slice, and transcript audit",
+            subcommands: ["schema", "info", "inspect", "top", "slice", "audit"],
+            extensions: [".jsonl", ".ndjson"],
+            caps: ["Env", "Fs", "Stdio", "Random"],
+            example: "bjsonl audit transcript.jsonl --json",
+        },
+        ToolSpec {
+            name: "bpty",
+            category: "pty",
+            summary: "Headless PTY + VT500 interactive command runner with hard timeouts and zero orphans",
+            subcommands: ["run"],
+            extensions: [],
+            caps: ["Env", "Fs", "Stdio", "Process", "Clock"],
+            example: "bpty run --timeout 5000 -- /bin/sh -c 'echo hi'",
+        },
+        ToolSpec {
+            name: "bdeps",
+            category: "deps",
+            summary: "Cargo/Blood/npm lockfile dependency graph, why-chain, blast radius, dups, and cycles",
+            subcommands: ["summary", "info", "inspect", "why", "impact", "dups", "cycles"],
+            extensions: ["Cargo.lock", "package.lock", "package-lock.json"],
+            caps: ["Env", "Fs", "Stdio"],
+            example: "bdeps why Cargo.lock app serde --mermaid",
+        },
+        ToolSpec {
+            name: "bwatch",
+            category: "watch",
+            summary: "Bounded one-shot filesystem waiter with debounce coalescing, gitignore, and overflow",
+            subcommands: ["--once", "--timeout", "--debounce"],
+            extensions: [],
+            caps: ["Env", "Fs", "Clock", "Stdio"],
+            example: "bwatch --timeout 5000 --json src/",
+        },
+        ToolSpec {
+            name: "busyblood",
+            category: "meta",
+            summary: "Self-contained discovery, cheatsheet, and file-to-tool router",
+            subcommands: ["--cheatsheet", "--list", "for"],
+            extensions: [],
+            caps: ["Env", "Stdio"],
+            example: "busyblood for .yml",
+        },
+    ]
+}
+
+priv fn normalize_query(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower.starts_with(".") && lower.len() > 1 {
+        return lower[1..lower.len()].clone()
+    }
+    lower
+}
+
+/// Resolves an extension (with or without leading `.`) or topic keyword to a `ForMatch`.
+pub fn resolve_for_query(raw_query: str) -> Option<ForMatch> {
+    let q = normalize_query(raw_query)
+    if q.is_empty() {
+        return .None
+    }
+    let tool_name: str = if q == "yml" || q == "yaml" || q == "compose" || q == "docker-compose" {
+        "byq"
+    } else if q == "xml" || q == "xsd" || q == "plist" || q == "nfo" || q == "junit" {
+        "bxml"
+    } else if q == "sqlite" || q == "sqlite3" || q == "db" || q == "sql" || q == "database" {
+        "bsql"
+    } else if q == "env" || q == "dotenv" || q == "toml" || q == "secrets" {
+        "benv"
+    } else if q == "png" || q == "jpg" || q == "jpeg" || q == "webp" || q == "bmp"
+        || q == "qoi" || q == "ppm" || q == "gif" || q == "tga" || q == "tif" || q == "tiff"
+        || q == "svg" || q == "image" || q == "img" || q == "contrast" || q == "screenshot"
+    {
+        "bimg"
+    } else if q == "mmd" || q == "mermaid" || q == "diagram" {
+        "bmermaid"
+    } else if q == "pdf" {
+        "bpdf"
+    } else if q == "parquet" || q == "parq" {
+        "bparq"
+    } else if q == "gguf" || q == "llm" || q == "vram" {
+        "bgguf"
+    } else if q == "tar" || q == "tgz" || q == "tar.gz" || q == "tar.zst" || q == "tzst"
+        || q == "zip" || q == "gz" || q == "zst" || q == "archive"
+    {
+        "barc"
+    } else if q == "jsonl" || q == "ndjson" || q == "transcript" {
+        "bjsonl"
+    } else if q == "cargo.lock" || q == "package.lock" || q == "package-lock.json" || q == "lockfile" || q == "deps" || q == "dependencies" {
+        "bdeps"
+    } else if q == "pty" || q == "vt" || q == "terminal" || q == "tty" {
+        "bpty"
+    } else if q == "watch" || q == "inotify" || q == "fsevents" {
+        "bwatch"
+    } else if q == "log" || q == "logs" || q == "diagnostics" {
+        "blog"
+    } else if q == "md" || q == "markdown" || q == "docs" {
+        "bdoc"
+    } else if q == "elf" || q == "bin" || q == "so" || q == "exe" || q == "dll" || q == "dylib" || q == "abi" || q == "isa" {
+        "bbin"
+    } else if q == "git" || q == "repo" {
+        "bgit"
+    } else if q == "diff" || q == "patch" {
+        "bdiff"
+    } else if q == "code" || q == "symbols" || q == "ast" || q == "outline"
+        || q == "blood" || q == "rs" || q == "rust" || q == "ts" || q == "js"
+        || q == "py" || q == "python" || q == "go" || q == "c" || q == "cpp"
+    {
+        "bmap"
+    } else {
+        ""
+    }
+    if tool_name.is_empty() {
+        return .None
+    }
+    let cat = tool_catalog()
+    for t in cat {
+        if t.name == tool_name {
+            return .Some(ForMatch {
+                query: raw_query.clone(),
+                tool: t.name.clone(),
+                category: t.category.clone(),
+                summary: t.summary.clone(),
+                example: t.example.clone(),
+                subcommands: t.subcommands.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// Returns a concise 1-screen cheatsheet covering all 20 tools + `busyblood`.
+pub fn cheatsheet_text() -> str {
+    "busyblood 0.2.0 - Blood Agent CLI Toolkit Cheatsheet\n"
+        .concat("====================================================\n")
+        .concat("logs      blog      triage/strip/diagnostics   blog build.log --top 20 --json\n")
+        .concat("code      bmap      outline/--focus/--stats    bmap src/ --pub-only --json\n")
+        .concat("diff      bdiff     diff/stat/check            bdiff stat old.txt new.txt --json\n")
+        .concat("vcs       bgit      snap/status/log/diff       bgit snap --json\n")
+        .concat("yaml      byq       json/get/keys/check/svc    byq services compose.yml --json\n")
+        .concat("xml       bxml      json/query/text/stats      bxml query item file.xml --json\n")
+        .concat("jsonl     bjsonl    schema/top/slice/audit     bjsonl audit transcript.jsonl --json\n")
+        .concat("sqlite    bsql      info/snap/diff/query       bsql snap app.db --json\n")
+        .concat("env       benv      check/diff/layers          benv check .env --json\n")
+        .concat("deps      bdeps     summary/why/impact/cycles  bdeps why Cargo.lock app serde\n")
+        .concat("docs      bdoc      toc/slice/tables/check     bdoc slice README.md --section S\n")
+        .concat("pdf       bpdf      info/text/grep/split/merge bpdf text doc.pdf --pages 1-3\n")
+        .concat("parquet   bparq     info/rowgroups/stats/sum   bparq info data.parquet --json\n")
+        .concat("gguf      bgguf     info/kv/tensors            bgguf info model.gguf --vram 12\n")
+        .concat("image     bimg      info/dims/diff/sheet/contrast bimg diff a.png b.png --json\n")
+        .concat("mermaid   bmermaid  render/check/extract-md    bmermaid render d.mmd -o d.svg\n")
+        .concat("binary    bbin      inspect/check/compare      bbin inspect bin/blog --json\n")
+        .concat("archive   barc      inspect/audit/cat          barc audit pkg.tar.gz --json\n")
+        .concat("pty       bpty      run --timeout --send --wait bpty run --timeout 5000 -- sh\n")
+        .concat("watch     bwatch    --once --timeout --debounce bwatch --timeout 5000 --json src/\n")
+        .concat("\n")
+        .concat("Common flags: --json | --lines N | --max-bytes N | --quiet | -V/--version | -h/--help\n")
+        .concat("Discover:     busyblood --list [--json] | busyblood for <ext|topic> [--json]\n")
+}

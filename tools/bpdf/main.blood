@@ -5,7 +5,7 @@ priv const USAGE: str = """
 bpdf - pure-Blood PDF inspector, text extractor, grep, split, and merge CLI
 
 Usage:
-  bpdf info FILE... [--json]
+  bpdf info|inspect FILE... [--json]
   bpdf text FILE [--pages SPEC] [--json]
   bpdf grep PATTERN FILE... [-i] [--json]
   bpdf split FILE --pages SPEC -o OUT.pdf [--json]
@@ -16,6 +16,10 @@ Options:
   -o OUT, --output OUT    Output PDF path for split or merge
   -i, --ignore-case       ASCII case-insensitive match for grep
   --json                  Emit compact JSON output
+  --lines N               Cap output lines/items (`0` = unlimited)
+  --max-bytes N           Cap output bytes (`0` = unlimited)
+  --quiet                 Suppress non-error informational notices
+  -V, --version           Print version information
   -h, --help              Show this help message
 """
 
@@ -35,6 +39,7 @@ priv struct SubcmdOpts {
     priv pages_spec: Option<str>,
     priv out_opt: Option<str>,
     priv pos: Vec<str>,
+    priv budget: bcore.OutputBudget,
 }
 
 priv fn subcmd_name(c: Subcmd) -> str {
@@ -48,11 +53,11 @@ priv fn subcmd_name(c: Subcmd) -> str {
 }
 
 priv fn write_help() -> u8 needs { std.sys.Stdio } {
-    bstdio.write_stdout("bpdf", "$USAGE\n")
+    bio.write_stdout("bpdf", "$USAGE\n")
 }
 
-priv fn fail_usage(msg: str) -> u8 needs { std.sys.Stdio } {
-    bstdio.fail_usage("bpdf", msg)
+priv fn fail_usage(json_mode: bool, msg: str) -> u8 needs { std.sys.Stdio } {
+    bio.emit_cli_error("bpdf", json_mode, "usage_error", msg, .None, 2u8)
 }
 
 priv fn parse_subcmd_opts(cmd: Subcmd, args: [str]) -> SubcmdOpts fails { bcore.UsageError } {
@@ -62,6 +67,7 @@ priv fn parse_subcmd_opts(cmd: Subcmd, args: [str]) -> SubcmdOpts fails { bcore.
     let pages_spec: Option<str> = .None
     let out_opt: Option<str> = .None
     let pos: Vec<str> = []
+    let budget = bcore.OutputBudget.default()
 
     let allow_pages = (cmd is .Text) || (cmd is .Split)
     let allow_out = (cmd is .Split) || (cmd is .Merge)
@@ -72,9 +78,15 @@ priv fn parse_subcmd_opts(cmd: Subcmd, args: [str]) -> SubcmdOpts fails { bcore.
             .Flag { name, inline } => {
                 if name == "-h" || name == "--help" {
                     bcore.reject_flag_value(name, inline) catch { e => fail bcore.UsageError { msg: e.msg } }
-                    return SubcmdOpts { help: true, as_json: false, ignore_case: false, pages_spec: .None, out_opt: .None, pos: [] }
+                    return SubcmdOpts {
+                        help: true, as_json: false, ignore_case: false,
+                        pages_spec: .None, out_opt: .None, pos: [],
+                        budget: bcore.OutputBudget.default(),
+                    }
                 } else if name == "--json" {
                     as_json = bcore.parse_bool_flag("--json", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if budget.parse_flag(mut cur, name, inline.clone()) catch { e => fail bcore.UsageError { msg: e.msg } } {
+                    ()
                 } else if allow_ci && (name == "-i" || name == "--ignore-case") {
                     ignore_case = bcore.parse_bool_flag(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
                 } else if allow_pages && (name == "--pages" || name == "-p") {
@@ -100,80 +112,141 @@ priv fn parse_subcmd_opts(cmd: Subcmd, args: [str]) -> SubcmdOpts fails { bcore.
         pages_spec: move pages_spec,
         out_opt: move out_opt,
         pos: move pos,
+        budget,
     }
 }
 
-priv fn report_io_err(e: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bpdf: ${bcore.format_io_error(e)}")
-    1
+priv fn report_io_err(json_mode: bool, fallback_path: str, e: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
+    let p = if e.path.is_empty() { fallback_path.clone() } else { e.path.clone() }
+    bio.emit_cli_error("bpdf", json_mode, bcore.io_error_code(e.kind), bcore.format_io_error_with_path(e, fallback_path), .Some(p), 1u8)
 }
 
-priv fn report_pdf_err(path: str, e: pdf.Error) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bpdf: $path: ${pdf.format_pdf_error(e)}")
-    1
+priv fn report_pdf_err(json_mode: bool, path: str, e: pdf.Error) -> u8 needs { std.sys.Stdio } {
+    bio.emit_cli_error("bpdf", json_mode, "parse_error", "$path: ${pdf.format_pdf_error(e)}", .Some(path.clone()), 1u8)
+}
+
+priv fn emit_text_budget(text: str, budget: bcore.OutputBudget) -> u8 needs { std.sys.Stdio } {
+    let (bounded, _) = budget.apply_text(text)
+    bio.write_stdout("bpdf", bounded)
 }
 
 priv fn execute_subcmd(cmd: Subcmd, opts: SubcmdOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let budget_active = opts.budget.lines > 0 || opts.budget.max_bytes > 0
     match cmd {
         .Info => {
-            if opts.pos.is_empty() { return fail_usage("info requires at least one FILE") }
+            if opts.pos.is_empty() { return fail_usage(opts.as_json, "info requires at least one FILE") }
             let records: Vec<InfoRecord> = Vec.with_capacity(opts.pos.len())
             for i in 0..opts.pos.len() {
                 let path = opts.pos[i]
                 let rec = try {
-                    let rmap = bfile.open_ro_map(path)?
+                    let rmap = bio.open_ro_map(path)?
                     defer bcore.close_read_map_quiet(move rmap)
                     inspect_pdf(path, rmap.view_of())?
                 } catch {
-                    std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
-                    e => return report_pdf_err(path, e),
+                    std.sys.IoError { kind, path: ep } => return report_io_err(opts.as_json, path, std.sys.IoError { kind, path: ep }),
+                    e => return report_pdf_err(opts.as_json, path, e),
                 }
                 records.push(rec)
             }
-            bstdio.write_stdout("bpdf", format_info_output(records, opts.as_json))
+            if !opts.as_json {
+                return emit_text_budget(format_info_output(records, false), opts.budget)
+            }
+            let trunc = false
+            let single_input = records.len() == 1
+            if !single_input && opts.budget.lines > 0 && records.len() > opts.budget.lines {
+                records.truncate(opts.budget.lines)
+                trunc = true
+            }
+            loop {
+                let out = format_info_output_budget(records, true, budget_active || trunc, trunc)
+                if opts.budget.max_bytes == 0 || out.len() <= opts.budget.max_bytes {
+                    return bio.write_stdout("bpdf", out)
+                }
+                if single_input || records.is_empty() {
+                    return bio.emit_cli_error("bpdf", true, "io_limit", "JSON output exceeds --max-bytes (${opts.budget.max_bytes} bytes)", .None, 2u8)
+                }
+                records.truncate(records.len() - 1)
+                trunc = true
+            }
+            2u8
         },
         .Text => {
-            if opts.pos.is_empty() { return fail_usage("text requires FILE") }
-            if opts.pos.len() > 1 { return fail_usage("text accepts only one FILE") }
+            if opts.pos.is_empty() { return fail_usage(opts.as_json, "text requires FILE") }
+            if opts.pos.len() > 1 { return fail_usage(opts.as_json, "text accepts only one FILE") }
             let path = opts.pos[0]
             let res = try {
-                let rmap = bfile.open_ro_map(path)?
+                let rmap = bio.open_ro_map(path)?
                 defer bcore.close_read_map_quiet(move rmap)
                 extract_pages_text(path, rmap.view_of(), opts.pages_spec)?
             } catch {
-                std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
-                e => return report_pdf_err(path, e),
+                std.sys.IoError { kind, path: ep } => return report_io_err(opts.as_json, path, std.sys.IoError { kind, path: ep }),
+                e => return report_pdf_err(opts.as_json, path, e),
             }
-            bstdio.write_stdout("bpdf", format_text_output(res, opts.as_json))
+            if !opts.as_json {
+                return emit_text_budget(format_text_output(res, false), opts.budget)
+            }
+            let trunc = false
+            if opts.budget.lines > 0 && res.pages.len() > opts.budget.lines {
+                res.pages.truncate(opts.budget.lines)
+                trunc = true
+            }
+            loop {
+                let out = format_text_output_budget(res, true, budget_active || trunc, trunc)
+                if opts.budget.max_bytes == 0 || out.len() <= opts.budget.max_bytes {
+                    return bio.write_stdout("bpdf", out)
+                }
+                if res.pages.is_empty() {
+                    return bio.emit_cli_error("bpdf", true, "io_limit", "JSON output exceeds --max-bytes (${opts.budget.max_bytes} bytes)", .Some(path.clone()), 2u8)
+                }
+                res.pages.truncate(res.pages.len() - 1)
+                trunc = true
+            }
+            2u8
         },
         .Grep => {
-            if opts.pos.len() < 2 { return fail_usage("grep requires PATTERN and at least one FILE") }
+            if opts.pos.len() < 2 { return fail_usage(opts.as_json, "grep requires PATTERN and at least one FILE") }
             let pattern = opts.pos[0]
-            if pattern.is_empty() { return fail_usage("grep PATTERN must not be empty") }
+            if pattern.is_empty() { return fail_usage(opts.as_json, "grep PATTERN must not be empty") }
             let all_hits: Vec<GrepHit> = []
             for i in 1..opts.pos.len() {
                 let path = opts.pos[i]
                 let file_hits = try {
-                    let rmap = bfile.open_ro_map(path)?
+                    let rmap = bio.open_ro_map(path)?
                     defer bcore.close_read_map_quiet(move rmap)
                     grep_pdf_pages(path, rmap.view_of(), pattern, opts.ignore_case)?
                 } catch {
-                    std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
-                    e => return report_pdf_err(path, e),
+                    std.sys.IoError { kind, path: ep } => return report_io_err(opts.as_json, path, std.sys.IoError { kind, path: ep }),
+                    e => return report_pdf_err(opts.as_json, path, e),
                 }
                 all_hits.append_move(move file_hits)
             }
-            bstdio.write_stdout("bpdf", format_grep_output(all_hits, opts.as_json))
+            if !opts.as_json {
+                return emit_text_budget(format_grep_output(all_hits, false), opts.budget)
+            }
+            if opts.budget.lines > 0 && all_hits.len() > opts.budget.lines {
+                all_hits.truncate(opts.budget.lines)
+            }
+            loop {
+                let out = format_grep_output(all_hits, true)
+                if opts.budget.max_bytes == 0 || out.len() <= opts.budget.max_bytes {
+                    return bio.write_stdout("bpdf", out)
+                }
+                if all_hits.is_empty() {
+                    return bio.emit_cli_error("bpdf", true, "io_limit", "JSON output exceeds --max-bytes (${opts.budget.max_bytes} bytes)", .None, 2u8)
+                }
+                all_hits.truncate(all_hits.len() - 1)
+            }
+            2u8
         },
         .Split => {
-            if opts.pos.is_empty() { return fail_usage("split requires input FILE") }
-            if opts.pos.len() > 1 { return fail_usage("split accepts only one input FILE") }
-            let .Some(spec) = opts.pages_spec else { return fail_usage("split requires --pages SPEC") }
-            let .Some(out_path) = opts.out_opt else { return fail_usage("split requires -o OUT.pdf") }
+            if opts.pos.is_empty() { return fail_usage(opts.as_json, "split requires input FILE") }
+            if opts.pos.len() > 1 { return fail_usage(opts.as_json, "split accepts only one input FILE") }
+            let .Some(spec) = opts.pages_spec else { return fail_usage(opts.as_json, "split requires --pages SPEC") }
+            let .Some(out_path) = opts.out_opt else { return fail_usage(opts.as_json, "split requires -o OUT.pdf") }
             let path = opts.pos[0]
             let (pages_written, byte_count) = try {
                 let res = {
-                    let rmap = bfile.open_ro_map(path)?
+                    let rmap = bio.open_ro_map(path)?
                     defer bcore.close_read_map_quiet(move rmap)
                     split_pdf_bytes(rmap.view_of(), spec)?
                 }
@@ -182,24 +255,31 @@ priv fn execute_subcmd(cmd: Subcmd, opts: SubcmdOpts) -> u8 needs { std.sys.Fs, 
                 std.sys.Fs.write_atomic(out_path, res.bytes.view_of())?
                 (n_pages, n_bytes)
             } catch {
-                std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
-                e => return report_pdf_err(path, e),
+                std.sys.IoError { kind, path: ep } => return report_io_err(opts.as_json, path, std.sys.IoError { kind, path: ep }),
+                e => return report_pdf_err(opts.as_json, path, e),
             }
-            bstdio.write_stdout("bpdf", format_split_output(path, out_path, pages_written, byte_count, opts.as_json))
+            if opts.as_json {
+                let out = format_split_output_budget(path, out_path, pages_written, byte_count, true, budget_active)
+                if opts.budget.max_bytes > 0 && out.len() > opts.budget.max_bytes {
+                    return bio.emit_cli_error("bpdf", true, "io_limit", "JSON output exceeds --max-bytes (${opts.budget.max_bytes} bytes)", .Some(path.clone()), 2u8)
+                }
+                return bio.write_stdout("bpdf", out)
+            }
+            emit_text_budget(format_split_output(path, out_path, pages_written, byte_count, false), opts.budget)
         },
         .Merge => {
-            let .Some(out_path) = opts.out_opt else { return fail_usage("merge requires -o OUT.pdf") }
-            if opts.pos.is_empty() { return fail_usage("merge requires at least one input PDF") }
+            let .Some(out_path) = opts.out_opt else { return fail_usage(opts.as_json, "merge requires -o OUT.pdf") }
+            if opts.pos.is_empty() { return fail_usage(opts.as_json, "merge requires at least one input PDF") }
             let merger = PdfMerger.new(16_384)
             for j in 0..opts.pos.len() {
                 let path = opts.pos[j]
                 try {
-                    let rmap = bfile.open_ro_map(path)?
+                    let rmap = bio.open_ro_map(path)?
                     defer bcore.close_read_map_quiet(move rmap)
                     merger.append(rmap.view_of())?
                 } catch {
-                    std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
-                    e => return report_pdf_err(path, e),
+                    std.sys.IoError { kind, path: ep } => return report_io_err(opts.as_json, path, std.sys.IoError { kind, path: ep }),
+                    e => return report_pdf_err(opts.as_json, path, e),
                 }
             }
             let (in_count, page_count, byte_count) = try {
@@ -210,10 +290,17 @@ priv fn execute_subcmd(cmd: Subcmd, opts: SubcmdOpts) -> u8 needs { std.sys.Fs, 
                 std.sys.Fs.write_atomic(out_path, res.bytes.view_of())?
                 (n_in, n_pages, n_bytes)
             } catch {
-                std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
-                e => return report_pdf_err(out_path, e),
+                std.sys.IoError { kind, path: ep } => return report_io_err(opts.as_json, out_path, std.sys.IoError { kind, path: ep }),
+                e => return report_pdf_err(opts.as_json, out_path, e),
             }
-            bstdio.write_stdout("bpdf", format_merge_output(out_path, in_count, page_count, byte_count, opts.as_json))
+            if opts.as_json {
+                let out = format_merge_output_budget(out_path, in_count, page_count, byte_count, true, budget_active)
+                if opts.budget.max_bytes > 0 && out.len() > opts.budget.max_bytes {
+                    return bio.emit_cli_error("bpdf", true, "io_limit", "JSON output exceeds --max-bytes (${opts.budget.max_bytes} bytes)", .Some(out_path.clone()), 2u8)
+                }
+                return bio.write_stdout("bpdf", out)
+            }
+            emit_text_budget(format_merge_output(out_path, in_count, page_count, byte_count, false), opts.budget)
         },
     }
 }
@@ -224,22 +311,31 @@ pub fn run_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
+    let json_hint = bcore.prescan_json(args, 0)
+    let ver_opt = bcore.scan_version_flag(args, 0) catch {
+        e => return fail_usage(json_hint, e.msg),
+    }
+    if ver_opt is .Some(vjson) {
+        return bio.write_stdout("bpdf", bcore.format_version_output("bpdf", bcore.TOOLKIT_VERSION, vjson))
+    }
+
     let first = args[0]
     if first == "-h" || first == "--help" || first == "help" {
         return write_help()
     }
     let cmd: Subcmd = match first {
-        "info" => .Info,
+        "info" | "inspect" => .Info,
         "text" => .Text,
         "grep" => .Grep,
         "split" => .Split,
         "merge" => .Merge,
-        _ => return fail_usage("unknown subcommand '$first'"),
+        _ => return fail_usage(json_hint, "unknown subcommand '$first'"),
     }
+    let sub_json_hint = bcore.prescan_json(args, 1)
     let opts = try {
         parse_subcmd_opts(cmd, args[1..args.len()])?
     } catch {
-        bcore.UsageError { msg } => return fail_usage(msg),
+        bcore.UsageError { msg } => return fail_usage(sub_json_hint, msg),
     }
     if opts.help {
         return write_help()

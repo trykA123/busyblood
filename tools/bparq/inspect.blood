@@ -2102,9 +2102,9 @@ pub fn inspect_sum(
     }
 }
 
-/// Maps `path` read-only via `bfile.open_ro_map` (zero-copy on host filesystems, snapshot on MemFs).
-pub fn open_parquet_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
-    let rmap = bfile.open_ro_map(path) catch { e => fail .Io { msg: bcore.format_io_error(e) } }
+/// Maps `path` read-only via `bio.open_ro_map` (zero-copy on host filesystems, snapshot on MemFs).
+pub fn open_parquet_map_io(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let rmap = bio.open_ro_map(path)?
     if rmap.view_of().is_empty() {
         bcore.close_read_map_quiet(move rmap)
         fail .Parquet { msg: "truncated Parquet file (0 bytes)" }
@@ -2112,8 +2112,16 @@ pub fn open_parquet_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { E
     rmap
 }
 
+/// Maps `path` read-only via `bio.open_ro_map` (zero-copy on host filesystems, snapshot on MemFs).
+priv fn open_parquet_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+    open_parquet_map_io(path) catch {
+        std.sys.IoError { kind, path: ep } => fail .Io { msg: bcore.format_io_error_with_path(std.sys.IoError { kind, path: ep }, path) },
+        e => fail e,
+    }
+}
+
 /// Runs a schema inspection on `path` using a read-only file mapping.
-pub fn run_schema_file(path: str) -> SchemaReport needs { std.sys.Fs } fails { Error } {
+priv fn run_schema_file(path: str) -> SchemaReport needs { std.sys.Fs } fails { Error } {
     let rmap = open_parquet_map(path)?
     defer bcore.close_read_map_quiet(move rmap)
     inspect_schema(path, rmap.view_of())?
@@ -2134,7 +2142,7 @@ pub fn run_stats_file(path: str, col_name: str) -> StatsReport needs { std.sys.F
 }
 
 /// Runs an exact 128-bit sum (with optional filters) on `path` using a read-only file mapping.
-pub fn run_sum_file(path: str, col_name: str, where_exprs: Vec<str>) -> SumReport needs { std.sys.Fs } fails { Error } {
+priv fn run_sum_file(path: str, col_name: str, where_exprs: Vec<str>) -> SumReport needs { std.sys.Fs } fails { Error } {
     let rmap = open_parquet_map(path)?
     defer bcore.close_read_map_quiet(move rmap)
     inspect_sum(path, rmap.view_of(), col_name, where_exprs)?

@@ -1,0 +1,169 @@
+/// Unit and CLI integration tests for `bjsonl`.
+namespace bjsonl
+
+test "schema handles malformed lines resiliently vs --strict and infers nested escaped UTF-8 fields" {
+    let payload = "{\"user\":{\"name\":\"caf\\u00e9 \\ud83d\\ude80\"},\"level\":\"info\",\"ok\":true}\n"
+        .concat("{not valid json}\n")
+        .concat("{\"user\":{\"name\":\"alice\"},\"level\":42}\n")
+    let raw: [u8] = payload
+
+    let acc = SchemaAcc.new(btest.test_sip_key(), 0)
+    scan_slice_lines(raw, { ln, line => acc.feed_line(ln, line, false)? })?
+    let rep = acc.finish(0)
+    assert rep.lines_total == 3
+    assert rep.valid_lines == 2
+    assert rep.malformed_lines == 1
+    assert !rep.truncated
+
+    let saw_level = false
+    let saw_nested = false
+    for f in rep.fields {
+        if f.path == "level" {
+            saw_level = true
+            assert f.count == 2
+            assert f.types.contains("string") && f.types.contains("number")
+        } else if f.path == "user.name" {
+            saw_nested = true
+            assert f.count == 2
+            assert f.types.contains("string")
+        }
+    }
+    assert saw_level && saw_nested
+
+    // --strict fails with line number 2 on malformed JSON
+    let strict_acc = SchemaAcc.new(btest.test_sip_key(), 0)
+    let strict_res = try scan_slice_lines(raw, { ln, line => strict_acc.feed_line(ln, line, true)? })
+    assert strict_res is .Err(.Parse { line: 2, .. })
+}
+
+test "top aggregates nested fields and handles missing fields and caps" {
+    let payload = "{\"event\":{\"tool\":\"blog\"}}\n"
+        .concat("{\"event\":{\"tool\":\"bmap\"}}\n")
+        .concat("{\"event\":{\"tool\":\"blog\"}}\n")
+        .concat("{\"other\":1}\n")
+    let raw: [u8] = payload
+    let acc = TopAcc.new(btest.test_sip_key(), "event.tool")
+    scan_slice_lines(raw, { ln, line =>
+        acc.feed_line(ln, line, false)?
+        true
+    })?
+    let rep = acc.finish(1)
+    assert rep.valid_lines == 4
+    assert rep.matched_lines == 3
+    assert rep.missing_field == 1
+    assert rep.distinct_values == 2
+    assert rep.truncated
+    assert rep.values.len() == 1
+    assert rep.values[0].name == "blog" && rep.values[0].count == 2
+}
+
+test "audit classifies AGY, Claude, and Codex transcript JSONL invocations" {
+    let transcript = "{\"tool\":\"run_command\",\"CommandLine\":\"nice -n 15 ./bin/blog app.log --json && bmap src/ --stats\"}\n"
+        .concat("{\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"cat huge.log | grep ERROR\"}}]}}\n")
+        .concat("{\"type\":\"function_call\",\"name\":\"shell_command\",\"arguments\":\"{\\\"command\\\":\\\"python3 -c 'print(1)' && bjsonl audit t.jsonl\\\"}\"}\n")
+        .concat("corrupt_line_here\n")
+    let raw: [u8] = transcript
+    let acc = AuditAcc.new(btest.test_sip_key())
+    scan_slice_lines(raw, { ln, line =>
+        acc.feed_line(ln, line, false)?
+        true
+    })?
+    let rep = acc.finish(20)
+    assert rep.lines_total == 4
+    assert rep.valid_lines == 3
+    assert rep.malformed_lines == 1
+    assert rep.busyblood_total == 3
+    assert rep.fallback_total == 3
+    assert bcore.fmt_fixed2(rep.adoption_pct) == "50.00"
+    assert !rep.truncated
+
+    let j = format_audit_json(rep, bcore.OutputBudget.default())
+    assert j is .Ok(_)
+    if j is .Ok(txt) {
+        let cur = std.json.Cursor.new(txt)
+        assert cur.field("busyblood_total")?.as_u64()? == 3
+        assert cur.field("fallback_total")?.as_u64()? == 3
+        assert cur.field("malformed_lines")?.as_u64()? == 1
+        assert !cur.field("truncated")?.as_bool()?
+    }
+}
+
+test "streaming bounded-memory scan handles 2500 synthetic NDJSON lines across chunk boundaries" {
+    let buf = std.bytes.Bytes.with_capacity(200_000)
+    for i in 0u64..2_500u64 {
+        buf.push_str("{\"id\":")
+        buf.push_u64(i)
+        buf.push_str(",\"kind\":\"")
+        buf.push_str(if (i % 5) == 0 { "err" } else { "ok" })
+        buf.push_str("\",\"pad\":\"0123456789abcdef0123456789abcdef0123456789abcdef\"}\n")
+    }
+    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed(buf.view_of())
+        assert run_cli(["top", "-", "--field", "kind", "--json"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let cur = std.json.Cursor.new(out)
+        assert cur.field("lines_total")?.as_u64()? == 2_500
+        assert cur.field("valid_lines")?.as_u64()? == 2_500
+        assert cur.field("distinct_values")?.as_u64()? == 2
+        assert cur.field("values")?.index(0)?.field("value")?.as_str()? == "ok"
+        assert cur.field("values")?.index(0)?.field("count")?.as_u64()? == 2_000
+        assert cur.field("values")?.index(1)?.field("count")?.as_u64()? == 500
+    }
+}
+
+test "CLI contract: empty file, slice --from/--lines/--grep, aliases, version, TTY, and FailingRandom" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bjsonl-test-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let empty_p = std.path.join(td.path(), "empty.jsonl")
+        std.sys.write_text(empty_p, "")?
+
+        assert run_cli(["schema", empty_p, "--json"]) == 0
+        let ecur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert ecur.field("lines_total")?.as_u64()? == 0
+        assert !ecur.field("truncated")?.as_bool()?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let data_p = std.path.join(td.path(), "data.jsonl")
+        std.sys.write_text(data_p, "{\"k\":\"a\"}\n{\"k\":\"target-1\"}\n{\"k\":\"target-2\"}\n{\"k\":\"target-3\"}\n")?
+        assert run_cli(["info", data_p.clone(), "--json"]) == 0
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("valid_lines")?.as_u64()? == 4
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["inspect", data_p.clone(), "--sample", "2", "--json"]) == 0
+        let scur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert scur.field("valid_lines")?.as_u64()? == 2
+        assert scur.field("truncated")?.as_bool()?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["slice", data_p.clone(), "--from", "2", "--lines", "1", "--grep", "target", "--json"]) == 0
+        let slc = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert slc.field("shown")?.as_u64()? == 1
+        assert slc.field("truncated")?.as_bool()?
+        assert slc.field("records")?.index(0)?.field("line")?.as_u64()? == 2
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --max-bytes too small -> io_limit rc=2
+        assert run_cli(["schema", data_p, "--max-bytes", "8", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --version --json
+        assert run_cli(["--version", "--json"]) == 0
+        let vcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vcur.field("name")?.as_str()? == "bjsonl"
+        assert vcur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // TTY rejection when no file given
+        std.sys.Stdio.Capture.set_tty(true)
+        assert run_cli(["schema", "--json"]) == 2
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "tty_input"
+    }
+
+    // Fail closed when OS randomness fails
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, btest.FailingRandom } {
+        assert run_cli(["schema", "-", "--json"]) == 1
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_error"
+    }
+}

@@ -1479,10 +1479,14 @@ pub fn extract_text(raw: [u8]) -> str fails { ToolError } {
 }
 
 /// Formats extracted plain text as bytes (default output or JSON `{"text":"..."}`).
-pub fn format_text_bytes(text: str, as_json: bool) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+priv fn format_text_bytes_budget(text: str, as_json: bool, emit_truncated: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32)
     if as_json {
-        out.push_str("{\"text\":")
+        if emit_truncated {
+            out.push_str("{\"truncated\":false,\"text\":")
+        } else {
+            out.push_str("{\"text\":")
+        }
         std.json.push_str(mut out, text)
         out.push_str("}\n")
     } else if !text.is_empty() {
@@ -1490,6 +1494,92 @@ pub fn format_text_bytes(text: str, as_json: bool) -> std.bytes.Bytes {
         out.push_byte('\n')
     }
     out
+}
+
+/// Formats extracted plain text as bytes (default output or JSON `{"text":"..."}`).
+pub fn format_text_bytes(text: str, as_json: bool) -> std.bytes.Bytes {
+    format_text_bytes_budget(text, as_json, false)
+}
+
+/// Trims a compact JSON array `[...]\n` cleanly at element boundaries to satisfy `max_items` and `max_bytes`.
+@cold
+pub fn trim_json_array_bytes(raw: [u8], max_items: u64, max_bytes: u64) -> Option<std.bytes.Bytes> {
+    let n = raw.len()
+    if n < 2 || raw[0] != '[' {
+        return .None
+    }
+    let close_idx = n
+    let i = n
+    while i > 0 {
+        i -= 1
+        if raw[i] == ']' {
+            close_idx = i
+            break
+        }
+    }
+    if close_idx >= n || close_idx < 1 {
+        return .None
+    }
+    let elem_ends: Vec<u64> = []
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    let has_content = false
+    let p: u64 = 1
+    while p < close_idx {
+        let b = raw[p]
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+            has_content = true
+            p += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            has_content = true
+        } else if b == '{' || b == '[' {
+            depth += 1
+            has_content = true
+        } else if b == '}' || b == ']' {
+            if depth > 0 { depth -= 1 }
+            has_content = true
+        } else if b == ',' && depth == 0 {
+            elem_ends.push(p)
+        } else if !is_ascii_ws(b) {
+            has_content = true
+        }
+        p += 1
+    }
+    if has_content {
+        elem_ends.push(close_idx)
+    }
+
+    let k = elem_ends.len()
+    if max_items > 0 && k > max_items {
+        k = max_items
+    }
+    while k > 0 {
+        let cut = elem_ends[k - 1]
+        if max_bytes == 0 || cut + 2 <= max_bytes {
+            let out = std.bytes.Bytes.with_capacity(cut + 2)
+            out.push_bytes(raw[0..cut])
+            out.push_str("]\n")
+            return .Some(move out)
+        }
+        k -= 1
+    }
+    if max_bytes > 0 && max_bytes < 3 {
+        return .None
+    }
+    let empty = std.bytes.Bytes.with_capacity(3)
+    empty.push_str("[]\n")
+    .Some(move empty)
 }
 
 /// Formats extracted plain text as default output or JSON (`{"text":"..."}`).
@@ -1764,12 +1854,16 @@ priv fn compute_stats_with_key(doc: XmlDoc, sip_key: std.crypto.SipKey) -> XmlSt
     }
 }
 
-/// Formats `XmlStats` as bytes (compact text or JSON).
-pub fn format_stats_bytes(stats: XmlStats, as_json: bool) -> std.bytes.Bytes {
+/// Formats `XmlStats` as bytes (compact text or JSON), with optional `truncated` flag.
+priv fn format_stats_bytes_budget(stats: XmlStats, as_json: bool, emit_truncated: bool, truncated: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     if as_json {
         out.push_str("{\"elements\":")
         out.push_u64(stats.elements)
+        if emit_truncated || truncated {
+            out.push_str(",\"truncated\":")
+            out.push_str(if truncated { "true" } else { "false" })
+        }
         out.push_str(",\"unique_tags\":")
         out.push_u64(stats.unique_tags)
         out.push_str(",\"attributes\":")
@@ -1808,6 +1902,11 @@ pub fn format_stats_bytes(stats: XmlStats, as_json: bool) -> std.bytes.Bytes {
         }
     }
     out
+}
+
+/// Formats `XmlStats` as bytes (compact text or JSON).
+pub fn format_stats_bytes(stats: XmlStats, as_json: bool) -> std.bytes.Bytes {
+    format_stats_bytes_budget(stats, as_json, false, false)
 }
 
 /// Formats `XmlStats` as compact text or JSON.

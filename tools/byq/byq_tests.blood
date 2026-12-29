@@ -799,3 +799,141 @@ test "byq services handles >= 20 Compose fixtures, filters, multi-doc, merges, a
     assert json_field(r_esc, "complete")?.as_bool() == .Some(true)
     assert json_field(r_esc, "unsupported_features")?.len() == 0
 }
+
+test "byq m2: version flags, services default cap, check parse_error fields, and io_limit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        assert run_cli(["--version"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("byq ${bcore.TOOLKIT_VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["-V", "--json"]) == 0u8
+        let vcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert vcur.field("name")?.as_str()? == "byq"
+        assert vcur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["--version=bad", "--json"]) == 2u8
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "usage_error"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 25 services: default services --json caps to 20, sets truncated: true, shown_services: 20
+        let comp = std.text.Builder.new()
+        comp.push_str("services:\n")
+        for i in 0u64..25u64 {
+            comp.push_str("  svc_${i}:\n    image: alpine:3\n")
+        }
+        std.sys.write_text("/many.yml", comp.to_str())?
+
+        assert run_cli(["services", "/many.yml", "--json"]) == 0u8
+        let sj = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert json_field(sj, "total_services")?.as_u64() == .Some(25)
+        assert json_field(sj, "matched_services")?.as_u64() == .Some(25)
+        assert json_field(sj, "shown_services")?.as_u64() == .Some(20)
+        assert json_field(sj, "truncated")?.as_bool() == .Some(true)
+        assert json_field(sj, "services")?.len() == 20
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["services", "/many.yml", "--all", "--json"]) == 0u8
+        let sj_all = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert json_field(sj_all, "shown_services")?.as_u64() == .Some(25)
+        assert json_field(sj_all, "truncated")?.as_bool() == .Some(false)
+        assert json_field(sj_all, "services")?.len() == 25
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // check --json syntax error keeps error object AND adds top-level code, message, path
+        std.sys.write_text("/bad.yml", "a: [unclosed\n")?
+        assert run_cli(["check", "/bad.yml", "--json"]) == 1u8
+        let chk_j = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert json_field(chk_j, "ok")?.as_bool() == .Some(false)
+        assert json_field(chk_j, "code")?.as_str() == .Some("parse_error")
+        assert json_field(chk_j, "path")?.as_str() == .Some("/bad.yml")
+        assert json_field(chk_j, "error")?.get_view("kind") is .Some(_)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // keys --json --lines and --max-bytes
+        std.sys.write_text("/keys.yml", "k1: 1\nk2: 2\nk3: 3\nk4: 4\n")?
+        assert run_cli(["keys", "/keys.yml", "--json", "--lines", "2"]) == 0u8
+        let kj = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert kj.len() == 2
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["keys", "/keys.yml", "--json", "--max-bytes", "1"]) == 2u8
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // byq json --max-bytes fails closed with exit 2 and io_limit
+        assert run_cli(["json", "/keys.yml", "--json", "--max-bytes", "4"]) == 2u8
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // missing file --json emits io_not_found on stdout, empty stderr
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli(["json", "/no-such-file.yml", "--json"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let mcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert mcur.field("code")?.as_str()? == "io_not_found"
+        assert mcur.field("path")?.as_str()? == "/no-such-file.yml"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --only-issues filters to services with unresolved interpolation/warnings
+        let comp_oi = std.text.Builder.new()
+        comp_oi.push_str("services:\n")
+        for i in 0u64..25u64 {
+            if i == 22 || i == 24 {
+                comp_oi.push_str("  svc_${i}:\n    image: app:$${TAG_${i}}\n")
+            } else {
+                comp_oi.push_str("  svc_${i}:\n    image: alpine:3\n")
+            }
+        }
+        std.sys.write_text("/issues.yml", comp_oi.to_str())?
+        assert run_cli(["services", "/issues.yml", "--only-issues", "--json"]) == 0u8
+        let oij = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert json_field(oij, "total_services")?.as_u64() == .Some(25)
+        assert json_field(oij, "shown_services")?.as_u64() == .Some(2)
+        assert json_field(oij, "services")?.len() == 2
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Astra R1 regressions:
+        // 1. byq services --json sets complete: false when truncated: true; text mode is uncapped by default
+        assert run_cli(["services", "/many.yml", "--json"]) == 0u8
+        let r1_j = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert json_field(r1_j, "truncated")?.as_bool() == .Some(true)
+        assert json_field(r1_j, "complete")?.as_bool() == .Some(false)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["services", "/many.yml", "--all", "--json"]) == 0u8
+        let r1_all = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert json_field(r1_all, "truncated")?.as_bool() == .Some(false)
+        assert json_field(r1_all, "complete")?.as_bool() == .Some(true)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["services", "/many.yml"]) == 0u8
+        let txt_all = std.sys.Stdio.Capture.stdout_text()?
+        assert txt_all.contains("svc_0") && txt_all.contains("svc_24")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["services", "/many.yml", "--top", "3"]) == 0u8
+        let txt_top3 = std.sys.Stdio.Capture.stdout_text()?
+        assert txt_top3.contains("svc_0") && !txt_top3.contains("svc_24")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. byq docs --ndjson --json --lines 1 --max-bytes 7 fails closed exit 2 (never truncated JSON)
+        std.sys.write_text("/two_docs.yml", "a: 123\n---\nb: 456\n")?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli(["docs", "/two_docs.yml", "--ndjson", "--json", "--lines", "1", "--max-bytes", "7"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let dlim = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !(dlim.field("ok")?.as_bool()?) && dlim.field("code")?.as_str()? == "io_limit"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Complete NDJSON record fits within --max-bytes 12 (retains first record only, valid JSON)
+        assert run_cli(["docs", "/two_docs.yml", "--ndjson", "--json", "--max-bytes", "12"]) == 0u8
+        let nd_ok = std.sys.Stdio.Capture.stdout_text()?
+        assert nd_ok == "{\"a\":123}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Non-NDJSON docs --json --max-bytes 5 fails closed exit 2 with io_limit
+        assert run_cli(["docs", "/two_docs.yml", "--json", "--max-bytes", "5"]) == 2u8
+        assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
+    }
+}
