@@ -14,17 +14,18 @@
   <a href="https://blood-lang.org"><img alt="Blood v0.0.26" src="https://img.shields.io/badge/blood-v0.0.26-dc2626?style=flat-square"></a>
   <img alt="100% Pure Blood" src="https://img.shields.io/badge/100%25-pure_Blood-dc2626?style=flat-square">
   <img alt="22 Native CLIs" src="https://img.shields.io/badge/tools-22_native_CLIs-18181b?style=flat-square">
+  <a href="https://github.com/trykA123/bloodykit"><img alt="9 Pure Blood Libs" src="https://img.shields.io/badge/libs-9_bloodykit-18181b?style=flat-square"></a>
   <img alt="Zero Net Caps" src="https://img.shields.io/badge/caps-zero_.Net-18181b?style=flat-square">
 </p>
 
-[Get started](#get-started) · [Why busyblood](#why-busyblood) · [Tools](#tools) · [CLI contract](#uniform-cli-contract) · [Libraries](#libraries) · [Capabilities](#capability-confinement) · [Benchmarks](#benchmarks) · [Limitations](#limitations)
+[Get started](#get-started) · [Why busyblood](#why-busyblood) · [Architecture](#architecture) · [Output showcase](#what-the-agent-actually-sees) · [Tools](#tools) · [Libraries](#libraries) · [Capabilities](#capability-confinement) · [Benchmarks](#benchmarks)
 
 </div>
 
 ---
 
 > [!NOTE]
-> Written for Blood `v0.0.26` (pre-alpha). All **22 binaries** (21 agent tools plus the `busyblood` meta-binary), **8 backend workspace libraries** (`bcore`, `bjson`, `bsched`, `bseed`, `bio`, `blex`, `bwalk`, `btest`), and companion UI token library (`libs-ui/bui_tokens`) contain zero `.c`/`.h` source files in the repository, zero `.Net` capabilities, and compile-time capability confinement on every package. Looking for just the libraries? See the standalone mirror [`trykA123/bloodykit`](https://github.com/trykA123/bloodykit).
+> Written for Blood `v0.0.26` (pre-alpha). All **22 binaries** (21 agent tools plus the `busyblood` meta-binary), **8 backend workspace libraries** (`bcore`, `bjson`, `bsched`, `bseed`, `bio`, `blex`, `bwalk`, `btest`), and companion UI token library (`libs-ui/bui_tokens`) contain zero `.c`/`.h` source files in the repository, zero `.Net` capabilities, and compile-time capability confinement on every package. Looking for just the 9 reusable pure-Blood libraries? See the standalone mirror [`trykA123/bloodykit`](https://github.com/trykA123/bloodykit).
 
 ## Why busyblood?
 
@@ -53,6 +54,83 @@ Across **25 head-to-head agent workflows** (`scripts/bench/scorecard.ts`):
 - **22.69x** aggregate speedup vs raw workflows (**14.06x** vs tuned shell pipelines)
 - **100%** ground-truth recall and **100%** zero-leak precision
 - **22.5 MB** (`22,496,232 B`) combined disk footprint for all 22 release binaries (`274/274` root Blood tests + `5/5` `libs-ui` tests, `200` `verify-caps.sh` checks across `30/30` root manifests, `227/227` ratchet checks, `262/262` conformance checks)
+
+## Architecture
+
+All 22 binaries share the zero-FFI [`bloodykit`](https://github.com/trykA123/bloodykit) core while keeping inspection tools strictly separated from the three runtime/admission tools (`bpty`, `bwatch`, `bslot`) and enforcing zero `.Net` everywhere:
+
+```mermaid
+flowchart LR
+    subgraph Inputs["Noisy Agent Inputs"]
+        in_data["Logs, JSONL, SQLite, YAML, XML, Parquet, GGUF"]
+        in_code["Git, Diffs, Lockfiles, .env, Archives, ELF, PDF, Images"]
+        in_exec["Interactive PTYs, FS Watches & Concurrent Builds"]
+    end
+
+    subgraph Toolkit["busyblood (22 Pure-Blood CLIs - Zero .Net)"]
+        inspect["19 Inspection & Media CLIs (Uniform JSON, --lines / --max-bytes)"]
+        exec["3 Runtime & Admission CLIs (bpty, bwatch, bslot - confined .Process / .Clock)"]
+    end
+
+    subgraph Out["Agent-Ready Output"]
+        ctx["99.84% Smaller Context (Single-Shot JSON, 0 Secret Leaks)"]
+        sched["PSI/RAM Build Admission (0 OOM, Adaptive Jobs, cgroup v2)"]
+    end
+
+    kit["bloodykit (9 zero-FFI pure-Blood libraries)"]
+
+    in_data --> inspect
+    in_code --> inspect
+    in_exec --> exec
+    kit --> inspect
+    kit --> exec
+    inspect --> ctx
+    exec --> sched
+```
+
+## What the agent actually sees
+
+Every tool emits compact, deterministic, fail-closed output ready for tool-use loops:
+
+### 1. Zero-leak `.env` drift audit (`benv diff`)
+
+Raw `diff -u .env .env.example` dumps `API_TOKEN` and `DATABASE_URL` credentials straight into prompt logs. `benv diff --json` reports drift and shapes while redacting every secret value (`0` leaks):
+
+```sh
+$ benv diff .env .env.example --json
+```
+
+```json
+{"target":".env","template":".env.example","in_sync":false,"missing_keys":[{"key":"JWT_SECRET","line":4,"shape":"opaque"}],"extra_keys":[{"key":"DEBUG_EXTRA","line":4,"shape":"port"}],"empty_in_target":[],"placeholder_in_target":[],"shape_mismatch":[]}
+```
+
+### 2. 501-line ANSI build log collapsed to 4 lines (`blog triage`)
+
+SIMD ANSI stripping + template folding collapses hundreds of noisy worker lines while keeping errors first with exact line ranges and first samples:
+
+```sh
+$ blog triage build.log --top 5
+```
+
+```text
+lines=501 non_empty=501 unique=3 errors=3 warns=18 reduction_pct=99%
+[ERROR x3 L499-L501] error[E0308]: mismatched types at src/net.rs:<NUM>:<NUM>: expected u64, found str | sample: error[E0308]: mismatched types at src/net.rs:84:12: expected u64, found str
+[WARN x18 L481-L498] warning[W012]: unused variable `tmp` at src/parser.rs:<NUM>:<NUM> | sample: warning[W012]: unused variable `tmp` at src/parser.rs:10:9
+[INFO x480 L1-L480] [INFO] worker=<NUM> compiled unit <NUM> in <NUM>ms | sample: [INFO] worker=0 compiled unit 0 in 4.0ms
+```
+
+### 3. Self-discovery, uniform `--version --json` & live PSI/RAM admission (`busyblood`, `bslot`)
+
+```sh
+$ busyblood --version --json
+{"name":"busyblood","version":"0.2.2","blood":"0.0.26","impl":"blood","arch":"x86_64"}
+
+$ busyblood for .jsonl --json
+{"ok":true,"query":".jsonl","tool":"bjsonl","category":"data","summary":"Streaming bounded-memory JSONL/NDJSON schema, top values, slice, and transcript audit","subcommands":["schema","info","inspect","top","slice","audit"],"example":"bjsonl audit transcript.jsonl --json"}
+
+$ bslot status --json
+{"ok":true,"cpus":14,"cgroup_available":true,"mem":{"total_kb":32199356,"available_kb":15083656,"available_mb":14730,"swap_total_kb":16099324,"swap_free_kb":4615708,"swap_used_pct":71},"psi_memory":{"some_avg10_bp":2,"some_avg60_bp":19,"some_avg300_bp":14,"full_avg10_bp":2,"full_avg60_bp":19,"full_avg300_bp":14},"psi_cpu":{"some_avg10_bp":318,"some_avg60_bp":242,"some_avg300_bp":240,"full_avg10_bp":0,"full_avg60_bp":0,"full_avg300_bp":0},"recommended_jobs":{"micro":7,"med":5,"heavy":5},"med_slots_allowed":1,"admission":{"micro":"admit","med":"admit","heavy":"admit"},"budget":{"used_ram_mb":0,"max_ram_mb":23583,"active_heavy":0,"active_med":0,"active_micro":0},"active_locks":[],"stale_locks":[]}
+```
 
 ## Get started
 
@@ -90,16 +168,29 @@ sh scripts/bench/ratchet-check.sh ./bin
 # Adaptive PSI/RAM-aware build slot scheduler (drop-in cargo-slot v2 replacement)
 ./bin/bslot status --json
 ./bin/bslot -- cargo build --release
-./bin/bslot run --bucket med --jobs 4 --json -- blood test
 
+# Deduplicate 14 MiB ANSI/JSONL logs, map 13-language code skeletons, or inspect Git cleanly
+./bin/blog build.log --top 15 --min-level warn
+./bin/bmap ./tools --focus random_sip_key --json
+./bin/bgit -C /path/to/repo snap --assert-clean --changed-hunks main..HEAD --ext .blood --json
+
+# Zero-FFI SQLite snapshot, lockfile dependency why-chain, and zero-leak .env drift
+./bin/bsql snap app.db --json
+./bin/bdeps why Cargo.lock app serde --mermaid | ./bin/bmermaid check -
+./bin/benv diff .env .env.example --json
+```
+
+<details>
+<summary>More copy-pasteable recipes (bjsonl, bpty, bwatch, byq, bxml, bimg, bbin, barc, bdoc)</summary>
+
+```sh
 # Streaming bounded-memory JSONL / NDJSON schema, top values, slice, and transcript telemetry audit
 ./bin/bjsonl schema events.jsonl --sample 500 --json
 ./bin/bjsonl top events.jsonl --field level --top 10 --json
 ./bin/bjsonl audit transcript.jsonl --json
 
-# Lockfile dependency graph: shortest why-chain, reverse blast radius, SemVer dups, and Tarjan cycles
+# Lockfile blast radius, SemVer dups, and Tarjan cycles
 ./bin/bdeps summary Cargo.lock --json
-./bin/bdeps why Cargo.lock app serde --mermaid | ./bin/bmermaid check -
 ./bin/bdeps impact package.lock bcore --json
 ./bin/bdeps cycles package-lock.json --json
 
@@ -109,30 +200,15 @@ sh scripts/bench/ratchet-check.sh ./bin
 # Bounded one-shot filesystem waiter (debounce coalescing, .gitignore support, explicit overflow)
 ./bin/bwatch --timeout 5000 --debounce 50 --json ./src
 
-# Deduplicate 14 MiB ANSI/JSONL logs or Cargo / Blood compiler NDJSON diagnostics
-./bin/blog build.log --top 15 --min-level warn
+# Cargo / Blood compiler NDJSON diagnostics and SQLite schema+row diff / bounded query
 cargo check --message-format=json 2>&1 | ./bin/blog diagnostics --top 20 --json
-
-# Map 13-language code skeletons or search literals grouped by enclosing symbol
-./bin/bmap ./tools --stats
-./bin/bmap ./tools --focus random_sip_key --json
-
-# One-shot SQLite orientation, structural schema+row diff, and UTF-8-safe byte-capped queries (zero FFI)
-./bin/bsql snap app.db --json
 ./bin/bsql diff old.db new.db --json
 ./bin/bsql query app.db "SELECT * FROM events" --max-rows 50 --max-cell 120 --json
 
-# Zero-leak .env / TOML drift (top-20 issue-first default, --all for full entries) and Compose projection
-./bin/benv check .env --json
-./bin/benv diff .env .env.example --json
-./bin/byq services docker-compose.yml --json
-
-# Fail-closed Git snapshot, clean assertion, changed hunks, and untracked dir aggregation
-./bin/bgit -C /path/to/repo snap --assert-clean --changed-hunks main..HEAD --ext .blood --json
-
-# Streaming XML stats and YAML merge-bomb validation
+# Streaming XML stats, YAML merge-bomb validation, and Compose service projection
 ./bin/bxml stats feed.xml --json
 ./bin/byq check --strict config.yaml --json
+./bin/byq services docker-compose.yml --json
 
 # Visual QA: header-only dims, pixel diff + dirty bbox, contact sheet, WCAG contrast
 ./bin/bimg dims screen.png --json
@@ -146,6 +222,8 @@ cargo check --message-format=json 2>&1 | ./bin/blog diagnostics --top 20 --json
 ./bin/barc cat release.tar.gz README.md --max-bytes 4096
 ./bin/bdoc slice README.md --section get-started
 ```
+
+</details>
 
 ## Uniform CLI contract
 
@@ -208,7 +286,7 @@ All 22 binaries are standalone Blood executables (`0` `.Net` across all 22 binar
 
 ## Libraries
 
-Eight zero-FFI backend workspace libraries under [`libs/`](libs/) plus one pure UI token and motion library under the separate zero-GPU workspace [`libs-ui/`](libs-ui/) (all 9 libraries are also published standalone at [`trykA123/bloodykit`](https://github.com/trykA123/bloodykit)). All 8 backend packages are `.Git`-importable and verified end-to-end by [`scripts/test-git-libs.sh`](scripts/test-git-libs.sh):
+Eight zero-FFI backend workspace libraries under [`libs/`](libs/) plus one pure UI token and motion library under the separate zero-GPU workspace [`libs-ui/`](libs-ui/) - also published standalone with copy-pasteable `.Git` recipes at **[`trykA123/bloodykit`](https://github.com/trykA123/bloodykit)**. All 8 backend packages are `.Git`-importable and verified end-to-end by [`scripts/test-git-libs.sh`](scripts/test-git-libs.sh):
 
 | Package | `caps` | What it provides |
 | :--- | :--- | :--- |
@@ -236,7 +314,19 @@ Blood lets every package declare exact compile-time capabilities. In `busyblood`
 - **FFI hygiene**: zero `ffi:`/`allow_ffi` in `libs/*` or `libs-ui/*`; zero C source files in `busyblood`; at most empty `ffi: Ffi {}` on `bpty`/`bwatch` for `std.os.Libc`; `allow_ffi: true` strictly allowlisted to locked upstream `.Blood` packages (`diff`, `walk`, `git`, `pty`, `watch`)
 - **0** production files call `provide { std.sys.Host }`
 
-Run `sh scripts/verify-caps.sh` to run all **200 checks** including negative `blood check` compilation proofs confirming unauthorized `.Fs`, `.Net`, and `.Process` access are rejected by the compiler.
+<details>
+<summary>Verification & ratchet proof summary (279 tests, 200 cap checks, 227 ratchet checks, 262 conformance checks)</summary>
+
+| Gate | Command | Verified Result |
+| :--- | :--- | :--- |
+| **Root Type-check, Lint & Tests** | `blood --frozen check && blood lint && blood test` | `274 / 274` passed, `0` lint findings |
+| **UI Companion Workspace** | `(cd libs-ui && blood check && blood lint && blood test)` | `5 / 5` passed, `0` lint findings |
+| **Capability & Negative Proofs** | `sh scripts/verify-caps.sh` | `200` checks across `30 / 30` manifests, including negative `blood check` rejections of `.Fs`, `.Net`, `.Process` |
+| **External `.Git` Library Proof** | `sh scripts/test-git-libs.sh` | All backend `.Git` deps + standalone transitive `bio` lock, check, lint (`0`), and test |
+| **Binary Ratchet Gate** | `sh scripts/bench/ratchet-check.sh ./bin` | `227 / 227` checks (`22.5 MB` combined footprint, `--version --json`, security & adversarial vectors) |
+| **CLI Conformance Suite** | `sh scripts/conformance-check.sh ./bin` | `262 / 262` checks across all 22 binaries |
+
+</details>
 
 ## Benchmarks
 
