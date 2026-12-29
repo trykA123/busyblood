@@ -1,0 +1,805 @@
+/// Read-only Git repository snapshot, status, commit log, worktree, branch, and file inspection
+/// built directly on `pkg/git` with zero shell-outs.
+namespace bgit
+
+/// Maximum size of a worktree `gitdir` pointer file (64 KiB).
+priv const MAX_WT_GITDIR_BYTES: u64 = 65_536
+
+/// Maximum size of a worktree `HEAD` file (4 KiB).
+priv const MAX_WT_HEAD_BYTES: u64 = 4_096
+
+/// Bucketed working-tree status counts and capped path lists.
+@derive(std.Json, Eq, Show)
+pub struct StatusSummary {
+    pub clean: bool
+    pub staged: u64
+    pub unstaged: u64
+    pub untracked: u64
+    pub conflicts: u64
+    pub max_files: u64
+    pub staged_files: Vec<str>
+    pub unstaged_files: Vec<str>
+    pub untracked_files: Vec<str>
+    pub conflict_files: Vec<str>
+}
+
+/// One commit summary entry.
+@derive(std.Json, Eq, Show)
+pub struct CommitInfo {
+    pub oid: str
+    pub short: str
+    pub summary: str
+    pub author: str
+    pub time: str
+}
+
+/// One linked worktree discovered under `<common_dir>/worktrees/*`.
+@derive(std.Json, Eq, Show)
+pub struct WorktreeInfo {
+    pub name: str
+    pub path: str
+    pub head: str
+    pub branch: Option<str>
+    pub detached: bool
+    pub stale: bool
+}
+
+/// One local branch under `refs/heads/`.
+@derive(std.Json, Eq, Show)
+pub struct BranchInfo {
+    pub name: str
+    pub oid: str
+    pub short: str
+    pub current: bool
+}
+
+/// Full one-shot repository snapshot returned by `bgit snap`.
+@derive(std.Json, Eq, Show)
+pub struct RepoSnap {
+    pub root: str
+    pub git_dir: str
+    pub common_dir: str
+    pub bare: bool
+    pub branch: Option<str>
+    pub detached: bool
+    pub unborn: bool
+    pub head_oid: str
+    pub head_short: str
+    pub status: StatusSummary
+    pub commits: Vec<CommitInfo>
+    pub worktrees: Vec<WorktreeInfo>
+}
+
+/// Payload for `bgit status`.
+@derive(std.Json, Eq, Show)
+pub struct StatusReport {
+    pub root: str
+    pub branch: Option<str>
+    pub detached: bool
+    pub unborn: bool
+    pub head_short: str
+    pub status: StatusSummary
+}
+
+/// Payload for `bgit log`.
+@derive(std.Json, Eq, Show)
+pub struct LogReport {
+    pub root: str
+    pub branch: Option<str>
+    pub head_short: str
+    pub commits: Vec<CommitInfo>
+}
+
+/// Payload for `bgit files`.
+@derive(std.Json, Eq, Show)
+pub struct FilesReport {
+    pub root: str
+    pub prefix: str
+    pub count: u64
+    pub files: Vec<str>
+}
+
+/// Payload for `bgit branches`.
+@derive(std.Json, Eq, Show)
+pub struct BranchesReport {
+    pub root: str
+    pub head: Option<str>
+    pub count: u64
+    pub branches: Vec<BranchInfo>
+}
+
+/// Formats a Git signature timestamp (`seconds`, `tz_offset_min`) as RFC 3339 / ISO-8601 text.
+pub fn format_commit_time(timestamp: i64, tz_offset_min: i32) -> str {
+    // Guard against i64 nanosecond overflow (Timestamp spans ~1677..2262).
+    if timestamp < -9_000_000_000i64 || timestamp > 9_000_000_000i64 {
+        let fallback: str = ""
+        std.text.push_i64(mut fallback, timestamp)
+        return fallback
+    }
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: timestamp * 1_000_000_000i64 }
+    let off_sec: i64 = tz_offset_min.to_i64() * 60i64
+    let dt: std.time.DateTime = std.time.at_offset(ts, off_sec)
+    let out: str = ""
+    std.time.push_date(mut out, dt.date)
+    out.push("T")
+    std.time.push_time(mut out, dt.time)
+    if tz_offset_min == 0i32 {
+        out.push("Z")
+    } else {
+        let sign: str = if tz_offset_min < 0i32 { "-" } else { "+" }
+        let abs_min: u64 = if tz_offset_min < 0i32 {
+            (0i64 - tz_offset_min.to_i64()).to_u64()
+        } else {
+            tz_offset_min.to_u64()
+        }
+        let hh: u64 = abs_min / 60
+        let mm: u64 = abs_min % 60
+        out.push(sign)
+        if hh < 10 { out.push("0") }
+        std.text.push_u64(mut out, hh)
+        out.push(":")
+        if mm < 10 { out.push("0") }
+        std.text.push_u64(mut out, mm)
+    }
+    out
+}
+
+/// Extracts the first trimmed line of `raw` (stripping trailing CR/LF/spaces).
+pub fn first_trimmed_line(raw: str) -> str {
+    let n: u64 = raw.len()
+    let nl: u64 = std.bytes.find_byte(raw, 0, n, '\n')
+    raw[0..nl].trim().clone()
+}
+
+/// Parses a worktree `HEAD` file text into `(branch, head_label, detached)`.
+pub fn parse_worktree_head(raw: str) -> (Option<str>, str, bool) {
+    let line: str = first_trimmed_line(raw)
+    if line.len() == 0 {
+        return (.None, "(unknown)", true)
+    }
+    if line.starts_with("ref:") {
+        let target: str = line[4..line.len()].trim().clone()
+        if target.starts_with("refs/heads/") {
+            let br: str = target[11..target.len()].clone()
+            return (.Some(br.clone()), br, false)
+        }
+        return (.Some(target.clone()), target, false)
+    }
+    let short_len: u64 = if line.len() > 7 { line.floor_char_boundary(7) } else { line.len() }
+    let short: str = line[0..short_len].clone()
+    (.None, short, true)
+}
+
+/// Resolves a worktree's `gitdir` pointer content into `(gitdir_file_path, worktree_root_path)`.
+pub fn resolve_worktree_path(wt_admin_dir: str, gitdir_raw: str) -> (str, str) {
+    let line: str = first_trimmed_line(gitdir_raw)
+    if line.len() == 0 {
+        return ("", "")
+    }
+    let joined: str = if std.path.is_abs(line) {
+        std.path.normalize(line)
+    } else {
+        std.path.normalize(std.path.join(wt_admin_dir, line))
+    }
+    let root: str = if std.path.file_name_view(joined) is .Some(leaf) && leaf == ".git" {
+        match std.path.parent_view(joined) {
+            .Some(parent) => parent.to_owned(),
+            .None => joined.clone(),
+        }
+    } else {
+        joined.clone()
+    }
+    (joined, root)
+}
+
+/// Aggregates `git.status.Entry` items into counts and capped per-bucket path lists.
+pub fn summarize_status(entries: Vec<git.status.Entry>, max_files: u64) -> StatusSummary {
+    let staged: u64 = 0
+    let unstaged: u64 = 0
+    let untracked: u64 = 0
+    let conflicts: u64 = 0
+    let staged_files: Vec<str> = []
+    let unstaged_files: Vec<str> = []
+    let untracked_files: Vec<str> = []
+    let conflict_files: Vec<str> = []
+
+    for e in entries {
+        if !(e.conflict is .None) {
+            conflicts += 1
+            if conflict_files.len() < max_files {
+                conflict_files.push(e.path.clone())
+            }
+            continue
+        }
+        if e.worktree is .Untracked {
+            untracked += 1
+            if untracked_files.len() < max_files {
+                untracked_files.push(e.path.clone())
+            }
+            continue
+        }
+        if e.worktree is .Ignored {
+            continue
+        }
+        if !(e.index is .Unchanged) {
+            staged += 1
+            if staged_files.len() < max_files {
+                staged_files.push(e.path.clone())
+            }
+        }
+        if !(e.worktree is .Unchanged) {
+            unstaged += 1
+            if unstaged_files.len() < max_files {
+                unstaged_files.push(e.path.clone())
+            }
+        }
+    }
+
+    let clean: bool = staged == 0 && unstaged == 0 && untracked == 0 && conflicts == 0
+    StatusSummary {
+        clean,
+        staged,
+        unstaged,
+        untracked,
+        conflicts,
+        max_files,
+        staged_files,
+        unstaged_files,
+        untracked_files,
+        conflict_files,
+    }
+}
+
+/// Converts a `git.Error` to a human-readable diagnostic string.
+pub fn format_git_error(e: git.Error) -> str {
+    match e {
+        .NotARepo => "not a git repository",
+        .BadGitFile => "malformed .git or commondir file",
+        .InvalidOid => "invalid object ID",
+        .ObjectNotFound => "git object not found",
+        .AmbiguousPrefix => "ambiguous object ID prefix",
+        git.Error.BadObject { .. } => "corrupt git object",
+        git.Error.BadPack { .. } => "corrupt git packfile",
+        git.Error.BadPackIndex { .. } => "corrupt git pack index",
+        git.Error.BadDelta { .. } => "corrupt git pack delta",
+        .DeltaDepthExceeded => "pack delta depth exceeded",
+        .DeltaCycle => "pack delta cycle detected",
+        git.Error.ObjectTooLarge { .. } => "git object exceeds size limit",
+        .ChecksumMismatch => "git checksum mismatch",
+        .DecompressFailed => "zlib decompression failed",
+        .RefNotFound => "git ref not found",
+        .BadRef => "malformed git ref",
+        .RefLoop => "symbolic ref loop detected",
+        .BadRevSpec => "invalid revision specifier",
+        .PathNotFound => "path not found in tree",
+        .UnsupportedFormat => "unsupported git repository format or extension",
+        git.Error.Index { error } => format_index_error(error),
+    }
+}
+
+/// Converts a `git.index.Error` to a human-readable diagnostic string.
+pub fn format_index_error(e: git.index.Error) -> str {
+    match e {
+        .NotARepo => "not a git repository",
+        .BadGitFile => "malformed .git or commondir file",
+        git.index.Error.TooShort { .. } => "truncated git index",
+        .BadMagic => "bad git index magic header",
+        git.index.Error.UnsupportedVersion { .. } => "unsupported git index version",
+        git.index.Error.Truncated { .. } => "truncated git index entry",
+        git.index.Error.BadEntry { .. } => "malformed git index entry",
+        git.index.Error.BadPath { .. } => "malformed path in git index",
+        git.index.Error.BadExtension { .. } => "malformed git index extension",
+        git.index.Error.BadChecksum { .. } => "git index checksum mismatch",
+        git.index.Error.UnsupportedExtension { .. } => "unsupported mandatory git index extension",
+    }
+}
+
+/// Helper to read a small UTF-8 file cleanly, returning `.None` only when missing/not-a-file
+/// or invalid UTF-8, while propagating permission and other real I/O errors.
+priv fn read_small_text(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound || kind is .NotDir || kind is .IsDir {
+                return .None
+            }
+            fail std.sys.IoError { kind, path: ep }
+        },
+    }
+    try { .Some(std.text.from_utf8_slice(raw.view_of())?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Checks if `path` exists via `std.sys.Fs.exists`, returning `false` when missing and
+/// propagating permission/other I/O errors.
+priv fn path_exists_checked(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.len() == 0 { return false }
+    std.sys.Fs.exists(path)?
+}
+
+/// Reads linked worktrees from `<common_dir>/worktrees/*` via `std.sys.Fs`, flagging missing
+/// target directories or gitdir pointer files as `stale: true`.
+pub fn read_worktrees(repo: git.Repo) -> Vec<WorktreeInfo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wt_base: str = std.path.join(repo.common_dir, "worktrees")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(wt_base)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound || kind is .NotDir { return [] }
+            fail std.sys.IoError { kind, path: ep }
+        },
+    }
+    let out: Vec<WorktreeInfo> = []
+    for de in entries {
+        if !(de.kind is .Dir) { continue }
+        if de.name.len() == 0 || de.name.byte(0) == '.' { continue }
+        let admin_dir: str = std.path.join(wt_base, de.name)
+        let gitdir_file: str = std.path.join(admin_dir, "gitdir")
+        let head_file: str = std.path.join(admin_dir, "HEAD")
+
+        let wt_path: str = ""
+        let stale: bool = false
+        if read_small_text(gitdir_file, MAX_WT_GITDIR_BYTES)? is .Some(gd_text) {
+            let (target_gitdir, root_path) = resolve_worktree_path(admin_dir, gd_text)
+            wt_path = root_path
+            if wt_path.len() == 0 || !path_exists_checked(wt_path)? || !path_exists_checked(target_gitdir)? {
+                stale = true
+            }
+        } else {
+            stale = true
+        }
+
+        let (branch, head, detached): (Option<str>, str, bool) = match read_small_text(head_file, MAX_WT_HEAD_BYTES)? {
+            .Some(h_text) => parse_worktree_head(h_text),
+            .None => (.None, "(missing)", true),
+        }
+
+        out.push(WorktreeInfo {
+            name: de.name.clone(),
+            path: wt_path,
+            head,
+            branch,
+            detached,
+            stale,
+        })
+    }
+    out.sort_by({ a, b => a.name.cmp(b.name) })
+    out
+}
+
+/// Walks the latest `max_count` commits reachable from `head_oid` (empty if `.None` or `max_count == 0`).
+pub fn read_commits(
+    repo: git.Repo, head_oid: Option<git.Oid>, max_count: u64,
+) -> Vec<CommitInfo> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if max_count == 0 { return [] }
+    let .Some(hid) = head_oid else { return [] }
+    let store: git.object.Store = git.object.Store.open(repo)?
+    let w: git.rev.Walk = git.rev.Walk.new(git.rev.WalkOptions { max_count })
+    w.push(hid)
+    let walked: Vec<git.rev.Entry> = w.walk(mut store)?
+    let out: Vec<CommitInfo> = Vec.with_capacity<CommitInfo>(walked.len())
+    for item in walked {
+        out.push(CommitInfo {
+            oid: item.oid.to_hex(),
+            short: item.oid.short_hex(7),
+            summary: item.commit.summary.clone(),
+            author: item.commit.author.name.clone(),
+            time: format_commit_time(item.commit.author.timestamp, item.commit.author.tz_offset_min),
+        })
+    }
+    out
+}
+
+/// Resolves repo HEAD metadata (`branch`, `head_oid_opt`, `detached`, `unborn`).
+priv fn read_head_info(
+    repo: git.Repo,
+) -> (Option<str>, Option<git.Oid>, bool, bool) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let branch: Option<str> = git.refs.head_branch(repo)?
+    let head_oid: Option<git.Oid> = git.refs.resolve_head(repo)?
+    let detached: bool = branch is .None && head_oid is .Some(_)
+    let unborn: bool = head_oid is .None
+    (branch, head_oid, detached, unborn)
+}
+
+/// Checks whether `repo` points to a real Git directory (`<git_dir>/HEAD` file and
+/// `<common_dir>/objects` directory), matching Git's `is_git_directory` rule.
+priv fn is_valid_git_repo(repo: git.Repo) -> bool needs { std.sys.Fs } {
+    let head_path: str = std.path.join(repo.git_dir, "HEAD")
+    let head_ok: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(head_path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !head_ok { return false }
+    let obj_path: str = std.path.join(repo.common_dir, "objects")
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(obj_path)?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Opens and validates a Git repository at or above `path`, returning `git.Error.NotARepo`
+/// when no valid Git repository (`HEAD` + `objects`) exists (skipping stray empty `.git` dirs).
+priv fn open_repo(path: str) -> git.Repo needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let cur: str = path.clone()
+    loop {
+        let repo: git.Repo = try {
+            git.open(cur)?
+        } catch {
+            git.Error.NotARepo | git.Error.RefNotFound => fail git.Error.NotARepo,
+            e => fail e,
+        }
+        if is_valid_git_repo(repo) {
+            return repo
+        }
+        if repo.bare || repo.root.len() == 0 {
+            fail git.Error.NotARepo
+        }
+        let parent: str = std.path.parent(repo.root) catch { NotFound => fail git.Error.NotARepo }
+        if parent == repo.root || parent == cur {
+            fail git.Error.NotARepo
+        }
+        cur = parent
+    }
+}
+
+/// Returns display root path for `repo` (`git_dir` when bare).
+priv fn repo_display_root(repo: git.Repo) -> str {
+    if repo.bare { repo.git_dir.clone() } else { repo.root.clone() }
+}
+
+/// Collects a full repository snapshot (`bgit snap`).
+pub fn collect_snap(
+    path: str, log_n: u64, max_files: u64,
+) -> RepoSnap needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = open_repo(path)?
+    let (branch, head_oid_opt, detached, unborn) = read_head_info(repo)?
+    let head_oid: str = match head_oid_opt { .Some(o) => o.to_hex(), .None => "" }
+    let head_short: str = match head_oid_opt { .Some(o) => o.short_hex(7), .None => "" }
+    let raw_status: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
+    let status: StatusSummary = summarize_status(raw_status, max_files)
+    let commits: Vec<CommitInfo> = read_commits(repo, head_oid_opt, log_n)?
+    let worktrees: Vec<WorktreeInfo> = read_worktrees(repo)?
+    RepoSnap {
+        root: repo_display_root(repo),
+        git_dir: repo.git_dir.clone(),
+        common_dir: repo.common_dir.clone(),
+        bare: repo.bare,
+        branch,
+        detached,
+        unborn,
+        head_oid,
+        head_short,
+        status,
+        commits,
+        worktrees,
+    }
+}
+
+/// Collects working-tree status (`bgit status`).
+pub fn collect_status(
+    path: str, max_files: u64,
+) -> StatusReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = open_repo(path)?
+    let (branch, head_oid_opt, detached, unborn) = read_head_info(repo)?
+    let head_short: str = match head_oid_opt { .Some(o) => o.short_hex(7), .None => "" }
+    let raw_status: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
+    let status: StatusSummary = summarize_status(raw_status, max_files)
+    StatusReport {
+        root: repo_display_root(repo),
+        branch,
+        detached,
+        unborn,
+        head_short,
+        status,
+    }
+}
+
+/// Collects recent commit log (`bgit log`).
+pub fn collect_log(
+    path: str, log_n: u64,
+) -> LogReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = open_repo(path)?
+    let (branch, head_oid_opt, _detached, _unborn) = read_head_info(repo)?
+    let head_short: str = match head_oid_opt { .Some(o) => o.short_hex(7), .None => "" }
+    let commits: Vec<CommitInfo> = read_commits(repo, head_oid_opt, log_n)?
+    LogReport {
+        root: repo_display_root(repo),
+        branch,
+        head_short,
+        commits,
+    }
+}
+
+/// Computes repo-relative subdirectory prefix for `path` inside `repo.root`.
+priv fn compute_sub_prefix(path: str, repo_root: str) -> str needs { std.sys.Fs } {
+    if repo_root.len() == 0 { return "" }
+    let resolved_path = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => std.path.normalize(path) }
+    let resolved_root = std.sys.Fs.resolve(repo_root) catch { std.sys.IoError { .. } => std.path.normalize(repo_root) }
+    if resolved_path == resolved_root { return "" }
+    if resolved_root == "/" && resolved_path.starts_with("/") {
+        return resolved_path[1..resolved_path.len()].clone()
+    }
+    if resolved_path.starts_with(resolved_root) && resolved_path.len() > resolved_root.len()
+        && resolved_path.byte(resolved_root.len()) == '/' {
+        return resolved_path[resolved_root.len() + 1..resolved_path.len()].clone()
+    }
+    ""
+}
+
+/// Collects index-only tracked files under `path` using the same stray-`.git`-skipping repo
+/// discovery as `open_repo`, with optional prefix filter.
+pub fn collect_files(
+    path: str, prefix: str,
+) -> FilesReport needs { std.sys.Fs } fails { git.index.Error, std.sys.IoError, std.Malformed } {
+    let repo: git.Repo = try {
+        open_repo(path)?
+    } catch {
+        git.Error.NotARepo => fail git.index.Error.NotARepo,
+        git.Error.BadGitFile => fail git.index.Error.BadGitFile,
+        git.Error.Index { error } => fail error,
+        std.sys.IoError { kind, path: ep } => fail std.sys.IoError { kind, path: ep },
+        _ => fail git.index.Error.NotARepo,
+    }
+    let opts = git.index.Options.default()
+    let ix: git.index.Index = git.index.read_with(repo.git_dir, opts)?
+    let sub_prefix: str = if repo.bare { "" } else { compute_sub_prefix(path, repo.root) }
+    let listed: Vec<git.index.Listed> = ix.list(sub_prefix, opts)
+    let clean_prefix: str = if prefix.starts_with("./") { prefix[2..prefix.len()].clone() } else { prefix.clone() }
+    let filtered: Vec<str> = Vec.with_capacity<str>(listed.len())
+    let slab: [u8] = ix.path_slab()
+    let pfx_bytes: [u8] = clean_prefix
+    let pfx_len: u64 = pfx_bytes.len()
+    for l in listed {
+        let p: [u8] = l.path_in(slab)
+        if pfx_len > 0 {
+            if p.len() < pfx_len { continue }
+            let ok = for k in 0..pfx_len {
+                if p[k] != pfx_bytes[k] { break false }
+            } else { true }
+            if !ok { continue }
+        }
+        filtered.push(std.bytes.to_str(p)?)
+    }
+    let count: u64 = filtered.len()
+    FilesReport {
+        root: repo.root,
+        prefix: clean_prefix,
+        count,
+        files: filtered,
+    }
+}
+
+/// Collects local branches under `refs/heads/` (`bgit branches`).
+pub fn collect_branches(
+    path: str,
+) -> BranchesReport needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = open_repo(path)?
+    let head: Option<str> = git.refs.head_branch(repo)?
+    let refs: Vec<git.refs.Ref> = git.refs.list_branches(repo)?
+    let branches: Vec<BranchInfo> = Vec.with_capacity<BranchInfo>(refs.len())
+    for r in refs {
+        let short_name: str = if r.name.starts_with("refs/heads/") {
+            r.name[11..r.name.len()].clone()
+        } else {
+            r.name.clone()
+        }
+        let oid_opt: Option<git.Oid> = match r.target {
+            git.refs.RefTarget.Direct { oid } => .Some(oid),
+            git.refs.RefTarget.Symbolic { .. } => {
+                try { .Some(git.refs.resolve_ref(repo, r.name)?) } catch {
+                    git.Error.RefNotFound | git.Error.RefLoop | git.Error.BadRef => .None,
+                    _ => ?,
+                }
+            },
+        }
+        let oid_hex: str = match oid_opt { .Some(o) => o.to_hex(), .None => "" }
+        let short_hex: str = match oid_opt { .Some(o) => o.short_hex(7), .None => "" }
+        let is_cur: bool = match head {
+            .Some(hb) => hb == short_name,
+            .None => false,
+        }
+        branches.push(BranchInfo {
+            name: short_name,
+            oid: oid_hex,
+            short: short_hex,
+            current: is_cur,
+        })
+    }
+    let count: u64 = branches.len()
+    BranchesReport {
+        root: repo_display_root(repo),
+        head,
+        count,
+        branches,
+    }
+}
+
+/// Formats HEAD summary string (`main (abc1234)`, `detached (abc1234)`, or `main (unborn)`).
+priv fn format_head_label(branch: Option<str>, detached: bool, unborn: bool, head_short: str) -> str {
+    if unborn {
+        match branch {
+            .Some(b) => "${b} (unborn)",
+            .None => "(unborn)",
+        }
+    } else if detached {
+        "detached (${head_short})"
+    } else {
+        match branch {
+            .Some(b) => "${b} (${head_short})",
+            .None => head_short.clone(),
+        }
+    }
+}
+
+/// Appends one compact bucket line for `snap` (lists up to 8 inline or truncated count).
+priv fn push_snap_bucket(mut out: std.bytes.Bytes, label: str, total: u64, items: [str]) {
+    if total == 0 { return }
+    out.push_str("  ")
+    out.push_str(label)
+    out.push_str(" (")
+    out.push_u64(total)
+    out.push_str("): ")
+    let show_n: u64 = if items.len() > 8 { 8 } else { items.len() }
+    for i in 0..show_n {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(items[i])
+    }
+    if total > show_n {
+        out.push_str(" (+")
+        out.push_u64(total - show_n)
+        out.push_str(" more)")
+    }
+    out.push_byte('\n')
+}
+
+/// Formats compact one-shot `bgit snap` text output (10-25 concise lines).
+pub fn format_snap_text(s: RepoSnap) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("repo: ")
+    out.push_str(s.root)
+    if s.bare { out.push_str(" (bare)") }
+    out.push_byte('\n')
+
+    out.push_str("head: ")
+    out.push_str(format_head_label(s.branch, s.detached, s.unborn, s.head_short))
+    out.push_byte('\n')
+
+    let st: view StatusSummary = s.status
+    out.push_str("status: ")
+    out.push_str(if st.clean { "clean" } else { "dirty" })
+    out.push_str(" (staged=")
+    out.push_u64(st.staged)
+    out.push_str(" unstaged=")
+    out.push_u64(st.unstaged)
+    out.push_str(" untracked=")
+    out.push_u64(st.untracked)
+    out.push_str(" conflicts=")
+    out.push_u64(st.conflicts)
+    out.push_str(")\n")
+
+    push_snap_bucket(mut out, "conflicts", st.conflicts, st.conflict_files.view_of())
+    push_snap_bucket(mut out, "staged", st.staged, st.staged_files.view_of())
+    push_snap_bucket(mut out, "unstaged", st.unstaged, st.unstaged_files.view_of())
+    push_snap_bucket(mut out, "untracked", st.untracked, st.untracked_files.view_of())
+
+    out.push_str("commits (")
+    out.push_u64(s.commits.len())
+    out.push_str("):\n")
+    for c in s.commits {
+        out.push_str("  ")
+        out.push_str(c.short)
+        out.push_byte(' ')
+        let date_end: u64 = if c.time.len() >= 10 { c.time.floor_char_boundary(10) } else { c.time.len() }
+        out.push_str(c.time[0..date_end])
+        out.push_byte(' ')
+        out.push_str(c.author)
+        out.push_str(" | ")
+        out.push_str(c.summary)
+        out.push_byte('\n')
+    }
+
+    if s.worktrees.len() == 0 {
+        out.push_str("worktrees: 0\n")
+    } else {
+        out.push_str("worktrees (")
+        out.push_u64(s.worktrees.len())
+        out.push_str("):\n")
+        for wt in s.worktrees {
+            out.push_str("  ")
+            out.push_str(wt.name)
+            out.push_str(" -> ")
+            out.push_str(if wt.path.len() > 0 { wt.path } else { "(missing)" })
+            out.push_str(" [")
+            out.push_str(wt.head)
+            if wt.detached { out.push_str(" detached") }
+            if wt.stale { out.push_str(" stale") }
+            out.push_str("]\n")
+        }
+    }
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Appends detailed bucket section for `bgit status`.
+priv fn push_status_section(mut out: std.bytes.Bytes, label: str, total: u64, items: [str]) {
+    if total == 0 { return }
+    out.push_str(label)
+    out.push_str(" (")
+    out.push_u64(total)
+    out.push_str("):\n")
+    for p in items {
+        out.push_str("  ")
+        out.push_str(p)
+        out.push_byte('\n')
+    }
+    if total > items.len() {
+        out.push_str("  ... +")
+        out.push_u64(total - items.len())
+        out.push_str(" more\n")
+    }
+}
+
+/// Formats `bgit status` text output.
+pub fn format_status_text(r: StatusReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("repo: ")
+    out.push_str(r.root)
+    out.push_str(" | head: ")
+    out.push_str(format_head_label(r.branch, r.detached, r.unborn, r.head_short))
+    out.push_byte('\n')
+    let st: view StatusSummary = r.status
+    if st.clean {
+        out.push_str("clean\n")
+    } else {
+        push_status_section(mut out, "conflicts", st.conflicts, st.conflict_files.view_of())
+        push_status_section(mut out, "staged", st.staged, st.staged_files.view_of())
+        push_status_section(mut out, "unstaged", st.unstaged, st.unstaged_files.view_of())
+        push_status_section(mut out, "untracked", st.untracked, st.untracked_files.view_of())
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats `bgit log` text output.
+pub fn format_log_text(r: LogReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    for c in r.commits {
+        out.push_str(c.short)
+        out.push_byte(' ')
+        out.push_str(c.time)
+        out.push_byte(' ')
+        out.push_str(c.author)
+        out.push_str(" | ")
+        out.push_str(c.summary)
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats `bgit files` text output (one path per line).
+pub fn format_files_text(r: FilesReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    for f in r.files {
+        out.push_str(f)
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats `bgit branches` text output.
+pub fn format_branches_text(r: BranchesReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    for b in r.branches {
+        out.push_str(if b.current { "* " } else { "  " })
+        out.push_str(b.name)
+        if b.short.len() > 0 {
+            out.push_str("  ")
+            out.push_str(b.short)
+        }
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

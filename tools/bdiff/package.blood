@@ -1,0 +1,35 @@
+/// bdiff: fast structured diff, stat, and patch analyzer CLI for AI agents.
+Package {
+    name: "bdiff"
+    src: "."
+    entry: "bdiff.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Path { path: "../../libs/bjson" }, caps: [] }
+        Dep { name: "bstdio", source: .Path { path: "../../libs/bstdio" }, caps: [.Stdio] }
+        Dep { name: "bfile", source: .Path { path: "../../libs/bfile" }, caps: [.Fs] }
+        Dep {
+            name: "diff"
+            source: .Blood
+            caps: []
+            allow_ffi: true
+            allow_callbacks: [
+                "blood_diff_abi_version",
+                "blood_diff_lines",
+                "blood_diff_patch",
+                "blood_diff_unified",
+                "blood_differ_free",
+                "blood_differ_lines",
+                "blood_differ_new",
+                "blood_differ_unified",
+                "blood_edit_find",
+                "blood_edit_replace"
+            ]
+        }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../../libs/btest" }, caps: [] }
+    ]
+}

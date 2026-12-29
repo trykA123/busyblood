@@ -1,0 +1,330 @@
+/// bdiff: fast structured diff, stat, and patch analyzer CLI for AI agents.
+namespace bdiff
+
+/// Default number of unchanged context lines around each diff hunk.
+pub const DEFAULT_CONTEXT: u64 = 3
+
+/// Maximum bytes read from a non-regular input stream (FIFO, character device, `/dev/fd/N`): 128 MiB.
+pub const MAX_STREAM_BYTES: u64 = 134_217_728
+
+/// CLI subcommands supported by `bdiff`.
+@derive(Copy, Eq, Show)
+pub enum Subcmd {
+    Diff
+    Stat
+    Check
+    Help
+}
+
+/// Parsed CLI options for `bdiff`.
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub cmd: Subcmd
+    pub old_path: str
+    pub new_path: str
+    pub context: u64
+    pub stat_only: bool
+    pub json: bool
+    pub no_color: bool
+    pub force_color: bool
+}
+
+/// Builds usage help text for `bdiff`.
+pub fn usage_text() -> str {
+    let s: str = "bdiff - fast structured diff, stat, and patch analyzer for AI agents\n\n"
+    s.push("Usage:\n")
+    s.push("  bdiff [diff] <OLD> <NEW> [--context N] [--stat] [--json] [--no-color]\n")
+    s.push("  bdiff stat <OLD> <NEW> [--context N] [--json]\n")
+    s.push("  bdiff check <OLD> <NEW>\n\n")
+    s.push("Options:\n")
+    s.push("  --context N, -U N   Context lines around changes (default: 3)\n")
+    s.push("  --stat              Emit compact addition/deletion/hunk summary\n")
+    s.push("  --json              Emit deterministic structured JSON\n")
+    s.push("  --no-color          Disable ANSI color output\n")
+    s.push("  --color             Force ANSI color output\n")
+    s.push("  --                  End of options; treat remaining args as file paths\n")
+    s.push("  -h, --help          Show this help message\n\n")
+    s.push("Exit codes:\n")
+    s.push("  diff / stat: 0 on success, 1 on I/O error, 2 on usage error\n")
+    s.push("  check:       0 if identical, 1 if different, 2 on usage or I/O error\n")
+    s
+}
+
+/// Matches a known subcommand keyword.
+priv fn match_subcmd(word: str) -> Option<Subcmd> {
+    if word == "diff" { return .Some(.Diff) }
+    if word == "stat" { return .Some(.Stat) }
+    if word == "check" { return .Some(.Check) }
+    if word == "help" { return .Some(.Help) }
+    .None
+}
+
+priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
+    let cur = bcore.ArgCursor.new(args)
+    let cmd: Subcmd = .Diff
+    let cmd_explicit = false
+    let context: u64 = DEFAULT_CONTEXT
+    let stat_only = false
+    let json = false
+    let no_color = false
+    let force_color = false
+    let help = false
+    let positionals: Vec<str> = []
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline)?
+                    help = true
+                } else if name == "--stat" {
+                    stat_only = bcore.parse_bool_flag("--stat", move inline)?
+                } else if name == "--json" {
+                    json = bcore.parse_bool_flag("--json", move inline)?
+                } else if name == "--no-color" {
+                    let v = bcore.parse_bool_flag("--no-color", move inline)?
+                    no_color = v
+                    if v { force_color = false }
+                } else if name == "--color" {
+                    let v = bcore.parse_bool_flag("--color", move inline)?
+                    force_color = v
+                    if v { no_color = false }
+                } else if name == "-u" {
+                    bcore.reject_flag_value("-u", inline)?
+                } else if name == "--context" || name == "-U" {
+                    context = cur.take_u64(name, move inline)?
+                } else if bcore.strip_short_attached(name, "-U") is .Some(v) {
+                    if inline is .Some(_) {
+                        fail bcore.FlagError { msg: "unknown flag '${name}' (use --help)" }
+                    }
+                    context = bcore.parse_u64_flag("-U", v)?
+                } else {
+                    fail bcore.FlagError { msg: "unknown flag '${name}' (use --help)" }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && !cmd_explicit && positionals.is_empty() {
+                    if match_subcmd(value) is .Some(sc) {
+                        cmd = sc
+                        cmd_explicit = true
+                        continue
+                    }
+                }
+                positionals.push(move value)
+            },
+        }
+    }
+
+    if help || cmd is .Help {
+        return CliArgs {
+            cmd: .Help,
+            old_path: "",
+            new_path: "",
+            context,
+            stat_only,
+            json,
+            no_color,
+            force_color,
+        }
+    }
+    if positionals.len() < 2 {
+        fail bcore.FlagError { msg: "expected <OLD> and <NEW> file paths (use --help)" }
+    }
+    if positionals.len() > 2 {
+        fail bcore.FlagError { msg: "unexpected extra argument '${positionals[2]}'" }
+    }
+    if cmd is .Stat {
+        stat_only = true
+    }
+    CliArgs {
+        cmd,
+        old_path: positionals[0].clone(),
+        new_path: positionals[1].clone(),
+        context,
+        stat_only,
+        json,
+        no_color,
+        force_color,
+    }
+}
+
+/// Parses CLI arguments (`std.os.args()` omits program name).
+pub fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
+    try {
+        .Ok(parse_args_inner(args)?)
+    } catch {
+        e => .Err("bdiff: ${e.msg}"),
+    }
+}
+
+/// Maps an already-opened `fd` via `bfile.map_opened_fd_bounded`, formatting limit/IO errors cleanly.
+priv fn map_opened_fd(fd: std.os.Fd, st: std.sys.Stat, path: str, max_stream_bytes: u64) -> Result<std.ReadMap, str> needs { std.sys.Fs } {
+    try {
+        .Ok(bfile.map_opened_fd_bounded(fd, st, path, max_stream_bytes)?)
+    } catch {
+        bcore.StreamLimitError { max_bytes } => .Err("${path}: stream exceeds maximum allowed size (${max_bytes} bytes)"),
+        e => .Err(bcore.format_io_error_with_path(e, path)),
+    }
+}
+
+/// Maps `path` read-only via `bfile.open_ro_map_bounded` (handles zero-size pseudo-files and non-regular streams).
+pub fn open_file_map_with_limit(path: str, max_stream_bytes: u64) -> Result<std.ReadMap, str> needs { std.sys.Fs } {
+    try {
+        .Ok(bfile.open_ro_map_bounded(path, max_stream_bytes)?)
+    } catch {
+        bcore.StreamLimitError { max_bytes } => .Err("${path}: stream exceeds maximum allowed size (${max_bytes} bytes)"),
+        e => .Err(bcore.format_io_error_with_path(e, path)),
+    }
+}
+
+/// Fast metadata-first check with bounded stream/pseudo-file cap: returns `0` if identical, `1` if different, `2` on I/O or limit error.
+pub fn run_check_with_limit(old_path: str, new_path: str, max_stream_bytes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let old_fd = try {
+        std.sys.Fs.open(old_path, .Read)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bdiff: ${bcore.format_io_error_with_path(e, old_path)}")
+            return 2u8
+        },
+    }
+    defer std.sys.Fs.close_quiet(move old_fd)
+    let old_st = try {
+        std.sys.Fs.stat_fd(old_fd)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bdiff: ${bcore.format_io_error_with_path(e, old_path)}")
+            return 2u8
+        },
+    }
+    if old_st.kind == .Dir {
+        std.sys.Stdio.eprintln("bdiff: ${old_path}: is a directory")
+        return 2u8
+    }
+
+    let new_fd = try {
+        std.sys.Fs.open(new_path, .Read)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bdiff: ${bcore.format_io_error_with_path(e, new_path)}")
+            return 2u8
+        },
+    }
+    defer std.sys.Fs.close_quiet(move new_fd)
+    let new_st = try {
+        std.sys.Fs.stat_fd(new_fd)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bdiff: ${bcore.format_io_error_with_path(e, new_path)}")
+            return 2u8
+        },
+    }
+    if new_st.kind == .Dir {
+        std.sys.Stdio.eprintln("bdiff: ${new_path}: is a directory")
+        return 2u8
+    }
+
+    // Only short-circuit by metadata when BOTH files are non-empty regular files;
+    // zero-size regular files may be readable pseudo-files (such as /proc/version).
+    if old_st.kind == .File && new_st.kind == .File && old_st.len > 0 && new_st.len > 0 {
+        if old_st.inode != 0 && old_st.file_id() == new_st.file_id() {
+            return 0u8
+        }
+        if old_st.len != new_st.len {
+            return 1u8
+        }
+    }
+
+    let old_map = match map_opened_fd(old_fd, old_st, old_path, max_stream_bytes) {
+        .Ok(m) => move m,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bdiff: ${msg}")
+            return 2u8
+        },
+    }
+    defer bcore.close_read_map_quiet(move old_map)
+
+    let new_map = match map_opened_fd(new_fd, new_st, new_path, max_stream_bytes) {
+        .Ok(m) => move m,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bdiff: ${msg}")
+            return 2u8
+        },
+    }
+    defer bcore.close_read_map_quiet(move new_map)
+
+    if bytes_identical(old_map.view_of(), new_map.view_of()) { 0u8 } else { 1u8 }
+}
+
+/// Fast metadata-first check: returns `0` if identical, `1` if different, `2` on I/O error.
+priv fn run_check(old_path: str, new_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_check_with_limit(old_path, new_path, MAX_STREAM_BYTES)
+}
+
+/// Executes `bdiff` with the provided arguments.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2u8
+        },
+    }
+    if parsed.cmd is .Help {
+        return bstdio.write_stdout("bdiff", usage_text())
+    }
+    if parsed.cmd is .Check {
+        return run_check(parsed.old_path, parsed.new_path)
+    }
+
+    let old_map = match open_file_map_with_limit(parsed.old_path, MAX_STREAM_BYTES) {
+        .Ok(m) => move m,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bdiff: ${msg}")
+            return 1u8
+        },
+    }
+    defer bcore.close_read_map_quiet(move old_map)
+
+    let new_map = match open_file_map_with_limit(parsed.new_path, MAX_STREAM_BYTES) {
+        .Ok(m) => move m,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bdiff: ${msg}")
+            return 1u8
+        },
+    }
+    defer bcore.close_read_map_quiet(move new_map)
+
+    let a = old_map.view_of()
+    let b = new_map.view_of()
+
+    if parsed.stat_only {
+        let summary = compute_summary(a, b, parsed.context)
+        let out = if parsed.json {
+            format_stat_json(parsed.old_path, parsed.new_path, summary)
+        } else {
+            format_stat_text(parsed.old_path, parsed.new_path, summary)
+        }
+        return bstdio.write_stdout_bytes("bdiff", out.view_of())
+    }
+
+    if parsed.json {
+        let out = format_diff_json(a, b, parsed.old_path, parsed.new_path, parsed.context)
+        return bstdio.write_stdout_bytes("bdiff", out.view_of())
+    }
+
+    let use_color = if parsed.no_color {
+        false
+    } else if parsed.force_color {
+        true
+    } else {
+        std.sys.Stdio.is_tty(1)
+    }
+    let out = format_diff_text(a, b, parsed.old_path, parsed.new_path, parsed.context, use_color)
+    bstdio.write_stdout_bytes("bdiff", out.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        run(std.os.args())
+    }
+}

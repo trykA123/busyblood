@@ -1,0 +1,17 @@
+/// bmap: universal multi-language code skeleton and symbol outliner.
+Package {
+    name: "bmap"
+    src: "."
+    entry: "bmap.main"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    test_caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bstdio", source: .Path { path: "../../libs/bstdio" }, caps: [.Stdio] }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "syntax", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../../libs/btest" }, caps: [] }
+    ]
+}

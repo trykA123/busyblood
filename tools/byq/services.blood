@@ -1,0 +1,1187 @@
+/// Static Docker Compose structural projection (`byq services`) with strict field allowlisting.
+namespace byq
+
+priv const MAX_SERVICE_WARNINGS: u64 = 16
+priv const MAX_SLOT_MEMO_ENTRIES: u64 = 64
+
+/// Filtering and output options for `byq services`.
+pub struct ServicesOptions {
+    pub as_json: bool = false,
+    pub pretty: bool = false,
+    pub port_filter: Option<str> = .None,
+    pub depends_on_filter: Option<str> = .None,
+}
+
+priv struct ServiceSlots {
+    priv image: Option<yaml.NodeId>,
+    priv build: Option<yaml.NodeId>,
+    priv ports: Option<yaml.NodeId>,
+    priv depends_on: Option<yaml.NodeId>,
+    priv networks: Option<yaml.NodeId>,
+    priv volumes: Option<yaml.NodeId>,
+    priv healthcheck: Option<yaml.NodeId>,
+    priv restart: Option<yaml.NodeId>,
+    priv profiles: Option<yaml.NodeId>,
+    priv extends: Option<yaml.NodeId>,
+    priv alias_cost: u64,
+    priv expand_cost: u64,
+}
+
+priv struct SlotMemoEntry {
+    priv map_idx: u32,
+    priv slots: ServiceSlots,
+}
+
+priv struct ServicesReportMeta {
+    priv complete: bool,
+    priv unsupported: Vec<str>,
+    priv warnings: Vec<str>,
+    priv omitted_warnings: u64,
+}
+
+priv fn new_service_slots() -> ServiceSlots {
+    ServiceSlots {
+        image: .None,
+        build: .None,
+        ports: .None,
+        depends_on: .None,
+        networks: .None,
+        volumes: .None,
+        healthcheck: .None,
+        restart: .None,
+        profiles: .None,
+        extends: .None,
+        alias_cost: 0,
+        expand_cost: 0,
+    }
+}
+
+priv fn copy_service_slots(s: ServiceSlots) -> ServiceSlots {
+    ServiceSlots {
+        image: s.image,
+        build: s.build,
+        ports: s.ports,
+        depends_on: s.depends_on,
+        networks: s.networks,
+        volumes: s.volumes,
+        healthcheck: s.healthcheck,
+        restart: s.restart,
+        profiles: s.profiles,
+        extends: s.extends,
+        alias_cost: s.alias_cost,
+        expand_cost: s.expand_cost,
+    }
+}
+
+@inline(never)
+priv fn add_unsupported_feature(mut meta: ServicesReportMeta, feature: str) {
+    meta.complete = false
+    if !meta.unsupported.contains(feature) {
+        meta.unsupported.push(feature.clone())
+    }
+}
+
+@inline(never)
+priv fn add_service_warning(mut meta: ServicesReportMeta, msg: str) {
+    if meta.warnings.len() < MAX_SERVICE_WARNINGS {
+        meta.warnings.push(msg.clone())
+    } else {
+        meta.omitted_warnings += 1
+    }
+}
+
+priv fn is_compose_var_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+/// Returns true when `s` contains an unescaped `${...}` or `$VAR` Compose variable interpolation marker.
+/// Even runs of `$` (such as `$$LITERAL` or `$${ESCAPED}`) are escaped literals, not interpolation.
+@inline(never)
+pub fn has_unresolved_interpolation(s: [u8]) -> bool {
+    let n = s.len()
+    let i = std.bytes.find_byte(s, 0, n, '$')
+    while i < n {
+        let run: u64 = 0
+        while i < n && s[i] == '$' {
+            run += 1
+            i += 1
+        }
+        if (run & 1u64) == 1u64 && i < n && (s[i] == '{' || is_compose_var_start(s[i])) {
+            return true
+        }
+        i = std.bytes.find_byte(s, i, n, '$')
+    }
+    false
+}
+
+/// Classifies a YAML key byte slice into one of the allowlisted Compose service fields.
+/// All non-allowlisted keys (including environment, env_file, secrets, configs, command,
+/// entrypoint, labels, logging, resources, tags) return 0 and are never inspected.
+@inline(never)
+priv fn classify_service_key(bs: [u8]) -> u8 {
+    match bs.len() {
+        5 => {
+            if bytes_eq_str(bs, "image") { return 1 }
+            if bytes_eq_str(bs, "build") { return 2 }
+            if bytes_eq_str(bs, "ports") { return 3 }
+            0
+        },
+        7 => {
+            if bytes_eq_str(bs, "volumes") { return 6 }
+            if bytes_eq_str(bs, "restart") { return 8 }
+            if bytes_eq_str(bs, "extends") { return 10 }
+            0
+        },
+        8 => {
+            if bytes_eq_str(bs, "networks") { return 5 }
+            if bytes_eq_str(bs, "profiles") { return 9 }
+            0
+        },
+        10 => {
+            if bytes_eq_str(bs, "depends_on") { 4 } else { 0 }
+        },
+        11 => {
+            if bytes_eq_str(bs, "healthcheck") { 7 } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+priv fn set_service_slot(mut slots: ServiceSlots, tag: u8, val_id: yaml.NodeId) {
+    match tag {
+        1 => slots.image = .Some(val_id),
+        2 => slots.build = .Some(val_id),
+        3 => slots.ports = .Some(val_id),
+        4 => slots.depends_on = .Some(val_id),
+        5 => slots.networks = .Some(val_id),
+        6 => slots.volumes = .Some(val_id),
+        7 => slots.healthcheck = .Some(val_id),
+        8 => slots.restart = .Some(val_id),
+        9 => slots.profiles = .Some(val_id),
+        10 => slots.extends = .Some(val_id),
+        _ => {},
+    }
+}
+
+priv fn fill_missing_slots(mut dst: ServiceSlots, src: ServiceSlots) {
+    if dst.image.is_none() { dst.image = src.image }
+    if dst.build.is_none() { dst.build = src.build }
+    if dst.ports.is_none() { dst.ports = src.ports }
+    if dst.depends_on.is_none() { dst.depends_on = src.depends_on }
+    if dst.networks.is_none() { dst.networks = src.networks }
+    if dst.volumes.is_none() { dst.volumes = src.volumes }
+    if dst.healthcheck.is_none() { dst.healthcheck = src.healthcheck }
+    if dst.restart.is_none() { dst.restart = src.restart }
+    if dst.profiles.is_none() { dst.profiles = src.profiles }
+    if dst.extends.is_none() { dst.extends = src.extends }
+}
+
+/// Extracts only allowlisted service field node IDs from a service mapping, honoring YAML `<<:`
+/// merge precedence with bounded slot memoization and strict alias/expansion DoS budgets.
+@inline(never)
+priv fn extract_service_slots(
+    doc: yaml.Doc,
+    src: [u8],
+    map_id: yaml.NodeId,
+    mut ctx: EvalCtx,
+    mut slot_memo: Vec<SlotMemoEntry>,
+    depth: u64,
+    cache_result: bool,
+) -> ServiceSlots fails { QueryError } {
+    if depth > MAX_JSON_DEPTH || is_merge_active(ctx.merge_active, map_id.idx) {
+        fail QueryError { msg: "maximum nesting depth exceeded (cyclic merge or deeply nested document)" }
+    }
+
+    for i in 0..slot_memo.len() {
+        if slot_memo[i].map_idx == map_id.idx {
+            let copy = copy_service_slots(slot_memo[i].slots)
+            charge_alias(mut ctx, copy.alias_cost)?
+            charge_expand(mut ctx, copy.expand_cost)?
+            return copy
+        }
+    }
+
+    let alias_before = ctx.alias_budget
+    let expand_before = ctx.expand_budget
+    ctx.merge_active.push(map_id.idx)
+
+    let slots = new_service_slots()
+    let merge_sources: Vec<yaml.NodeId> = []
+
+    let cur = doc.first_child(map_id)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(map_id, k_id) else {
+            break
+        }
+        charge_expand(mut ctx, 1)?
+        let merged_opt: Option<Vec<yaml.NodeId>> = if may_be_merge_key(doc, src, true, k_id) {
+            resolve_merge_sources(doc, src, true, k_id, v_id, mut ctx)?
+        } else {
+            .None
+        }
+        match merged_opt {
+            .Some(sources) => {
+                for sm in sources {
+                    merge_sources.push(sm)
+                }
+            },
+            .None => {
+                let tag: u8 = if scalar_key_is_raw_str(doc, src, true, k_id) {
+                    classify_service_key(doc.as_bytes_with(src, k_id))
+                } else {
+                    let ks = yaml_key_to_str(doc, src, true, k_id, mut ctx, depth + 1)?
+                    let kb: [u8] = ks
+                    classify_service_key(kb)
+                }
+                if tag != 0 {
+                    set_service_slot(mut slots, tag, v_id)
+                }
+            },
+        }
+        cur = doc.next_child(map_id, v_id)
+    }
+
+    for sm in merge_sources {
+        let merged = extract_service_slots(doc, src, sm, mut ctx, mut slot_memo, depth + 1, true)?
+        fill_missing_slots(mut slots, merged)
+    }
+
+    let _ = ctx.merge_active.pop() ?? 0u32
+    slots.alias_cost = alias_before - ctx.alias_budget
+    slots.expand_cost = expand_before - ctx.expand_budget
+
+    if cache_result && slot_memo.len() < MAX_SLOT_MEMO_ENTRIES {
+        slot_memo.push(SlotMemoEntry {
+            map_idx: map_id.idx,
+            slots: copy_service_slots(slots),
+        })
+    }
+    slots
+}
+
+/// Converts a scalar YAML node to a display string (returns `.None` for null or non-scalar).
+@inline(never)
+priv fn scalar_node_to_opt_str(
+    doc: yaml.Doc,
+    src: [u8],
+    id: yaml.NodeId,
+    mut ctx: EvalCtx,
+) -> Option<str> fails { QueryError } {
+    let target = resolve_node_ctx(doc, id, mut ctx)?
+    if !(doc.kind(target) is .Scalar) {
+        return .None
+    }
+    let has_tag = doc_tag(doc, src, true, target).is_some()
+    let bs = doc_bytes(doc, src, true, target)
+    if !has_tag {
+        if !(doc.scalar_style(target) is .Plain) {
+            return .Some(std.text.from_utf8_lossy(bs))
+        }
+        if bs.len() == 0 {
+            return .None
+        }
+        if plain_first_byte_is_always_str(bs[0]) {
+            return .Some(std.text.from_utf8_lossy(bs))
+        }
+    }
+    if doc_is_null(doc, src, true, target) {
+        return .None
+    }
+    if doc_as_bool(doc, src, true, target) is .Some(bv) {
+        return .Some(if bv { "true" } else { "false" })
+    }
+    if doc_as_i64(doc, src, true, target) is .Some(iv) {
+        let b = std.bytes.Bytes.with_capacity(24)
+        b.push_i64(iv)
+        return .Some(b.into_str_lossy())
+    }
+    if doc_as_u64(doc, src, true, target) is .Some(uv) {
+        let b = std.bytes.Bytes.with_capacity(24)
+        b.push_u64(uv)
+        return .Some(b.into_str_lossy())
+    }
+    .Some(std.text.from_utf8_lossy(bs))
+}
+
+@inline(never)
+priv fn parse_ascii_port_slice(b: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end || end - start > 10 {
+        return .None
+    }
+    let acc: u64 = 0
+    let i = start
+    while i < end {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10 + (c - '0').to_u64()
+        i += 1
+    }
+    .Some(acc)
+}
+
+@inline(never)
+priv fn port_field_bytes_match(fb: [u8], qb: [u8]) -> bool {
+    if fb.len() == 0 {
+        return false
+    }
+    if std.bytes.eq(fb, qb) {
+        return true
+    }
+    let .Some(q_num) = parse_ascii_port_slice(qb, 0, qb.len()) else { return false }
+    let dash = std.bytes.find_byte(fb, 0, fb.len(), '-')
+    if dash == 0 || dash + 1 >= fb.len() {
+        return false
+    }
+    let lo_opt = parse_ascii_port_slice(fb, 0, dash)
+    let hi_opt = parse_ascii_port_slice(fb, dash + 1, fb.len())
+    match (lo_opt, hi_opt) {
+        (.Some(lo), .Some(hi)) => lo <= q_num && q_num <= hi,
+        _ => false,
+    }
+}
+
+/// Returns true when a Compose short-form port string matches `query` on either published or target port.
+@inline(never)
+priv fn short_port_matches(trimmed: str, query: str) -> bool {
+    let b: [u8] = trimmed
+    let qb: [u8] = query
+    let end = b.len()
+
+    let brace_depth: u64 = 0
+    let slash_idx = end
+    let i: u64 = 0
+    while i < end {
+        if b[i] == '$' && i + 1 < end && b[i + 1] == '{' {
+            brace_depth += 1
+            i += 2
+            continue
+        }
+        if b[i] == '}' && brace_depth > 0 {
+            brace_depth -= 1
+        } else if b[i] == '/' && brace_depth == 0 {
+            slash_idx = i
+        }
+        i += 1
+    }
+
+    let body_end = slash_idx
+    let start: u64 = 0
+    if body_end > 0 && b[0] == '[' {
+        let close = std.bytes.find_byte(b, 1, body_end, ']')
+        if close < body_end && close + 1 < body_end && b[close + 1] == ':' {
+            start = close + 2
+        }
+    }
+
+    let colon1: Option<u64> = .None
+    let colon2: Option<u64> = .None
+    brace_depth = 0
+    i = start
+    while i < body_end {
+        if b[i] == '$' && i + 1 < body_end && b[i + 1] == '{' {
+            brace_depth += 1
+            i += 2
+            continue
+        }
+        if b[i] == '}' && brace_depth > 0 {
+            brace_depth -= 1
+        } else if b[i] == ':' && brace_depth == 0 {
+            if colon1.is_none() {
+                colon1 = .Some(i)
+            } else if colon2.is_none() {
+                colon2 = .Some(i)
+            }
+        }
+        i += 1
+    }
+
+    match (colon1, colon2) {
+        (.None, _) => port_field_bytes_match(b[start..body_end], qb),
+        (.Some(c1), .None) => {
+            port_field_bytes_match(b[start..c1], qb) ||
+            port_field_bytes_match(b[c1 + 1..body_end], qb)
+        },
+        (.Some(c1), .Some(c2)) => {
+            port_field_bytes_match(b[c1 + 1..c2], qb) ||
+            port_field_bytes_match(b[c2 + 1..body_end], qb)
+        },
+    }
+}
+
+@inline(never)
+priv fn check_interp(
+    svc_name: str,
+    field_name: str,
+    val: str,
+    mut flagged: bool,
+    mut meta: ServicesReportMeta,
+) {
+    let vb: [u8] = val
+    if has_unresolved_interpolation(vb) {
+        add_unsupported_feature(mut meta, "interpolation")
+        if !flagged {
+            flagged = true
+            add_service_warning(
+                mut meta,
+                "service '${svc_name}' contains unresolved variable interpolation in '${field_name}'",
+            )
+        }
+    }
+}
+
+@inline(never)
+priv fn lookup_opt_scalar(
+    doc: yaml.Doc,
+    src: [u8],
+    map_id: yaml.NodeId,
+    key: str,
+    mut ctx: EvalCtx,
+) -> Option<str> fails { QueryError } {
+    match map_lookup_key_direct(doc, src, true, map_id, key, mut ctx, 0)? {
+        .Some(id) => scalar_node_to_opt_str(doc, src, id, mut ctx)?,
+        .None => .None,
+    }
+}
+
+/// Extracts normalized `ports` display strings from short or long syntax and evaluates `port_filter`.
+@inline(never)
+priv fn extract_ports(
+    doc: yaml.Doc,
+    src: [u8],
+    ports_id: yaml.NodeId,
+    svc_name: str,
+    port_filter: Option<str>,
+    mut port_matched: bool,
+    mut ctx: EvalCtx,
+    mut meta: ServicesReportMeta,
+) -> Vec<str> fails { QueryError } {
+    let out: Vec<str> = []
+    let target = resolve_node_ctx(doc, ports_id, mut ctx)?
+    if !(doc.kind(target) is .Seq) {
+        return out
+    }
+    let interp_flagged = false
+    let cur = doc.first_child(target)
+    while cur is .Some(item) {
+        let pnode = resolve_node_ctx(doc, item, mut ctx)?
+        match doc.kind(pnode) {
+            .Scalar => {
+                if scalar_node_to_opt_str(doc, src, pnode, mut ctx)? is .Some(raw) {
+                    let trimmed = raw.trim()
+                    if !trimmed.is_empty() {
+                        check_interp(svc_name, "ports", trimmed, mut interp_flagged, mut meta)
+                        if !port_matched {
+                            if port_filter is .Some(pf) {
+                                if short_port_matches(trimmed, pf) {
+                                    port_matched = true
+                                }
+                            }
+                        }
+                        out.push(move trimmed)
+                    }
+                }
+            },
+            .Map => {
+                let host_ip = lookup_opt_scalar(doc, src, pnode, "host_ip", mut ctx)?
+                let published = lookup_opt_scalar(doc, src, pnode, "published", mut ctx)?
+                let tgt = lookup_opt_scalar(doc, src, pnode, "target", mut ctx)?
+                let proto = lookup_opt_scalar(doc, src, pnode, "protocol", mut ctx)?
+
+                if host_ip is .Some(h) { check_interp(svc_name, "ports", h, mut interp_flagged, mut meta) }
+                if published is .Some(p) { check_interp(svc_name, "ports", p, mut interp_flagged, mut meta) }
+                if tgt is .Some(t) { check_interp(svc_name, "ports", t, mut interp_flagged, mut meta) }
+                if proto is .Some(pr) { check_interp(svc_name, "ports", pr, mut interp_flagged, mut meta) }
+
+                if !port_matched {
+                    if port_filter is .Some(pf) {
+                        let qb: [u8] = pf
+                        if published is .Some(p) {
+                            let pb: [u8] = p
+                            if port_field_bytes_match(pb, qb) { port_matched = true }
+                        }
+                        if !port_matched {
+                            if tgt is .Some(t) {
+                                let tb: [u8] = t
+                                if port_field_bytes_match(tb, qb) { port_matched = true }
+                            }
+                        }
+                    }
+                }
+
+                let disp = std.bytes.Bytes.with_capacity(24)
+                if host_ip is .Some(h) {
+                    if !h.is_empty() {
+                        disp.push_str(h)
+                        disp.push_byte(':')
+                    }
+                }
+                if published is .Some(p) {
+                    if !p.is_empty() {
+                        disp.push_str(p)
+                        if tgt.is_some() { disp.push_byte(':') }
+                    }
+                } else if host_ip.is_some() && tgt.is_some() {
+                    disp.push_byte(':')
+                }
+                if tgt is .Some(t) {
+                    disp.push_str(t)
+                }
+                if proto is .Some(pr) {
+                    if !pr.is_empty() {
+                        disp.push_byte('/')
+                        disp.push_str(pr)
+                    }
+                }
+                let display = disp.into_str_lossy()
+                if !display.is_empty() {
+                    out.push(move display)
+                }
+            },
+            _ => {},
+        }
+        cur = doc.next_child(target, item)
+    }
+    out
+}
+
+/// Extracts a list of names from either a YAML sequence of scalars or the keys of a YAML mapping.
+@inline(never)
+priv fn extract_seq_or_map_keys(
+    doc: yaml.Doc,
+    src: [u8],
+    node_id: yaml.NodeId,
+    svc_name: str,
+    field_name: str,
+    allow_map: bool,
+    mut ctx: EvalCtx,
+    mut meta: ServicesReportMeta,
+) -> Vec<str> fails { QueryError } {
+    let out: Vec<str> = []
+    let target = resolve_node_ctx(doc, node_id, mut ctx)?
+    let interp_flagged = false
+    match doc.kind(target) {
+        .Seq => {
+            let cur = doc.first_child(target)
+            while cur is .Some(item) {
+                if scalar_node_to_opt_str(doc, src, item, mut ctx)? is .Some(s) {
+                    if !s.is_empty() {
+                        check_interp(svc_name, field_name, s, mut interp_flagged, mut meta)
+                        if !out.contains(s) {
+                            out.push(move s)
+                        }
+                    }
+                }
+                cur = doc.next_child(target, item)
+            }
+        },
+        .Map => {
+            if !allow_map {
+                return out
+            }
+            if map_has_merge_key(doc, src, target) {
+                let entries = expand_map_entries_memo(doc, src, true, target, mut ctx, 0, false)?
+                for e in entries {
+                    check_interp(svc_name, field_name, e.key, mut interp_flagged, mut meta)
+                    if !out.contains(e.key) {
+                        out.push(e.key.clone())
+                    }
+                }
+            } else {
+                let cur = doc.first_child(target)
+                while cur is .Some(k_id) {
+                    let .Some(v_id) = doc.next_child(target, k_id) else { break }
+                    let ks = yaml_key_to_str(doc, src, true, k_id, mut ctx, 0)?
+                    check_interp(svc_name, field_name, ks, mut interp_flagged, mut meta)
+                    if !out.contains(ks) {
+                        out.push(move ks)
+                    }
+                    cur = doc.next_child(target, v_id)
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Counts entries in a `volumes:` sequence without reading any host paths or secret names.
+@inline(never)
+priv fn count_volumes(
+    doc: yaml.Doc,
+    node_id: yaml.NodeId,
+    mut ctx: EvalCtx,
+) -> u64 fails { QueryError } {
+    let target = resolve_node_ctx(doc, node_id, mut ctx)?
+    if !(doc.kind(target) is .Seq) {
+        return 0
+    }
+    let n: u64 = 0
+    let cur = doc.first_child(target)
+    while cur is .Some(item) {
+        n += 1
+        cur = doc.next_child(target, item)
+    }
+    n
+}
+
+/// Returns true when `healthcheck:` is present, non-null, and not explicitly `{disable: true}`.
+/// Never inspects or exposes `healthcheck.test` commands.
+@inline(never)
+priv fn has_active_healthcheck(
+    doc: yaml.Doc,
+    src: [u8],
+    node_id: yaml.NodeId,
+    mut ctx: EvalCtx,
+) -> bool fails { QueryError } {
+    let target = resolve_node_ctx(doc, node_id, mut ctx)?
+    if doc_is_null(doc, src, true, target) {
+        return false
+    }
+    if doc.kind(target) is .Map {
+        if map_lookup_key_direct(doc, src, true, target, "disable", mut ctx, 0)? is .Some(did) {
+            let dtarget = resolve_node_ctx(doc, did, mut ctx)?
+            if doc_as_bool(doc, src, true, dtarget) == .Some(true) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Out-of-line `bjson.PrettyJson` helpers prevent `--opt 3` code bloat from repeated `@inline(always)` calls.
+@inline(never)
+priv fn j_key(mut w: bjson.PrettyJson, name: str, first: bool) {
+    w.key(name, first)
+}
+
+@inline(never)
+priv fn j_key_str(mut w: bjson.PrettyJson, name: str, val: str, first: bool) {
+    w.key(name, first)
+    w.str_val(val)
+}
+
+@inline(never)
+priv fn j_key_opt_str(mut w: bjson.PrettyJson, name: str, val: Option<str>) {
+    w.key(name, false)
+    match val {
+        .Some(s) => w.str_val(s),
+        .None => w.null_val(),
+    }
+}
+
+@inline(never)
+priv fn j_key_bool(mut w: bjson.PrettyJson, name: str, val: bool, first: bool) {
+    w.key(name, first)
+    w.bool_val(val)
+}
+
+@inline(never)
+priv fn j_key_u64(mut w: bjson.PrettyJson, name: str, val: u64) {
+    w.key(name, false)
+    w.u64_val(val)
+}
+
+@inline(never)
+priv fn j_key_str_list(mut w: bjson.PrettyJson, name: str, items: Vec<str>) {
+    w.key(name, false)
+    if items.is_empty() {
+        w.empty_array()
+        return
+    }
+    w.begin_array()
+    for i in 0..items.len() {
+        w.sep(i == 0)
+        w.str_val(items[i])
+    }
+    w.end_array()
+}
+
+/// Writes one projected service entry with STRICTLY the 10 allowlisted fields.
+@inline(never)
+priv fn write_service_json(
+    mut w: bjson.PrettyJson,
+    first_item: bool,
+    name: str,
+    image: Option<str>,
+    has_build: bool,
+    ports: Vec<str>,
+    depends_on: Vec<str>,
+    networks: Vec<str>,
+    volumes_count: u64,
+    has_healthcheck: bool,
+    restart: Option<str>,
+    profiles: Vec<str>,
+) {
+    w.sep(first_item)
+    w.begin_object()
+    j_key_str(mut w, "name", name, true)
+    j_key_opt_str(mut w, "image", image)
+    j_key_bool(mut w, "has_build", has_build, false)
+    j_key_str_list(mut w, "ports", ports)
+    j_key_str_list(mut w, "depends_on", depends_on)
+    j_key_str_list(mut w, "networks", networks)
+    j_key_u64(mut w, "volumes_count", volumes_count)
+    j_key_bool(mut w, "has_healthcheck", has_healthcheck, false)
+    j_key_opt_str(mut w, "restart", restart)
+    j_key_str_list(mut w, "profiles", profiles)
+    w.end_object()
+}
+
+@inline(never)
+priv fn push_sep_list(mut out: std.bytes.Bytes, items: Vec<str>, sep: u8) {
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(sep) }
+        out.push_str(items[i])
+    }
+}
+
+@inline(never)
+priv fn push_meta_sep(mut out: std.bytes.Bytes, mut has_meta: bool) {
+    if has_meta {
+        out.push_byte(',')
+    } else {
+        has_meta = true
+    }
+}
+
+/// Writes one compact TSV service row containing ONLY allowlisted fields (trailing empty cols omitted).
+@inline(never)
+priv fn write_service_text(
+    mut out: std.bytes.Bytes,
+    first_item: bool,
+    name: str,
+    image: Option<str>,
+    has_build: bool,
+    ports: Vec<str>,
+    depends_on: Vec<str>,
+    networks: Vec<str>,
+    volumes_count: u64,
+    has_healthcheck: bool,
+    restart: Option<str>,
+    profiles: Vec<str>,
+) {
+    if first_item {
+        out.push_str("name\timage\tports\tdepends_on\trestart\tmeta\n")
+    }
+    let has_meta = has_build || !networks.is_empty() || volumes_count > 0 || has_healthcheck || !profiles.is_empty()
+    let max_col: u64 = if has_meta {
+        5
+    } else if restart.is_some() {
+        4
+    } else if !depends_on.is_empty() {
+        3
+    } else if !ports.is_empty() {
+        2
+    } else if image.is_some() {
+        1
+    } else {
+        0
+    }
+
+    out.push_str(name)
+    if max_col >= 1 {
+        out.push_byte('\t')
+        match image {
+            .Some(im) => out.push_str(im),
+            .None => out.push_byte('-'),
+        }
+    }
+    if max_col >= 2 {
+        out.push_byte('\t')
+        if ports.is_empty() { out.push_byte('-') } else { push_sep_list(mut out, ports, ',') }
+    }
+    if max_col >= 3 {
+        out.push_byte('\t')
+        if depends_on.is_empty() { out.push_byte('-') } else { push_sep_list(mut out, depends_on, ',') }
+    }
+    if max_col >= 4 {
+        out.push_byte('\t')
+        match restart {
+            .Some(r) => out.push_str(r),
+            .None => out.push_byte('-'),
+        }
+    }
+    if max_col >= 5 {
+        out.push_byte('\t')
+        let wrote_meta = false
+        if has_build {
+            push_meta_sep(mut out, mut wrote_meta)
+            out.push_str("build")
+        }
+        if !networks.is_empty() {
+            push_meta_sep(mut out, mut wrote_meta)
+            out.push_str("net=")
+            push_sep_list(mut out, networks, '|')
+        }
+        if volumes_count > 0 {
+            push_meta_sep(mut out, mut wrote_meta)
+            out.push_str("vol=")
+            out.push_u64(volumes_count)
+        }
+        if has_healthcheck {
+            push_meta_sep(mut out, mut wrote_meta)
+            out.push_str("hc")
+        }
+        if !profiles.is_empty() {
+            push_meta_sep(mut out, mut wrote_meta)
+            out.push_str("prof=")
+            push_sep_list(mut out, profiles, '|')
+        }
+    }
+    out.push_byte('\n')
+}
+
+@inline(never)
+priv fn map_has_merge_key(doc: yaml.Doc, src: [u8], map_id: yaml.NodeId) -> bool {
+    let cur = doc.first_child(map_id)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(map_id, k_id) else { break }
+        if may_be_merge_key(doc, src, true, k_id) {
+            return true
+        }
+        cur = doc.next_child(map_id, v_id)
+    }
+    false
+}
+
+/// Projects one service mapping `(svc_name, svc_node)` onto the strict allowlist and streams it
+/// into `json_items` or `text_out` if it matches the active filters.
+@inline(never)
+priv fn process_one_service(
+    doc: yaml.Doc,
+    src: [u8],
+    svc_name: str,
+    svc_node: yaml.NodeId,
+    opts: ServicesOptions,
+    mut ctx: EvalCtx,
+    mut slot_memo: Vec<SlotMemoEntry>,
+    mut meta: ServicesReportMeta,
+    mut total_services: u64,
+    mut matched_services: u64,
+    mut json_items: bjson.PrettyJson,
+    mut text_out: std.bytes.Bytes,
+) fails { QueryError } {
+    let name_interp = false
+    check_interp(svc_name, "name", svc_name, mut name_interp, mut meta)
+
+    let target = resolve_node_ctx(doc, svc_node, mut ctx)?
+    let slots = if doc_is_null(doc, src, true, target) {
+        new_service_slots()
+    } else if doc.kind(target) is .Map {
+        extract_service_slots(doc, src, target, mut ctx, mut slot_memo, 0, false)?
+    } else {
+        meta.complete = false
+        add_service_warning(mut meta, "service '${svc_name}' is not a mapping")
+        return
+    }
+
+    total_services += 1
+
+    if slots.extends is .Some(eid) {
+        let et = resolve_node_ctx(doc, eid, mut ctx)?
+        if !doc_is_null(doc, src, true, et) {
+            add_unsupported_feature(mut meta, "extends")
+            add_service_warning(mut meta, "service '${svc_name}' uses 'extends' which is not resolved statically")
+        }
+    }
+
+    let image: Option<str> = match slots.image {
+        .Some(id) => scalar_node_to_opt_str(doc, src, id, mut ctx)?,
+        .None => .None,
+    }
+    if image is .Some(im) {
+        let f = false
+        check_interp(svc_name, "image", im, mut f, mut meta)
+    }
+
+    let has_build = match slots.build {
+        .Some(id) => {
+            let bt = resolve_node_ctx(doc, id, mut ctx)?
+            !doc_is_null(doc, src, true, bt)
+        },
+        .None => false,
+    }
+
+    let port_matched = opts.port_filter.is_none()
+    let ports: Vec<str> = match slots.ports {
+        .Some(id) => extract_ports(doc, src, id, svc_name, opts.port_filter, mut port_matched, mut ctx, mut meta)?,
+        .None => [],
+    }
+
+    let depends_on: Vec<str> = match slots.depends_on {
+        .Some(id) => extract_seq_or_map_keys(doc, src, id, svc_name, "depends_on", true, mut ctx, mut meta)?,
+        .None => [],
+    }
+
+    let networks: Vec<str> = match slots.networks {
+        .Some(id) => extract_seq_or_map_keys(doc, src, id, svc_name, "networks", true, mut ctx, mut meta)?,
+        .None => [],
+    }
+
+    let volumes_count: u64 = match slots.volumes {
+        .Some(id) => count_volumes(doc, id, mut ctx)?,
+        .None => 0,
+    }
+
+    let has_healthcheck = match slots.healthcheck {
+        .Some(id) => has_active_healthcheck(doc, src, id, mut ctx)?,
+        .None => false,
+    }
+
+    let restart: Option<str> = match slots.restart {
+        .Some(id) => scalar_node_to_opt_str(doc, src, id, mut ctx)?,
+        .None => .None,
+    }
+    if restart is .Some(r) {
+        let f = false
+        check_interp(svc_name, "restart", r, mut f, mut meta)
+    }
+
+    let profiles: Vec<str> = match slots.profiles {
+        .Some(id) => extract_seq_or_map_keys(doc, src, id, svc_name, "profiles", false, mut ctx, mut meta)?,
+        .None => [],
+    }
+
+    if !port_matched {
+        return
+    }
+    if opts.depends_on_filter is .Some(df) {
+        if !depends_on.contains(df) {
+            return
+        }
+    }
+
+    let first_item = matched_services == 0
+    matched_services += 1
+    if opts.as_json {
+        write_service_json(
+            mut json_items,
+            first_item,
+            svc_name,
+            image,
+            has_build,
+            ports,
+            depends_on,
+            networks,
+            volumes_count,
+            has_healthcheck,
+            restart,
+            profiles,
+        )
+    } else {
+        write_service_text(
+            mut text_out,
+            first_item,
+            svc_name,
+            image,
+            has_build,
+            ports,
+            depends_on,
+            networks,
+            volumes_count,
+            has_healthcheck,
+            restart,
+            profiles,
+        )
+    }
+}
+
+/// Scans one document's root map for `services:` and `include:` while validating top-level merge budgets.
+@inline(never)
+priv fn scan_doc_root_keys(
+    doc: yaml.Doc,
+    src: [u8],
+    root: yaml.NodeId,
+    mut ctx: EvalCtx,
+    mut slot_memo: Vec<SlotMemoEntry>,
+) -> (Option<yaml.NodeId>, Option<yaml.NodeId>) fails { QueryError } {
+    let services_val: Option<yaml.NodeId> = .None
+    let include_val: Option<yaml.NodeId> = .None
+
+    if map_has_merge_key(doc, src, root) {
+        let entries = expand_map_entries_memo(doc, src, true, root, mut ctx, 0, false)?
+        for e in entries {
+            if e.key == "services" {
+                services_val = .Some(e.val_id)
+            } else if e.key == "include" {
+                include_val = .Some(e.val_id)
+            } else {
+                let vt = resolve_node_ctx(doc, e.val_id, mut ctx)?
+                if doc.kind(vt) is .Map && map_has_merge_key(doc, src, vt) {
+                    let _ = extract_service_slots(doc, src, vt, mut ctx, mut slot_memo, 0, false)?
+                }
+            }
+        }
+        return (services_val, include_val)
+    }
+
+    let cur = doc.first_child(root)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(root, k_id) else { break }
+        if yaml_key_matches(doc, src, true, k_id, "services", mut ctx, 0)? {
+            services_val = .Some(v_id)
+        } else if yaml_key_matches(doc, src, true, k_id, "include", mut ctx, 0)? {
+            include_val = .Some(v_id)
+        } else {
+            let vt = resolve_node_ctx(doc, v_id, mut ctx)?
+            if doc.kind(vt) is .Map && map_has_merge_key(doc, src, vt) {
+                let _ = extract_service_slots(doc, src, vt, mut ctx, mut slot_memo, 0, false)?
+            }
+        }
+        cur = doc.next_child(root, v_id)
+    }
+    (services_val, include_val)
+}
+
+/// Scans a single or multi-document YAML stream for Docker Compose `services:` definitions
+/// and returns compact allowlisted text or structured JSON bytes.
+@inline(never)
+pub fn doc_services_bytes_with_key(
+    input: [u8],
+    opts: ServicesOptions,
+    sip_key: std.crypto.SipKey,
+) -> std.bytes.Bytes fails { yaml.Error, QueryError } {
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
+
+    let doc_count = doc.doc_count()
+    let node_count = doc.node_count()
+
+    let cycle_state: Vec<u8> = Vec.filled(node_count, 0u8)
+    for d in 0..doc_count {
+        if doc.doc_root(d) is .Some(root) {
+            check_cycles_dfs(doc, root, mut cycle_state, 0)?
+        }
+    }
+
+    let ctx = new_eval_ctx(sip_key, node_count)
+    let slot_memo: Vec<SlotMemoEntry> = []
+    let meta = ServicesReportMeta {
+        complete: true,
+        unsupported: [],
+        warnings: [],
+        omitted_warnings: 0,
+    }
+    let total_services: u64 = 0
+    let matched_services: u64 = 0
+    let saw_services_key = false
+
+    let cap_hint = if input.len() > 256 { input.len() >> 2 } else { 256 }
+    let json_items = bjson.PrettyJson.with_capacity(if opts.as_json { cap_hint } else { 0 }, opts.pretty)
+    if opts.as_json && opts.pretty {
+        json_items.indent = 2
+    }
+    let text_out = std.bytes.Bytes.with_capacity(if opts.as_json { 0 } else { cap_hint })
+
+    for d in 0..doc_count {
+        let .Some(raw_root) = doc.doc_root(d) else { continue }
+        let root = resolve_node_ctx(doc, raw_root, mut ctx)?
+        if !(doc.kind(root) is .Map) {
+            continue
+        }
+
+        let (services_val, include_val) = scan_doc_root_keys(doc, input, root, mut ctx, mut slot_memo)?
+
+        if include_val is .Some(inc_id) {
+            let inc_t = resolve_node_ctx(doc, inc_id, mut ctx)?
+            if !doc_is_null(doc, input, true, inc_t) {
+                add_unsupported_feature(mut meta, "include")
+                add_service_warning(mut meta, "top-level 'include' is not resolved statically")
+            }
+        }
+
+        let .Some(sid) = services_val else { continue }
+        saw_services_key = true
+        let smap = resolve_node_ctx(doc, sid, mut ctx)?
+        if doc_is_null(doc, input, true, smap) {
+            continue
+        }
+        if !(doc.kind(smap) is .Map) {
+            add_unsupported_feature(mut meta, "invalid_services")
+            add_service_warning(mut meta, "top-level 'services' is not a mapping")
+            continue
+        }
+
+        if map_has_merge_key(doc, input, smap) {
+            let svc_entries = expand_map_entries_memo(doc, input, true, smap, mut ctx, 0, false)?
+            for se in svc_entries {
+                process_one_service(
+                    doc, input, se.key, se.val_id, opts,
+                    mut ctx, mut slot_memo, mut meta,
+                    mut total_services, mut matched_services,
+                    mut json_items, mut text_out,
+                )?
+            }
+        } else {
+            let pair_cap = doc.pair_count(smap)
+            let svc_map: std.SecureMap<str, yaml.NodeId> = std.SecureMap.with_key_and_capacity(sip_key, pair_cap)
+            let scur = doc.first_child(smap)
+            while scur is .Some(sk_id) {
+                let .Some(sv_id) = doc.next_child(smap, sk_id) else { break }
+                let sname = yaml_key_to_str(doc, input, true, sk_id, mut ctx, 0)?
+                svc_map.insert(move sname, sv_id)
+                scur = doc.next_child(smap, sv_id)
+            }
+            let sn = svc_map.len()
+            let skeys = svc_map.keys_view()
+            let svals = svc_map.values_view()
+            for i in 0..sn {
+                process_one_service(
+                    doc, input, skeys[i], svals[i], opts,
+                    mut ctx, mut slot_memo, mut meta,
+                    mut total_services, mut matched_services,
+                    mut json_items, mut text_out,
+                )?
+            }
+        }
+    }
+
+    if !saw_services_key {
+        add_service_warning(mut meta, "no top-level 'services' mapping found")
+    }
+    if meta.omitted_warnings > 0 {
+        meta.warnings.push("and ${meta.omitted_warnings} more warning(s) omitted")
+    }
+
+    if !opts.as_json {
+        if !meta.complete && !meta.unsupported.is_empty() {
+            text_out.push_str("incomplete: unsupported=")
+            for i in 0..meta.unsupported.len() {
+                if i > 0 { text_out.push_byte(',') }
+                text_out.push_str(meta.unsupported[i])
+            }
+            text_out.push_byte('\n')
+        }
+        for i in 0..meta.warnings.len() {
+            text_out.push_str("warning: ")
+            text_out.push_str(meta.warnings[i])
+            text_out.push_byte('\n')
+        }
+        return text_out
+    }
+
+    let items_bytes = bjson.PrettyJson.into_bytes(move json_items)
+    let w = bjson.PrettyJson.with_capacity(items_bytes.len() + 256, opts.pretty)
+    w.begin_object()
+    j_key_bool(mut w, "ok", true, true)
+    j_key_bool(mut w, "complete", meta.complete, false)
+    j_key_u64(mut w, "documents", doc_count)
+    j_key_u64(mut w, "total_services", total_services)
+    j_key_u64(mut w, "matched_services", matched_services)
+    j_key(mut w, "services", false)
+    if matched_services == 0 {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        w.out.push_bytes(items_bytes.view_of())
+        w.end_array()
+    }
+    j_key_str_list(mut w, "unsupported_features", meta.unsupported)
+    j_key_str_list(mut w, "warnings", meta.warnings)
+    w.end_object()
+    w.newline()
+    bjson.PrettyJson.into_bytes(move w)
+}

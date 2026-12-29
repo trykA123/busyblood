@@ -1,0 +1,1504 @@
+/// YAML 1.2.2 to JSON conversion, path query evaluation, key listing, and strict validation.
+namespace byq
+
+priv const MAX_JSON_DEPTH: u64 = 128
+priv const DEFAULT_ALIAS_BUDGET: u64 = 10_000
+priv const DEFAULT_EXPAND_BUDGET: u64 = 200_000
+priv const DEFAULT_EMIT_BUDGET: u64 = 2_000_000
+priv const SMALL_MAP_INLINE_MAX: u64 = 16
+
+/// Domain error returned by path parsing, query traversal, or JSON conversion.
+@derive(Eq, Show)
+pub struct QueryError {
+    pub msg: str,
+}
+
+/// One step of a dot/bracket query path.
+@derive(Eq)
+pub enum PathSeg {
+    Key { name: str },
+    Index { index: u64 },
+    KeyOrIndex { name: str, index: u64 },
+}
+
+/// Result summary for `byq check`.
+pub struct CheckResult {
+    pub ok: bool,
+    pub strict: bool,
+    pub documents: u64,
+    pub nodes: u64,
+    pub err_kind: str,
+    pub err_line: u64,
+    pub err_col: u64,
+    pub err_offset: u64,
+    pub err_msg: str,
+}
+
+/// Formatting options for `doc_get`.
+@derive(Copy, Eq)
+pub struct GetOptions {
+    pub raw: bool = false,
+    pub pretty: bool = false,
+}
+
+/// Formatting options for `format_keys`.
+@derive(Copy, Eq)
+pub struct KeysFormat {
+    pub as_json: bool = false,
+    pub pretty: bool = false,
+}
+
+/// Formatting options for `doc_all_to_json`.
+@derive(Copy, Eq)
+pub struct DocsOptions {
+    pub ndjson: bool = false,
+    pub pretty: bool = false,
+}
+
+priv struct MapEntry {
+    priv key: str,
+    priv val_id: yaml.NodeId,
+}
+
+priv struct MemoExpanded {
+    priv entries: Vec<MapEntry>,
+    priv alias_cost: u64,
+    priv entry_cost: u64,
+}
+
+priv struct EvalCtx {
+    priv alias_budget: u64,
+    priv expand_budget: u64,
+    priv emit_budget: u64,
+    priv sip_key: std.crypto.SipKey,
+    priv merge_memo: std.SecureMap<u64, MemoExpanded>,
+    priv merge_active: Vec<u32>,
+}
+
+priv fn new_eval_ctx(sip_key: std.crypto.SipKey, node_count: u64) -> EvalCtx {
+    let emit_lim = if node_count * 8 > DEFAULT_EMIT_BUDGET {
+        node_count * 8
+    } else {
+        DEFAULT_EMIT_BUDGET
+    }
+    EvalCtx {
+        alias_budget: DEFAULT_ALIAS_BUDGET,
+        expand_budget: DEFAULT_EXPAND_BUDGET,
+        emit_budget: emit_lim,
+        sip_key: sip_key,
+        merge_memo: std.SecureMap.with_key(sip_key),
+        merge_active: [],
+    }
+}
+
+priv fn charge_alias(mut ctx: EvalCtx, cost: u64) fails { QueryError } {
+    if cost > ctx.alias_budget {
+        fail QueryError { msg: "unresolved alias or alias expansion limit exceeded" }
+    }
+    ctx.alias_budget -= cost
+}
+
+priv fn charge_expand(mut ctx: EvalCtx, cost: u64) fails { QueryError } {
+    if cost > ctx.expand_budget {
+        fail QueryError { msg: "merge expansion entry limit exceeded" }
+    }
+    ctx.expand_budget -= cost
+}
+
+priv fn charge_emit(mut ctx: EvalCtx) fails { QueryError } {
+    if ctx.emit_budget == 0 {
+        fail QueryError { msg: "output node expansion limit exceeded" }
+    }
+    ctx.emit_budget -= 1
+}
+
+@inline(always)
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+@inline(always)
+priv fn bytes_eq_str(a: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    std.bytes.eq(a, sb)
+}
+
+/// Parse a dot/bracket path such as `.services.web.ports.0`, `services.web.ports[0]`, or `.a["b.c"]`.
+pub fn parse_path(path: str) -> Vec<PathSeg> fails { QueryError } {
+    let segs: Vec<PathSeg> = []
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed == "." {
+        return segs
+    }
+
+    let b: [u8] = trimmed
+    let n = b.len()
+    let i: u64 = 0
+    if b[0] == '.' {
+        i = 1
+    }
+
+    while i < n {
+        if b[i] == '.' {
+            fail QueryError { msg: "empty path segment in '$path'" }
+        }
+        if b[i] == '[' {
+            i += 1
+            if i >= n {
+                fail QueryError { msg: "unclosed '[' in path '$path'" }
+            }
+            if b[i] == '"' || b[i] == '\'' {
+                let quote = b[i]
+                i += 1
+                let key_buf = std.bytes.Bytes.new()
+                let closed = false
+                while i < n {
+                    let c = b[i]
+                    if c == '\\' && i + 1 < n {
+                        i += 1
+                        key_buf.push_byte(b[i])
+                        i += 1
+                        continue
+                    }
+                    if c == quote {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    key_buf.push_byte(c)
+                    i += 1
+                }
+                if !closed || i >= n || b[i] != ']' {
+                    fail QueryError { msg: "unclosed quoted bracket segment in path '$path'" }
+                }
+                i += 1
+                let key_str = key_buf.into_str_lossy()
+                segs.push(.Key { name: move key_str })
+            } else {
+                let start = i
+                while i < n && b[i] != ']' {
+                    i += 1
+                }
+                if i >= n {
+                    fail QueryError { msg: "unclosed '[' in path '$path'" }
+                }
+                if i == start {
+                    fail QueryError { msg: "empty '[]' index in path '$path'" }
+                }
+                let raw_idx = std.text.from_utf8_lossy(b[start..i])
+                let idx = try {
+                    std.num.parse_u64(raw_idx)?
+                } catch {
+                    std.Malformed { .. } => fail QueryError { msg: "invalid array index '$raw_idx' in path '$path'" },
+                    std.Overflow { .. } => fail QueryError { msg: "array index out of range '$raw_idx' in path '$path'" },
+                }
+                i += 1
+                segs.push(.Index { index: idx })
+            }
+            if i < n && b[i] == '.' {
+                i += 1
+                if i >= n {
+                    fail QueryError { msg: "trailing '.' in path '$path'" }
+                }
+            }
+            continue
+        }
+
+        let start = i
+        while i < n && b[i] != '.' && b[i] != '[' {
+            if b[i] == ']' {
+                fail QueryError { msg: "unexpected ']' in path '$path'" }
+            }
+            i += 1
+        }
+        let seg_str = std.text.from_utf8_lossy(b[start..i])
+        let as_idx: Option<u64> = try {
+            .Some(std.num.parse_u64(seg_str)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        match as_idx {
+            .Some(idx) => segs.push(.KeyOrIndex { name: move seg_str, index: idx }),
+            .None => segs.push(.Key { name: move seg_str }),
+        }
+        if i < n && b[i] == '.' {
+            i += 1
+            if i >= n {
+                fail QueryError { msg: "trailing '.' in path '$path'" }
+            }
+        }
+    }
+    segs
+}
+
+/// Resolve an alias node (if any) within the remaining expansion budget.
+pub fn resolve_node(doc: yaml.Doc, id: yaml.NodeId, mut budget: u64) -> yaml.NodeId fails { QueryError } {
+    if doc.kind(id) is .Alias {
+        let .Some(target) = doc.resolve_with_budget(id, mut budget) else {
+            fail QueryError { msg: "unresolved alias or alias expansion limit exceeded" }
+        }
+        target
+    } else {
+        id
+    }
+}
+
+priv fn resolve_node_ctx(doc: yaml.Doc, id: yaml.NodeId, mut ctx: EvalCtx) -> yaml.NodeId fails { QueryError } {
+    if doc.kind(id) is .Alias {
+        let .Some(target) = doc.resolve_with_budget(id, mut ctx.alias_budget) else {
+            fail QueryError { msg: "unresolved alias or alias expansion limit exceeded" }
+        }
+        target
+    } else {
+        id
+    }
+}
+
+priv fn doc_bytes(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> [u8] from { doc, src } {
+    if use_src { doc.as_bytes_with(src, id) } else { doc.as_bytes(id) }
+}
+
+priv fn doc_tag(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> Option<[u8]> from { doc, src } {
+    if use_src { doc.tag_with(src, id) } else { doc.tag(id) }
+}
+
+priv fn doc_is_null(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> bool {
+    if use_src { doc.is_null_with(src, id) } else { doc.is_null(id) }
+}
+
+priv fn doc_as_bool(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> Option<bool> {
+    if use_src { doc.as_bool_with(src, id) } else { doc.as_bool(id) }
+}
+
+priv fn doc_as_i64(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> Option<i64> {
+    if use_src { doc.as_i64_with(src, id) } else { doc.as_i64(id) }
+}
+
+priv fn doc_as_u64(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> Option<u64> {
+    if use_src { doc.as_u64_with(src, id) } else { doc.as_u64(id) }
+}
+
+priv fn doc_as_f64(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> Option<f64> {
+    if use_src { doc.as_f64_with(src, id) } else { doc.as_f64(id) }
+}
+
+/// Fast check: returns true when a plain scalar's first byte cannot start a YAML 1.2.2 Core Schema
+/// null, bool, int, or float token (so it is guaranteed to be a plain string when untagged).
+priv fn plain_first_byte_is_always_str(b0: u8) -> bool {
+    if b0 >= '0' && b0 <= '9' { return false }
+    match b0 {
+        '~' | 'n' | 'N' | 't' | 'T' | 'f' | 'F' | '+' | '-' | '.' => false,
+        _ => true,
+    }
+}
+
+/// Returns true if a non-alias scalar node is guaranteed to stringify directly as its raw bytes
+/// (i.e. it is a plain or quoted string scalar, not null/bool/int/float).
+priv fn scalar_key_is_raw_str(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> bool {
+    if !(doc.kind(id) is .Scalar) {
+        return false
+    }
+    let has_tag = doc_tag(doc, src, use_src, id).is_some()
+    if !has_tag {
+        if !(doc.scalar_style(id) is .Plain) {
+            return true
+        }
+        let bs = doc_bytes(doc, src, use_src, id)
+        if bs.len() > 0 && plain_first_byte_is_always_str(bs[0]) {
+            return true
+        }
+    }
+    if doc_is_null(doc, src, use_src, id) { return false }
+    if doc_as_bool(doc, src, use_src, id).is_some() { return false }
+    if doc_as_i64(doc, src, use_src, id).is_some() { return false }
+    if doc_as_u64(doc, src, use_src, id).is_some() { return false }
+    true
+}
+
+/// Convert a YAML mapping key node into a JSON object key string.
+priv fn yaml_key_to_str(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    key_id: yaml.NodeId,
+    mut ctx: EvalCtx,
+    depth: u64,
+) -> str fails { QueryError } {
+    if depth > MAX_JSON_DEPTH {
+        fail QueryError { msg: "maximum nesting depth exceeded while converting key" }
+    }
+    let target = resolve_node_ctx(doc, key_id, mut ctx)?
+    match doc.kind(target) {
+        .Scalar => {
+            let has_tag = doc_tag(doc, src, use_src, target).is_some()
+            let bs = doc_bytes(doc, src, use_src, target)
+            if !has_tag {
+                if !(doc.scalar_style(target) is .Plain) {
+                    return std.text.from_utf8_lossy(bs)
+                }
+                if bs.len() > 0 && plain_first_byte_is_always_str(bs[0]) {
+                    return std.text.from_utf8_lossy(bs)
+                }
+            }
+            if doc_is_null(doc, src, use_src, target) {
+                return "null"
+            }
+            if doc_as_bool(doc, src, use_src, target) is .Some(bv) {
+                return if bv { "true" } else { "false" }
+            }
+            if doc_as_i64(doc, src, use_src, target) is .Some(iv) {
+                let b = std.bytes.Bytes.with_capacity(24)
+                b.push_i64(iv)
+                return b.into_str_lossy()
+            }
+            if doc_as_u64(doc, src, use_src, target) is .Some(uv) {
+                let b = std.bytes.Bytes.with_capacity(24)
+                b.push_u64(uv)
+                return b.into_str_lossy()
+            }
+            std.text.from_utf8_lossy(bs)
+        },
+        .Map | .Seq | .Doc => {
+            let w = bjson.PrettyJson.new(false)
+            write_node_json_core(doc, src, use_src, target, mut w, mut ctx, depth + 1)?
+            bjson.PrettyJson.into_str(move w)
+        },
+        .Alias => fail QueryError { msg: "unresolved alias key" },
+    }
+}
+
+/// Zero-alloc comparison of a YAML key node against target string `want`.
+priv fn yaml_key_matches(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    key_id: yaml.NodeId,
+    want: str,
+    mut ctx: EvalCtx,
+    depth: u64,
+) -> bool fails { QueryError } {
+    if depth > MAX_JSON_DEPTH {
+        fail QueryError { msg: "maximum nesting depth exceeded while converting key" }
+    }
+    let target = resolve_node_ctx(doc, key_id, mut ctx)?
+    match doc.kind(target) {
+        .Scalar => {
+            let has_tag = doc_tag(doc, src, use_src, target).is_some()
+            let bs = doc_bytes(doc, src, use_src, target)
+            if !has_tag {
+                if !(doc.scalar_style(target) is .Plain) {
+                    return bytes_eq_str(bs, want)
+                }
+                if bs.len() > 0 && plain_first_byte_is_always_str(bs[0]) {
+                    return bytes_eq_str(bs, want)
+                }
+            }
+            if doc_is_null(doc, src, use_src, target) {
+                return want == "null"
+            }
+            if doc_as_bool(doc, src, use_src, target) is .Some(bv) {
+                return if bv { want == "true" } else { want == "false" }
+            }
+            if doc_as_i64(doc, src, use_src, target) is .Some(iv) {
+                let b = std.bytes.Bytes.with_capacity(24)
+                b.push_i64(iv)
+                return bytes_eq_str(b.view_of(), want)
+            }
+            if doc_as_u64(doc, src, use_src, target) is .Some(uv) {
+                let b = std.bytes.Bytes.with_capacity(24)
+                b.push_u64(uv)
+                return bytes_eq_str(b.view_of(), want)
+            }
+            bytes_eq_str(bs, want)
+        },
+        .Map | .Seq | .Doc => {
+            let ks = yaml_key_to_str(doc, src, use_src, target, mut ctx, depth)?
+            ks == want
+        },
+        .Alias => fail QueryError { msg: "unresolved alias key" },
+    }
+}
+
+/// Returns true when a mapping key node is an unquoted plain `<<` merge key (or explicitly tagged `!!merge`).
+priv fn is_merge_key(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    key_id: yaml.NodeId,
+    mut ctx: EvalCtx,
+) -> bool fails { QueryError } {
+    let target = resolve_node_ctx(doc, key_id, mut ctx)?
+    if !(doc.kind(target) is .Scalar) {
+        return false
+    }
+    if doc_tag(doc, src, use_src, target) is .Some(tag_bytes) {
+        return bytes_eq_str(tag_bytes, "!!merge") || bytes_eq_str(tag_bytes, "tag:yaml.org,2002:merge")
+    }
+    if !(doc.scalar_style(target) is .Plain) {
+        return false
+    }
+    let bs = doc_bytes(doc, src, use_src, target)
+    bs.len() == 2 && bs[0] == '<' && bs[1] == '<'
+}
+
+/// Quick non-allocating check whether a key node might be a merge key (without resolving aliases).
+priv fn may_be_merge_key(doc: yaml.Doc, src: [u8], use_src: bool, key_id: yaml.NodeId) -> bool {
+    match doc.kind(key_id) {
+        .Alias => true,
+        .Scalar => {
+            if doc_tag(doc, src, use_src, key_id) is .Some(tag_bytes) {
+                return bytes_eq_str(tag_bytes, "!!merge") || bytes_eq_str(tag_bytes, "tag:yaml.org,2002:merge")
+            }
+            if !(doc.scalar_style(key_id) is .Plain) {
+                return false
+            }
+            let bs = doc_bytes(doc, src, use_src, key_id)
+            bs.len() == 2 && bs[0] == '<' && bs[1] == '<'
+        },
+        _ => false,
+    }
+}
+
+/// If `(k_id, v_id)` is a YAML merge entry (`<<: *map` or `<<: [*a, *b]`), returns the resolved
+/// target mapping node IDs in merge precedence order; otherwise returns `.None`.
+priv fn resolve_merge_sources(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    k_id: yaml.NodeId,
+    v_id: yaml.NodeId,
+    mut ctx: EvalCtx,
+) -> Option<Vec<yaml.NodeId>> fails { QueryError } {
+    if !is_merge_key(doc, src, use_src, k_id, mut ctx)? {
+        return .None
+    }
+    let val_target = resolve_node_ctx(doc, v_id, mut ctx)?
+    match doc.kind(val_target) {
+        .Map => {
+            let sources: Vec<yaml.NodeId> = [val_target]
+            .Some(move sources)
+        },
+        .Seq => {
+            let sources: Vec<yaml.NodeId> = []
+            let cur = doc.first_child(val_target)
+            while cur is .Some(item) {
+                let item_target = resolve_node_ctx(doc, item, mut ctx)?
+                if !(doc.kind(item_target) is .Map) {
+                    return .None
+                }
+                sources.push(item_target)
+                cur = doc.next_child(val_target, item)
+            }
+            .Some(move sources)
+        },
+        _ => .None,
+    }
+}
+
+priv enum RawSlot {
+    ExplicitIdx { idx: u64 },
+    Merge { sources: Vec<yaml.NodeId> },
+}
+
+priv fn is_merge_active(active: Vec<u32>, map_idx: u32) -> bool {
+    for i in 0..active.len() {
+        if active[i] == map_idx {
+            return true
+        }
+    }
+    false
+}
+
+/// Expand a YAML mapping into deduplicated `(key, value)` entries, recursively expanding `<<` merge keys
+/// with memoization and strict alias + entry budgets.
+priv fn expand_map_entries_memo(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    map_id: yaml.NodeId,
+    mut ctx: EvalCtx,
+    depth: u64,
+    cache_result: bool,
+) -> Vec<MapEntry> fails { QueryError } {
+    if depth > MAX_JSON_DEPTH {
+        fail QueryError { msg: "maximum nesting depth exceeded (cyclic merge or deeply nested document)" }
+    }
+    if is_merge_active(ctx.merge_active, map_id.idx) {
+        fail QueryError { msg: "maximum nesting depth exceeded (cyclic merge or deeply nested document)" }
+    }
+
+    let memo_key = map_id.idx.to_u64()
+    if ctx.merge_memo.get_view(memo_key) is .Some(cached) {
+        charge_alias(mut ctx, cached.alias_cost)?
+        charge_expand(mut ctx, cached.entry_cost)?
+        let out: Vec<MapEntry> = Vec.with_capacity(cached.entries.len())
+        for i in 0..cached.entries.len() {
+            out.push(MapEntry {
+                key: cached.entries[i].key.clone(),
+                val_id: cached.entries[i].val_id,
+            })
+        }
+        return out
+    }
+
+    let alias_before = ctx.alias_budget
+    let expand_before = ctx.expand_budget
+    ctx.merge_active.push(map_id.idx)
+
+    let pair_cap = doc.pair_count(map_id)
+    let explicit: std.SecureMap<str, yaml.NodeId> = std.SecureMap.with_key_and_capacity(ctx.sip_key, pair_cap)
+    let raw_slots: Vec<RawSlot> = Vec.with_capacity(pair_cap)
+    let has_merge = false
+
+    let cur = doc.first_child(map_id)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(map_id, k_id) else {
+            break
+        }
+        let merged_opt: Option<Vec<yaml.NodeId>> = if may_be_merge_key(doc, src, use_src, k_id) {
+            resolve_merge_sources(doc, src, use_src, k_id, v_id, mut ctx)?
+        } else {
+            .None
+        }
+        match merged_opt {
+            .Some(sources) => {
+                has_merge = true
+                raw_slots.push(.Merge { sources: move sources })
+            },
+            .None => {
+                let ks = yaml_key_to_str(doc, src, use_src, k_id, mut ctx, depth + 1)?
+                let prev_len = explicit.len()
+                let idx = explicit.put(move ks, v_id)
+                if idx == prev_len {
+                    raw_slots.push(.ExplicitIdx { idx: idx })
+                }
+            },
+        }
+        cur = doc.next_child(map_id, v_id)
+    }
+
+    let entries: Vec<MapEntry> = Vec.with_capacity(explicit.len())
+    if !has_merge {
+        let keys = explicit.keys_view()
+        let vals = explicit.values_view()
+        for i in 0..keys.len() {
+            charge_expand(mut ctx, 1)?
+            entries.push(MapEntry { key: keys[i].clone(), val_id: vals[i] })
+        }
+    } else {
+        let merged_seen: std.SecureMap<str, u8> = std.SecureMap.with_key(ctx.sip_key)
+        let exp_keys = explicit.keys_view()
+        let exp_vals = explicit.values_view()
+        for slot in raw_slots {
+            match slot {
+                .ExplicitIdx { idx } => {
+                    charge_expand(mut ctx, 1)?
+                    entries.push(MapEntry { key: exp_keys[idx].clone(), val_id: exp_vals[idx] })
+                },
+                .Merge { sources } => {
+                    for src_map in sources {
+                        let merged = expand_map_entries_memo(doc, src, use_src, src_map, mut ctx, depth + 1, true)?
+                        for me in merged {
+                            if !explicit.contains_str(me.key) && !merged_seen.contains_str(me.key) {
+                                charge_expand(mut ctx, 1)?
+                                merged_seen.insert(me.key.clone(), 1u8)
+                                entries.push(MapEntry { key: me.key.clone(), val_id: me.val_id })
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    let _ = ctx.merge_active.pop() ?? 0u32
+
+    if cache_result {
+        let alias_used = alias_before - ctx.alias_budget
+        let expand_used = expand_before - ctx.expand_budget
+        let saved: Vec<MapEntry> = Vec.with_capacity(entries.len())
+        for i in 0..entries.len() {
+            saved.push(MapEntry {
+                key: entries[i].key.clone(),
+                val_id: entries[i].val_id,
+            })
+        }
+        ctx.merge_memo.insert(memo_key, MemoExpanded {
+            entries: move saved,
+            alias_cost: alias_used,
+            entry_cost: expand_used,
+        })
+    }
+
+    entries
+}
+
+/// Write a scalar node to `out` in JSON format.
+priv fn write_scalar_json(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    target: yaml.NodeId,
+    mut out: std.bytes.Bytes,
+) {
+    let has_tag = doc_tag(doc, src, use_src, target).is_some()
+    let bs = doc_bytes(doc, src, use_src, target)
+    if !has_tag {
+        if !(doc.scalar_style(target) is .Plain) {
+            std.json.push_str_bytes(mut out, bs)
+            return
+        }
+        if bs.len() == 0 {
+            out.push_str("null")
+            return
+        }
+        let b0 = bs[0]
+        if plain_first_byte_is_always_str(b0) {
+            std.json.push_str_bytes(mut out, bs)
+            return
+        }
+        match b0 {
+            '~' | 'n' | 'N' => {
+                if doc_is_null(doc, src, use_src, target) {
+                    out.push_str("null")
+                } else {
+                    std.json.push_str_bytes(mut out, bs)
+                }
+                return
+            },
+            't' | 'T' | 'f' | 'F' => {
+                if doc_as_bool(doc, src, use_src, target) is .Some(bv) {
+                    if bv { out.push_str("true") } else { out.push_str("false") }
+                } else {
+                    std.json.push_str_bytes(mut out, bs)
+                }
+                return
+            },
+            _ => {},
+        }
+    }
+
+    if doc_is_null(doc, src, use_src, target) {
+        out.push_str("null")
+    } else if doc_as_bool(doc, src, use_src, target) is .Some(bv) {
+        if bv { out.push_str("true") } else { out.push_str("false") }
+    } else if doc_as_i64(doc, src, use_src, target) is .Some(iv) {
+        out.push_i64(iv)
+    } else if doc_as_u64(doc, src, use_src, target) is .Some(uv) {
+        out.push_u64(uv)
+    } else if doc_as_f64(doc, src, use_src, target) is .Some(fv) {
+        if std.f64.is_finite(fv) {
+            let scratch: [u8; 24] = [0u8; 24]
+            let at: u64 = 0
+            std.json.put_f64(mut scratch, mut at, fv)
+            out.push_bytes(scratch[0..at])
+        } else {
+            out.push_str("null")
+        }
+    } else {
+        std.json.push_str_bytes(mut out, bs)
+    }
+}
+
+/// Fast-path check for small non-merge mappings with all distinct string scalar keys (0 heap allocs).
+priv fn try_write_small_non_merge_map(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    map_id: yaml.NodeId,
+    mut w: bjson.PrettyJson,
+    mut ctx: EvalCtx,
+    depth: u64,
+) -> bool fails { QueryError } {
+    let key_ids: [u32; 16] = [0u32; 16]
+    let val_ids: [u32; 16] = [0u32; 16]
+    let count: u64 = 0
+
+    let cur = doc.first_child(map_id)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(map_id, k_id) else {
+            break
+        }
+        if count >= SMALL_MAP_INLINE_MAX {
+            return false
+        }
+        if may_be_merge_key(doc, src, use_src, k_id) {
+            return false
+        }
+        if !scalar_key_is_raw_str(doc, src, use_src, k_id) {
+            return false
+        }
+        let kb = doc_bytes(doc, src, use_src, k_id)
+        let j: u64 = 0
+        while j < count {
+            let prev_b = doc_bytes(doc, src, use_src, yaml.NodeId { idx: key_ids[j] })
+            if bytes_eq(kb, prev_b) {
+                return false
+            }
+            j += 1
+        }
+        key_ids[count] = k_id.idx
+        val_ids[count] = v_id.idx
+        count += 1
+        cur = doc.next_child(map_id, v_id)
+    }
+
+    if count == 0 {
+        w.empty_object()
+        return true
+    }
+
+    w.begin_object()
+    let i: u64 = 0
+    while i < count {
+        let kb = doc_bytes(doc, src, use_src, yaml.NodeId { idx: key_ids[i] })
+        w.key_bytes(kb, i == 0)
+        write_node_json_core(
+            doc,
+            src,
+            use_src,
+            yaml.NodeId { idx: val_ids[i] },
+            mut w,
+            mut ctx,
+            depth + 1,
+        )?
+        i += 1
+    }
+    w.end_object()
+    true
+}
+
+/// Ensure `map_id` is expanded and cached in `ctx.merge_memo` without cloning its entries.
+priv fn ensure_merge_memo(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    map_id: yaml.NodeId,
+    mut ctx: EvalCtx,
+    depth: u64,
+) fails { QueryError } {
+    let memo_key = map_id.idx.to_u64()
+    if ctx.merge_memo.contains(memo_key) {
+        return
+    }
+    let _ = expand_map_entries_memo(doc, src, use_src, map_id, mut ctx, depth, true)?
+}
+
+/// Write a YAML mapping node directly to `w` (zero-alloc for small non-merge maps,
+/// 1-SecureMap for large non-merge maps, direct memoized streaming for merge maps).
+priv fn write_map_json_core(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    map_id: yaml.NodeId,
+    mut w: bjson.PrettyJson,
+    mut ctx: EvalCtx,
+    depth: u64,
+) fails { QueryError } {
+    if doc.first_child(map_id).is_none() {
+        w.empty_object()
+        return
+    }
+
+    // Fast path 1: small non-merge mapping with distinct string scalar keys -> ZERO heap allocations!
+    if try_write_small_non_merge_map(doc, src, use_src, map_id, mut w, mut ctx, depth)? {
+        return
+    }
+
+    // Check quickly if any child key might be a merge key.
+    let any_merge = false
+    let scan = doc.first_child(map_id)
+    while scan is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(map_id, k_id) else {
+            break
+        }
+        if may_be_merge_key(doc, src, use_src, k_id) {
+            any_merge = true
+            break
+        }
+        scan = doc.next_child(map_id, v_id)
+    }
+
+    // Fast path 2: larger non-merge mapping (or non-merge with duplicates/typed keys) -> 1 SecureMap!
+    if !any_merge {
+        let pair_cap = doc.pair_count(map_id)
+        let seen: std.SecureMap<str, yaml.NodeId> = std.SecureMap.with_key_and_capacity(ctx.sip_key, pair_cap)
+        let cur = doc.first_child(map_id)
+        while cur is .Some(k_id) {
+            let .Some(v_id) = doc.next_child(map_id, k_id) else {
+                break
+            }
+            let ks = yaml_key_to_str(doc, src, use_src, k_id, mut ctx, depth + 1)?
+            seen.insert(move ks, v_id)
+            cur = doc.next_child(map_id, v_id)
+        }
+        let n = seen.len()
+        if n == 0 {
+            w.empty_object()
+            return
+        }
+        let keys = seen.keys_view()
+        let vals = seen.values_view()
+        w.begin_object()
+        for i in 0..n {
+            w.key(keys[i], i == 0)
+            write_node_json_core(doc, src, use_src, vals[i], mut w, mut ctx, depth + 1)?
+        }
+        w.end_object()
+        return
+    }
+
+    // Merge path: stream directly from explicit SecureMap + memoized merge targets without cloning entries.
+    if depth > MAX_JSON_DEPTH {
+        fail QueryError { msg: "maximum nesting depth exceeded (cyclic merge or deeply nested document)" }
+    }
+    if is_merge_active(ctx.merge_active, map_id.idx) {
+        fail QueryError { msg: "maximum nesting depth exceeded (cyclic merge or deeply nested document)" }
+    }
+    ctx.merge_active.push(map_id.idx)
+
+    let pair_cap = doc.pair_count(map_id)
+    let explicit: std.SecureMap<str, yaml.NodeId> = std.SecureMap.with_key_and_capacity(ctx.sip_key, pair_cap)
+    let raw_slots: Vec<RawSlot> = Vec.with_capacity(pair_cap)
+
+    let mcur = doc.first_child(map_id)
+    while mcur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(map_id, k_id) else {
+            break
+        }
+        let merged_opt: Option<Vec<yaml.NodeId>> = if may_be_merge_key(doc, src, use_src, k_id) {
+            resolve_merge_sources(doc, src, use_src, k_id, v_id, mut ctx)?
+        } else {
+            .None
+        }
+        match merged_opt {
+            .Some(sources) => {
+                raw_slots.push(.Merge { sources: move sources })
+            },
+            .None => {
+                let ks = yaml_key_to_str(doc, src, use_src, k_id, mut ctx, depth + 1)?
+                let prev_len = explicit.len()
+                let idx = explicit.put(move ks, v_id)
+                if idx == prev_len {
+                    raw_slots.push(.ExplicitIdx { idx: idx })
+                }
+            },
+        }
+        mcur = doc.next_child(map_id, v_id)
+    }
+
+    let merged_seen: std.SecureMap<str, u8> = std.SecureMap.with_key(ctx.sip_key)
+    let emitted_count: u64 = 0
+
+    for slot in raw_slots {
+        match slot {
+            .ExplicitIdx { idx } => {
+                charge_expand(mut ctx, 1)?
+                if emitted_count == 0 {
+                    w.begin_object()
+                }
+                let ek = explicit.keys_view()[idx]
+                let ev = explicit.values_view()[idx]
+                w.key(ek, emitted_count == 0)
+                emitted_count += 1
+                write_node_json_core(doc, src, use_src, ev, mut w, mut ctx, depth + 1)?
+            },
+            .Merge { sources } => {
+                for src_map in sources {
+                    let src_key = src_map.idx.to_u64()
+                    let already_cached = ctx.merge_memo.contains(src_key)
+                    if !already_cached {
+                        ensure_merge_memo(doc, src, use_src, src_map, mut ctx, depth + 1)?
+                    }
+                    let (a_cost, e_cost, entry_len): (u64, u64, u64) = match ctx.merge_memo.get_view(src_key) {
+                        .Some(c) => (c.alias_cost, c.entry_cost, c.entries.len()),
+                        .None => (0, 0, 0),
+                    }
+                    if already_cached {
+                        charge_alias(mut ctx, a_cost)?
+                        charge_expand(mut ctx, e_cost)?
+                    }
+                    for ei in 0..entry_len {
+                        let emit_val: Option<yaml.NodeId> = match ctx.merge_memo.get_view(src_key) {
+                            .Some(c) => {
+                                let me = c.entries[ei]
+                                if !explicit.contains_str(me.key) && !merged_seen.contains_str(me.key) {
+                                    merged_seen.insert(me.key.clone(), 1u8)
+                                    if emitted_count == 0 {
+                                        w.begin_object()
+                                    }
+                                    w.key(me.key, emitted_count == 0)
+                                    emitted_count += 1
+                                    .Some(me.val_id)
+                                } else {
+                                    .None
+                                }
+                            },
+                            .None => .None,
+                        }
+                        if emit_val is .Some(vid) {
+                            charge_expand(mut ctx, 1)?
+                            write_node_json_core(doc, src, use_src, vid, mut w, mut ctx, depth + 1)?
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    let _ = ctx.merge_active.pop() ?? 0u32
+
+    if emitted_count == 0 {
+        w.empty_object()
+    } else {
+        w.end_object()
+    }
+}
+
+/// Write a YAML node directly to `w` in compact or 2-space pretty JSON.
+priv fn write_node_json_core(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    id: yaml.NodeId,
+    mut w: bjson.PrettyJson,
+    mut ctx: EvalCtx,
+    depth: u64,
+) fails { QueryError } {
+    if depth > MAX_JSON_DEPTH {
+        fail QueryError { msg: "maximum nesting depth exceeded (cyclic alias or deeply nested document)" }
+    }
+    charge_emit(mut ctx)?
+    let target = resolve_node_ctx(doc, id, mut ctx)?
+    match doc.kind(target) {
+        .Doc => {
+            if doc.first_child(target) is .Some(root) {
+                write_node_json_core(doc, src, use_src, root, mut w, mut ctx, depth + 1)?
+            } else {
+                w.null_val()
+            }
+        },
+        .Seq => {
+            let first = doc.first_child(target)
+            if first.is_none() {
+                w.empty_array()
+                return
+            }
+            w.begin_array()
+            let cur = first
+            let idx: u64 = 0
+            while cur is .Some(item) {
+                w.sep(idx == 0)
+                write_node_json_core(doc, src, use_src, item, mut w, mut ctx, depth + 1)?
+                idx += 1
+                cur = doc.next_child(target, item)
+            }
+            w.end_array()
+        },
+        .Map => {
+            write_map_json_core(doc, src, use_src, target, mut w, mut ctx, depth)?
+        },
+        .Scalar => {
+            write_scalar_json(doc, src, use_src, target, mut w.out)
+        },
+        .Alias => fail QueryError { msg: "unresolved alias" },
+    }
+}
+
+/// Convert a single YAML node to compact or pretty JSON with caller-provided SipHash key.
+priv fn node_to_json_with_key(doc: yaml.Doc, id: yaml.NodeId, pretty: bool, sip_key: std.crypto.SipKey) -> str fails { QueryError } {
+    let empty: [u8] = []
+    let ctx = new_eval_ctx(sip_key, doc.node_count())
+    let w = bjson.PrettyJson.new(pretty)
+    write_node_json_core(doc, empty, false, id, mut w, mut ctx, 0)?
+    bjson.PrettyJson.into_str(move w)
+}
+
+/// Convert the first YAML document in `input` to JSON bytes (with trailing newline when `trailing_nl` is true).
+priv fn doc_first_to_json_bytes_with_key(
+    input: [u8],
+    pretty: bool,
+    trailing_nl: bool,
+    sip_key: std.crypto.SipKey,
+) -> std.bytes.Bytes fails { yaml.Error, QueryError } {
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
+    let .Some(root) = doc.root_id() else {
+        let out = std.bytes.Bytes.with_capacity(8)
+        out.push_str("null")
+        if trailing_nl { out.push_byte('\n') }
+        return out
+    }
+    let cap_hint = if pretty { input.len() + 64 } else { (input.len() >> 1) + 64 }
+    let w = bjson.PrettyJson.with_capacity(cap_hint, pretty)
+    let ctx = new_eval_ctx(sip_key, doc.node_count())
+    write_node_json_core(doc, input, true, root, mut w, mut ctx, 0)?
+    if trailing_nl {
+        w.newline()
+    }
+    bjson.PrettyJson.into_bytes(move w)
+}
+
+/// Direct single-key lookup on a YAML mapping without expanding unrelated entries.
+priv fn map_lookup_key_direct(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    map_id: yaml.NodeId,
+    key: str,
+    mut ctx: EvalCtx,
+    depth: u64,
+) -> Option<yaml.NodeId> fails { QueryError } {
+    if depth > MAX_JSON_DEPTH {
+        fail QueryError { msg: "maximum nesting depth exceeded (cyclic merge or deeply nested document)" }
+    }
+    if is_merge_active(ctx.merge_active, map_id.idx) {
+        fail QueryError { msg: "maximum nesting depth exceeded (cyclic merge or deeply nested document)" }
+    }
+    charge_expand(mut ctx, 1)?
+
+    let last_explicit: Option<yaml.NodeId> = .None
+    let has_merge = false
+
+    // Pass 1: check explicit host keys (last duplicate wins; host always beats merge).
+    let cur = doc.first_child(map_id)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(map_id, k_id) else {
+            break
+        }
+        let is_real_merge = false
+        if may_be_merge_key(doc, src, use_src, k_id) {
+            if resolve_merge_sources(doc, src, use_src, k_id, v_id, mut ctx)?.is_some() {
+                has_merge = true
+                is_real_merge = true
+            }
+        }
+        if !is_real_merge {
+            if yaml_key_matches(doc, src, use_src, k_id, key, mut ctx, depth + 1)? {
+                last_explicit = .Some(v_id)
+            }
+        }
+        cur = doc.next_child(map_id, v_id)
+    }
+
+    if last_explicit.is_some() {
+        return last_explicit
+    }
+    if !has_merge {
+        return .None
+    }
+
+    // Pass 2: scan merge sources in precedence order (first hit wins).
+    ctx.merge_active.push(map_id.idx)
+    let found: Option<yaml.NodeId> = .None
+    let mcur = doc.first_child(map_id)
+    while mcur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(map_id, k_id) else {
+            break
+        }
+        if may_be_merge_key(doc, src, use_src, k_id) {
+            if resolve_merge_sources(doc, src, use_src, k_id, v_id, mut ctx)? is .Some(sources) {
+                for src_map in sources {
+                    if map_lookup_key_direct(doc, src, use_src, src_map, key, mut ctx, depth + 1)? is .Some(hit) {
+                        found = .Some(hit)
+                        break
+                    }
+                }
+                if found.is_some() {
+                    break
+                }
+            }
+        }
+        mcur = doc.next_child(map_id, v_id)
+    }
+    let _ = ctx.merge_active.pop() ?? 0u32
+    found
+}
+
+priv fn eval_path_with(
+    doc: yaml.Doc,
+    src: [u8],
+    use_src: bool,
+    root: yaml.NodeId,
+    segs: Vec<PathSeg>,
+    mut ctx: EvalCtx,
+) -> yaml.NodeId fails { QueryError } {
+    let cur = resolve_node_ctx(doc, root, mut ctx)?
+    for seg in segs {
+        cur = resolve_node_ctx(doc, cur, mut ctx)?
+        match seg {
+            .Key { name } => {
+                if !(doc.kind(cur) is .Map) {
+                    fail QueryError { msg: "cannot access key '$name' on non-mapping node" }
+                }
+                let .Some(next) = map_lookup_key_direct(doc, src, use_src, cur, name, mut ctx, 0)? else {
+                    fail QueryError { msg: "key not found: '$name'" }
+                }
+                cur = resolve_node_ctx(doc, next, mut ctx)?
+            },
+            .Index { index } => {
+                if !(doc.kind(cur) is .Seq) {
+                    fail QueryError { msg: "cannot index [$index] on non-sequence node" }
+                }
+                let .Some(next) = doc.at(cur, index) else {
+                    fail QueryError { msg: "sequence index out of bounds: [$index]" }
+                }
+                cur = resolve_node_ctx(doc, next, mut ctx)?
+            },
+            .KeyOrIndex { name, index } => {
+                match doc.kind(cur) {
+                    .Seq => {
+                        let .Some(next) = doc.at(cur, index) else {
+                            fail QueryError { msg: "sequence index out of bounds: $index" }
+                        }
+                        cur = resolve_node_ctx(doc, next, mut ctx)?
+                    },
+                    .Map => {
+                        let .Some(next) = map_lookup_key_direct(doc, src, use_src, cur, name, mut ctx, 0)? else {
+                            fail QueryError { msg: "key not found: '$name'" }
+                        }
+                        cur = resolve_node_ctx(doc, next, mut ctx)?
+                    },
+                    _ => fail QueryError { msg: "cannot access '$name' on scalar node" },
+                }
+            },
+        }
+    }
+    resolve_node_ctx(doc, cur, mut ctx)?
+}
+
+/// Traverse `segs` from `root`, following aliases at every step, with caller-provided SipHash key.
+priv fn eval_path_with_key(doc: yaml.Doc, root: yaml.NodeId, segs: Vec<PathSeg>, sip_key: std.crypto.SipKey) -> yaml.NodeId fails { QueryError } {
+    let empty: [u8] = []
+    let ctx = new_eval_ctx(sip_key, doc.node_count())
+    eval_path_with(doc, empty, false, root, segs, mut ctx)?
+}
+
+/// Returns true if a scalar node resolves as a Core Schema string (not null, bool, int, or float).
+priv fn scalar_is_string_with(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> bool {
+    if !(doc.kind(id) is .Scalar) {
+        return false
+    }
+    if doc_is_null(doc, src, use_src, id) { return false }
+    if doc_as_bool(doc, src, use_src, id).is_some() { return false }
+    if doc_as_i64(doc, src, use_src, id).is_some() { return false }
+    if doc_as_u64(doc, src, use_src, id).is_some() { return false }
+    if doc_as_f64(doc, src, use_src, id).is_some() { return false }
+    true
+}
+
+/// Query a path from the first YAML document into `Bytes` (zero-copy parse, direct pretty JSON).
+priv fn doc_get_bytes_with_key(
+    input: [u8],
+    path: str,
+    opts: GetOptions,
+    trailing_nl: bool,
+    sip_key: std.crypto.SipKey,
+) -> std.bytes.Bytes fails { yaml.Error, QueryError } {
+    let segs = parse_path(path)?
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
+    let .Some(root) = doc.root_id() else {
+        if segs.is_empty() {
+            let out = std.bytes.Bytes.with_capacity(8)
+            out.push_str("null")
+            if trailing_nl { out.push_byte('\n') }
+            return out
+        }
+        fail QueryError { msg: "path not found in empty document: '$path'" }
+    }
+    let ctx = new_eval_ctx(sip_key, doc.node_count())
+    let target = eval_path_with(doc, input, true, root, segs, mut ctx)?
+    let w = bjson.PrettyJson.new(opts.pretty)
+    if opts.raw && scalar_is_string_with(doc, input, true, target) {
+        w.out.push_bytes(doc.as_bytes_with(input, target))
+    } else {
+        write_node_json_core(doc, input, true, target, mut w, mut ctx, 0)?
+    }
+    if trailing_nl {
+        w.newline()
+    }
+    bjson.PrettyJson.into_bytes(move w)
+}
+
+/// List mapping keys at root or nested `path` using a caller-provided SipHash key.
+priv fn doc_keys_with_key(
+    input: [u8],
+    path: str,
+    sip_key: std.crypto.SipKey,
+) -> Vec<str> fails { yaml.Error, QueryError } {
+    let segs = parse_path(path)?
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
+    let .Some(root) = doc.root_id() else {
+        fail QueryError { msg: "empty document has no mapping keys" }
+    }
+    let ctx = new_eval_ctx(sip_key, doc.node_count())
+    let target = eval_path_with(doc, input, true, root, segs, mut ctx)?
+    if !(doc.kind(target) is .Map) {
+        fail QueryError { msg: "target at '$path' is not a mapping" }
+    }
+    let entries = expand_map_entries_memo(doc, input, true, target, mut ctx, 0, false)?
+    let keys: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        keys.push(entry.key.clone())
+    }
+    keys
+}
+
+/// Format keys as bytes (single-pass pretty/compact JSON array or newline-delimited lines).
+priv fn format_keys_bytes(keys: Vec<str>, fmt: KeysFormat) -> std.bytes.Bytes {
+    if fmt.as_json {
+        let w = bjson.PrettyJson.new(fmt.pretty)
+        if keys.is_empty() {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..keys.len() {
+                w.sep(i == 0)
+                w.str_val(keys[i])
+            }
+            w.end_array()
+        }
+        w.newline()
+        return bjson.PrettyJson.into_bytes(move w)
+    }
+    let out = std.bytes.Bytes.new()
+    for k in keys {
+        out.push_str(k)
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Format keys as either newline-delimited plain lines or a JSON string array.
+priv fn format_keys(keys: Vec<str>, fmt: KeysFormat) -> str {
+    format_keys_bytes(keys, fmt).into_str_lossy()
+}
+
+/// Convert all YAML documents in a multi-document stream into `Bytes` with a single shared DoS budget.
+priv fn doc_all_to_json_bytes_with_key(
+    input: [u8],
+    opts: DocsOptions,
+    sip_key: std.crypto.SipKey,
+) -> std.bytes.Bytes fails { yaml.Error, QueryError } {
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
+    let count = doc.doc_count()
+    let ctx = new_eval_ctx(sip_key, doc.node_count())
+    let cap_hint = if opts.pretty { input.len() + 64 } else { (input.len() >> 1) + 64 }
+
+    if opts.ndjson {
+        let w = bjson.PrettyJson.with_capacity(cap_hint, false)
+        for i in 0..count {
+            match doc.doc_root(i) {
+                .Some(root) => write_node_json_core(doc, input, true, root, mut w, mut ctx, 0)?,
+                .None => w.null_val(),
+            }
+            w.newline()
+        }
+        return bjson.PrettyJson.into_bytes(move w)
+    }
+
+    let w = bjson.PrettyJson.with_capacity(cap_hint, opts.pretty)
+    if count == 0 {
+        w.empty_array()
+        w.newline()
+        return bjson.PrettyJson.into_bytes(move w)
+    }
+
+    w.begin_array()
+    for i in 0..count {
+        w.sep(i == 0)
+        match doc.doc_root(i) {
+            .Some(root) => write_node_json_core(doc, input, true, root, mut w, mut ctx, 0)?,
+            .None => w.null_val(),
+        }
+    }
+    w.end_array()
+    w.newline()
+    bjson.PrettyJson.into_bytes(move w)
+}
+
+/// Format a `yaml.ErrorKind` as a concise label.
+pub fn yaml_error_kind_name(k: yaml.ErrorKind) -> str {
+    match k {
+        .Syntax => "Syntax",
+        .UnexpectedEof => "UnexpectedEof",
+        .InvalidUtf8 => "InvalidUtf8",
+        .InvalidEscape => "InvalidEscape",
+        .InvalidIndent => "InvalidIndent",
+        .InvalidTab => "InvalidTab",
+        .InvalidDirective => "InvalidDirective",
+        .DuplicateKey => "DuplicateKey",
+        .UndefinedAlias => "UndefinedAlias",
+        .MultipleDocuments => "MultipleDocuments",
+        .ImplicitKeyTooLong => "ImplicitKeyTooLong",
+        .DepthLimit => "DepthLimit",
+        .NodeLimit => "NodeLimit",
+        .AliasLimit => "AliasLimit",
+        .DecodedLimit => "DecodedLimit",
+        .InputTooLarge => "InputTooLarge",
+    }
+}
+
+/// O(V + E) DFS check for cyclic aliases and cyclic merges under `check --strict`.
+/// `state`: 0 = unvisited, 1 = on current DFS stack, 2 = verified acyclic.
+priv fn check_cycles_dfs(
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+    mut state: Vec<u8>,
+    depth: u64,
+) fails { QueryError } {
+    if depth > MAX_JSON_DEPTH {
+        fail QueryError { msg: "maximum nesting depth exceeded (cyclic alias or deeply nested document)" }
+    }
+    let idx = id.idx.to_u64()
+    if idx >= state.len() {
+        return
+    }
+    let st = state[idx]
+    if st == 1u8 {
+        fail QueryError { msg: "cyclic alias or merge detected" }
+    }
+    if st == 2u8 {
+        return
+    }
+
+    state[idx] = 1u8
+    match doc.kind(id) {
+        .Alias => {
+            let budget: u64 = 1
+            let .Some(target) = doc.resolve_with_budget(id, mut budget) else {
+                fail QueryError { msg: "unresolved alias" }
+            }
+            check_cycles_dfs(doc, target, mut state, depth + 1)?
+        },
+        .Doc | .Seq | .Map => {
+            let cur = doc.first_child(id)
+            while cur is .Some(child) {
+                check_cycles_dfs(doc, child, mut state, depth + 1)?
+                cur = doc.next_child(id, child)
+            }
+        },
+        .Scalar => {},
+    }
+    state[idx] = 2u8
+}
+
+/// Validate YAML 1.2.2 input; when `strict` is true, reject duplicate keys, undefined aliases,
+/// and cyclic aliases/merges.
+pub fn check_yaml(input: [u8], strict: bool) -> CheckResult {
+    let opts = if strict {
+        yaml.Options {
+            allow_duplicate_keys: false,
+            validate_aliases: true,
+            ..yaml.Options.default()
+        }
+    } else {
+        yaml.Options.default()
+    }
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    try {
+        yaml.Doc.parse_all_view_into_with(input, opts, mut scratch, mut doc)?
+    } catch {
+        yaml.Error { kind, line, col, offset, msg } => return CheckResult {
+            ok: false,
+            strict: strict,
+            documents: 0,
+            nodes: 0,
+            err_kind: yaml_error_kind_name(kind),
+            err_line: line,
+            err_col: col,
+            err_offset: offset,
+            err_msg: move msg,
+        },
+    }
+
+    if strict {
+        let n = doc.node_count()
+        let state: Vec<u8> = Vec.filled(n, 0u8)
+        let dcount = doc.doc_count()
+        let cycle_err: Option<str> = try {
+            for i in 0..dcount {
+                if doc.doc_root(i) is .Some(root) {
+                    check_cycles_dfs(doc, root, mut state, 0)?
+                }
+            }
+            .None
+        } catch {
+            QueryError { msg } => .Some(move msg),
+        }
+        if cycle_err is .Some(msg) {
+            return CheckResult {
+                ok: false,
+                strict: strict,
+                documents: 0,
+                nodes: 0,
+                err_kind: "AliasLimit",
+                err_line: 0,
+                err_col: 0,
+                err_offset: 0,
+                err_msg: move msg,
+            }
+        }
+    }
+
+    CheckResult {
+        ok: true,
+        strict: strict,
+        documents: doc.doc_count(),
+        nodes: doc.node_count(),
+        err_kind: "",
+        err_line: 0,
+        err_col: 0,
+        err_offset: 0,
+        err_msg: "",
+    }
+}
+
+/// Format a `CheckResult` as structured JSON.
+pub fn format_check_json(res: CheckResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"ok\":")
+    if res.ok { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"strict\":")
+    if res.strict { out.push_str("true") } else { out.push_str("false") }
+    if res.ok {
+        out.push_str(",\"documents\":")
+        out.push_u64(res.documents)
+        out.push_str(",\"nodes\":")
+        out.push_u64(res.nodes)
+    } else {
+        out.push_str(",\"error\":{\"kind\":")
+        std.json.push_str(mut out, res.err_kind)
+        out.push_str(",\"line\":")
+        out.push_u64(res.err_line)
+        out.push_str(",\"col\":")
+        out.push_u64(res.err_col)
+        out.push_str(",\"offset\":")
+        out.push_u64(res.err_offset)
+        out.push_str(",\"message\":")
+        std.json.push_str(mut out, res.err_msg)
+        out.push_byte('}')
+    }
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+/// Format a `CheckResult` as concise plain text.
+pub fn format_check_text(res: CheckResult) -> str {
+    if res.ok {
+        let doc_word = if res.documents == 1 { "document" } else { "documents" }
+        let node_word = if res.nodes == 1 { "node" } else { "nodes" }
+        "ok: ${res.documents} $doc_word, ${res.nodes} $node_word\n"
+    } else {
+        "invalid YAML (${res.err_kind}) at line ${res.err_line}, col ${res.err_col}: ${res.err_msg}"
+    }
+}

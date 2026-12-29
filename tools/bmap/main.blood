@@ -1,0 +1,540 @@
+/// bmap: universal multi-language code skeleton and symbol outliner.
+namespace bmap
+
+/// Default cap on total source files scanned.
+pub const DEFAULT_MAX_FILES: u64 = 500
+
+/// Default directory traversal depth limit.
+pub const DEFAULT_MAX_DEPTH: u64 = 16
+
+/// Parsed CLI options for `bmap`.
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub paths: Vec<str>
+    pub lang: Option<Lang>
+    pub max_files: u64
+    pub max_depth: u64
+    pub focus: Option<str>
+    pub max_matches: u64
+    pub pub_only: bool
+    pub stats: bool
+    pub json: bool
+    pub help: bool
+}
+
+/// Candidate source file discovered during directory traversal.
+priv struct FileJob {
+    pub path: str
+    pub lang: Lang
+}
+
+/// Builds usage help text for `bmap`.
+pub fn usage_text() -> str {
+    "bmap - universal multi-language code skeleton and symbol outliner\n\nUsage:\n  bmap [PATH...] [OPTIONS]\n  bmap [PATH...] --focus <LITERAL> [--max-files N] [--max-matches N] [--json]\n\nOptions:\n  --lang LANG       Filter by language (rust, ts, js, kotlin, dart, python, go, c, cpp, sh, blood, sql, markdown)\n  --focus LITERAL   Fast literal scan grouped by enclosing declaration (no regex ReDoS)\n  --max-matches N   Maximum matching lines to emit in --focus mode (default: 200)\n  --max-files N     Maximum source files to map/search (default: 500)\n  --max-depth N     Maximum directory depth (default: 16)\n  --pub-only        Only emit public/exported symbols\n  --stats           Print per-language file/line/symbol counts\n  --json            Emit structured JSON output\n  -h, --help        Show this help message\n"
+}
+
+/// Parses CLI arguments (`std.os.args()` omits program name).
+priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
+    let cur = bcore.ArgCursor.new(args)
+    let paths: Vec<str> = []
+    let lang: Option<Lang> = .None
+    let max_files: u64 = DEFAULT_MAX_FILES
+    let max_depth: u64 = DEFAULT_MAX_DEPTH
+    let focus: Option<str> = .None
+    let max_matches: u64 = DEFAULT_MAX_MATCHES
+    let max_matches_set = false
+    let pub_only = false
+    let stats = false
+    let json = false
+    let help = false
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "--help" || name == "-h" {
+                    bcore.reject_flag_value(name, inline)?
+                    help = true
+                } else if name == "--pub-only" {
+                    pub_only = bcore.parse_bool_flag("--pub-only", move inline)?
+                } else if name == "--stats" {
+                    stats = bcore.parse_bool_flag("--stats", move inline)?
+                } else if name == "--json" {
+                    json = bcore.parse_bool_flag("--json", move inline)?
+                } else if name == "--lang" {
+                    let v = cur.take_value("--lang", move inline)?
+                    let .Some(l) = Lang.from_name(v) else {
+                        fail bcore.FlagError { msg: "unknown language '${v}'" }
+                    }
+                    lang = .Some(l)
+                } else if name == "--focus" {
+                    let v = cur.take_value("--focus", move inline)?
+                    if v.is_empty() {
+                        fail bcore.FlagError { msg: "--focus pattern cannot be empty" }
+                    }
+                    focus = .Some(move v)
+                } else if name == "--max-matches" {
+                    max_matches = cur.take_u64("--max-matches", move inline)?
+                    max_matches_set = true
+                } else if name == "--max-files" {
+                    max_files = cur.take_u64("--max-files", move inline)?
+                } else if name == "--max-depth" {
+                    max_depth = cur.take_u64("--max-depth", move inline)?
+                } else {
+                    fail bcore.FlagError { msg: "unknown flag '${name}' (use --help)" }
+                }
+            },
+            .Pos { value, after_dd: _ } => {
+                paths.push(move value)
+            },
+        }
+    }
+    if max_matches_set && focus.is_none() {
+        fail bcore.FlagError { msg: "--max-matches requires --focus" }
+    }
+    if stats && focus.is_some() {
+        fail bcore.FlagError { msg: "--stats cannot be combined with --focus" }
+    }
+    if paths.len() == 0 {
+        paths.push(".")
+    }
+    CliArgs { paths, lang, max_files, max_depth, focus, max_matches, pub_only, stats, json, help }
+}
+
+/// Parses CLI arguments (`std.os.args()` omits program name).
+pub fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
+    try {
+        .Ok(parse_args_inner(args)?)
+    } catch {
+        e => .Err("bmap: ${e.msg}"),
+    }
+}
+
+/// Cleans leading `./` prefix from display paths for compact output.
+priv fn clean_display_path(p: str) -> str {
+    if p.starts_with("./") && p.len() > 2 {
+        return p[2..p.len()].clone()
+    }
+    p.clone()
+}
+
+/// Reads a single regular file <= `MAX_FILE_BYTES` in a single read pass when possible,
+/// skipping non-regular, oversized, binary, and invalid UTF-8 files (zero-copy `Bytes.into_str`).
+priv fn read_source_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len > MAX_FILE_BYTES {
+        return .None
+    }
+    if st.len == 0 {
+        return .Some("")
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
+    let off: u64 = 0
+    while off < st.len {
+        let got: u64 = try {
+            std.sys.Fs.read_at(fd, off, st.len - off, mut raw)?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if got == 0 { break }
+        off += got
+    }
+    if is_binary(raw.view_of()) { return .None }
+    try { .Some(std.bytes.Bytes.into_str(move raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Advances `walker` to the next source file matching `filter_lang`.
+priv fn next_matching_job(mut walker: walk.Walk, filter_lang: Option<Lang>) -> Option<FileJob> needs { std.sys.Fs } {
+    while walker.next() is .Some(entry) {
+        if !(entry.kind is std.sys.FileKind.File) { continue }
+        let path_str: str = try { entry.path.to_str()? } catch { std.Malformed { .. } => continue }
+        let detected: Option<Lang> = detect_lang(path_str)
+        let lang_opt: Option<Lang> = match filter_lang {
+            .Some(want) => {
+                match detected {
+                    .Some(got) => if got == want { .Some(got) } else { .None },
+                    // Allow explicit single-file root with `--lang` override
+                    .None => if entry.depth == 0 { .Some(want) } else { .None },
+                }
+            },
+            .None => detected,
+        }
+        let .Some(lang) = lang_opt else { continue }
+        return .Some(FileJob { path: path_str, lang })
+    }
+    .None
+}
+
+/// Range of `jobs` processed sequentially by one `par_map` worker with a single reusable `spans` buffer.
+@derive(Copy)
+priv struct JobRange {
+    pub lo: u64
+    pub hi: u64
+}
+
+/// Extracts all files in `jobs` in parallel using `std.tasks.par_map` over bounded worker chunks,
+/// preserving exact input ordering and reusing one `syntax.Span` buffer per worker.
+priv fn extract_jobs_parallel(jobs: Vec<FileJob>, pub_only: bool, mut out: Vec<FileMap>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let n: u64 = jobs.len()
+    if n == 0 { return }
+    if n == 1 {
+        if read_source_text(jobs[0].path) is .Some(text) {
+            out.push(extract_source(clean_display_path(jobs[0].path), jobs[0].lang, text, pub_only))
+        }
+        return
+    }
+    let target_chunks: u64 = if n < 16 { 1 } else { 4 }
+    let ranges: Vec<JobRange> = Vec.with_capacity<JobRange>(target_chunks)
+    let base: u64 = n / target_chunks
+    let rem: u64 = n % target_chunks
+    let cur: u64 = 0
+    for c in 0..target_chunks {
+        let len: u64 = base + if c < rem { 1 } else { 0 }
+        if len > 0 {
+            ranges.push(JobRange { lo: cur, hi: cur + len })
+            cur += len
+        }
+    }
+    let chunk_results: Vec<Vec<FileMap>> = std.tasks.par_map(ranges.view_of(), { r =>
+        let spans: Vec<syntax.Span> = Vec.with_capacity<syntax.Span>(32)
+        let local: Vec<FileMap> = Vec.with_capacity<FileMap>(r.hi - r.lo)
+        for i in r.lo..r.hi {
+            if read_source_text(jobs[i].path) is .Some(text) {
+                local.push(extract_source_reuse(clean_display_path(jobs[i].path), jobs[i].lang, text, pub_only, mut spans))
+            }
+        }
+        local
+    })
+    for ci in 0..chunk_results.len() {
+        let chunk: Vec<FileMap> = chunk_results.replace(ci, []) ?? []
+        for j in 0..chunk.len() {
+            let item = try chunk.replace(j, FileMap { path: "", lang: "", lines: 0, symbols: [] })
+            if item is .Ok(fm) {
+                out.push(fm)
+            }
+        }
+    }
+}
+
+/// Per-file outcome produced by `focus_jobs_parallel`.
+priv struct FocusJobResult {
+    priv ok: bool
+    priv total_in_file: u64
+    priv file: Option<FocusFile>
+}
+
+/// Scans `jobs` in parallel (for >= 16 files) or sequentially (for small batches to avoid pool wake overhead),
+/// running symbol extraction ONLY on files where `needle` actually occurs.
+priv fn focus_jobs_batch(
+    jobs: Vec<FileJob>,
+    needle: str,
+    pub_only: bool,
+    remaining_limit: u64,
+    mut out_files: Vec<FocusFile>,
+    mut total_matches: u64,
+    mut shown_matches: u64,
+    mut skipped_files: u64,
+    mut scanned_files: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = jobs.len()
+    if n == 0 { return }
+
+    // Fast sequential path for small file lists (e.g. 12 entry points): zero thread-pool overhead.
+    if n < 16 || remaining_limit == 0 {
+        let spans: Vec<syntax.Span> = Vec.with_capacity<syntax.Span>(32)
+        let rem = remaining_limit
+        for i in 0..n {
+            if read_source_text(jobs[i].path) is .Some(text) {
+                scanned_files += 1
+                if rem == 0 && !pub_only {
+                    total_matches += count_literal_lines(text, needle)
+                } else {
+                    let (ff, in_file) = focus_source_reuse(
+                        clean_display_path(jobs[i].path),
+                        jobs[i].lang,
+                        text,
+                        needle,
+                        pub_only,
+                        rem,
+                        mut spans,
+                    )
+                    total_matches += in_file
+                    if ff.matches > 0 {
+                        shown_matches += ff.matches
+                        rem -= ff.matches
+                        out_files.push(move ff)
+                    }
+                }
+            } else {
+                skipped_files += 1
+            }
+        }
+        return
+    }
+
+    // Parallel scan across 4 bounded chunks while preserving exact deterministic walk order.
+    let target_chunks: u64 = 4
+    let ranges: Vec<JobRange> = Vec.with_capacity<JobRange>(target_chunks)
+    let base: u64 = n / target_chunks
+    let rem_c: u64 = n % target_chunks
+    let cur: u64 = 0
+    for c in 0..target_chunks {
+        let len: u64 = base + if c < rem_c { 1 } else { 0 }
+        if len > 0 {
+            ranges.push(JobRange { lo: cur, hi: cur + len })
+            cur += len
+        }
+    }
+    let chunk_results: Vec<Vec<FocusJobResult>> = std.tasks.par_map(ranges.view_of(), { r =>
+        let spans: Vec<syntax.Span> = Vec.with_capacity<syntax.Span>(32)
+        let local: Vec<FocusJobResult> = Vec.with_capacity<FocusJobResult>(r.hi - r.lo)
+        for i in r.lo..r.hi {
+            if read_source_text(jobs[i].path) is .Some(text) {
+                let (ff, in_file) = focus_source_reuse(
+                    clean_display_path(jobs[i].path),
+                    jobs[i].lang,
+                    text,
+                    needle,
+                    pub_only,
+                    remaining_limit,
+                    mut spans,
+                )
+                let fopt: Option<FocusFile> = if ff.matches > 0 { .Some(move ff) } else { .None }
+                local.push(FocusJobResult { ok: true, total_in_file: in_file, file: move fopt })
+            } else {
+                local.push(FocusJobResult { ok: false, total_in_file: 0, file: .None })
+            }
+        }
+        local
+    })
+
+    let rem = remaining_limit
+    for ci in 0..chunk_results.len() {
+        let chunk: Vec<FocusJobResult> = chunk_results.replace(ci, []) ?? []
+        for j in 0..chunk.len() {
+            let item = try chunk.replace(j, FocusJobResult { ok: false, total_in_file: 0, file: .None })
+            if item is .Ok(res) {
+                if !res.ok {
+                    skipped_files += 1
+                    continue
+                }
+                scanned_files += 1
+                total_matches += res.total_in_file
+                if rem == 0 {
+                    continue
+                }
+                if res.file is .Some(ff) {
+                    if ff.matches <= rem {
+                        shown_matches += ff.matches
+                        rem -= ff.matches
+                        out_files.push(move ff)
+                    } else {
+                        // Trim this file cleanly to exact remaining budget `rem`.
+                        let kept_groups: Vec<FocusGroup> = []
+                        let kept_in_file: u64 = 0
+                        for g in ff.groups {
+                            if kept_in_file >= rem { break }
+                            let g_rem = rem - kept_in_file
+                            if g.lines.len() <= g_rem {
+                                kept_in_file += g.lines.len()
+                                kept_groups.push(FocusGroup {
+                                    symbol: g.symbol.clone(),
+                                    symbol_line: g.symbol_line,
+                                    matches: g.matches,
+                                    lines: g.lines.clone(),
+                                })
+                            } else {
+                                let kept_lines: Vec<FocusLine> = Vec.with_capacity(g_rem)
+                                for li in 0..g_rem {
+                                    kept_lines.push(FocusLine {
+                                        line: g.lines[li].line,
+                                        text: g.lines[li].text.clone(),
+                                    })
+                                }
+                                kept_in_file += g_rem
+                                kept_groups.push(FocusGroup {
+                                    symbol: g.symbol.clone(),
+                                    symbol_line: g.symbol_line,
+                                    matches: g_rem,
+                                    lines: move kept_lines,
+                                })
+                            }
+                        }
+                        if kept_in_file > 0 {
+                            shown_matches += kept_in_file
+                            rem -= kept_in_file
+                            out_files.push(FocusFile {
+                                path: ff.path.clone(),
+                                lang: ff.lang.clone(),
+                                matches: kept_in_file,
+                                groups: move kept_groups,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Executes `bmap --focus <LITERAL>` over the walked source files.
+priv fn run_focus(parsed: CliArgs, needle: str, mut walker: walk.Walk) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let focused_files: Vec<FocusFile> = []
+    let scanned_files: u64 = 0
+    let skipped_files: u64 = 0
+    let total_matches: u64 = 0
+    let shown_matches: u64 = 0
+    let walker_done = false
+
+    while scanned_files < parsed.max_files && !walker_done {
+        let need: u64 = parsed.max_files - scanned_files
+        let batch_cap: u64 = if need > 512 { 512 } else { need }
+        let jobs: Vec<FileJob> = Vec.with_capacity<FileJob>(batch_cap)
+        while jobs.len() < need {
+            if next_matching_job(mut walker, parsed.lang) is .Some(job) {
+                jobs.push(job)
+            } else {
+                walker_done = true
+                break
+            }
+        }
+        if jobs.len() == 0 { break }
+        let rem_matches = if parsed.max_matches > shown_matches { parsed.max_matches - shown_matches } else { 0 }
+        focus_jobs_batch(
+            jobs,
+            needle,
+            parsed.pub_only,
+            rem_matches,
+            mut focused_files,
+            mut total_matches,
+            mut shown_matches,
+            mut skipped_files,
+            mut scanned_files,
+        )
+    }
+
+    let truncated_files = false
+    if !walker_done && next_matching_job(mut walker, parsed.lang) is .Some(_) {
+        truncated_files = true
+        std.sys.Stdio.eprintln("bmap: warning: reached --max-files limit (${parsed.max_files}); remaining files skipped")
+    }
+    let truncated_matches = shown_matches < total_matches
+    let truncated = truncated_files || truncated_matches
+    let searched_files: u64 = scanned_files + skipped_files
+
+    let status: bcore.ScanStatus = if truncated {
+        let reason = if truncated_matches { "max-matches" } else { "max-files" }
+        .Truncated { reason, shown: shown_matches, matched: total_matches }
+    } else if skipped_files > 0 {
+        .Incomplete { reason: "skipped-files", skipped: skipped_files }
+    } else {
+        .Complete
+    }
+
+    let out = if parsed.json {
+        format_focus_json(needle, focused_files, status, searched_files, skipped_files, total_matches, shown_matches)
+    } else {
+        format_focus_text(needle, focused_files, status, searched_files, skipped_files, total_matches, shown_matches)
+    }
+    bstdio.write_stdout("bmap", out)
+}
+
+/// Executes `bmap` with the provided arguments.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let parsed: CliArgs = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2u8
+        },
+    }
+    if parsed.help {
+        return bstdio.write_stdout("bmap", usage_text())
+    }
+
+    // Verify all explicit roots exist before walking
+    for p in parsed.paths {
+        let ok: bool = try {
+            let _ = walk.root_stat(p)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bmap: ${p}: ${kind.message()}")
+                false
+            },
+        }
+        if !ok { return 1u8 }
+    }
+
+    let opts: walk.Options = walk.Options.from_strs(parsed.paths)
+    opts.max_depth = .Some(parsed.max_depth)
+    opts.global_ignore = walk.resolve_global_ignore_env()
+    let walker: walk.Walk = walk.Walk.new(move opts)
+
+    if parsed.focus is .Some(needle) {
+        return run_focus(parsed, needle, mut walker)
+    }
+
+    let mapped: Vec<FileMap> = []
+    let skipped_files: u64 = 0
+    let walker_done: bool = false
+    let pub_only: bool = parsed.pub_only
+    while mapped.len() < parsed.max_files && !walker_done {
+        let need: u64 = parsed.max_files - mapped.len()
+        let batch_cap: u64 = if need > 512 { 512 } else { need }
+        let jobs: Vec<FileJob> = Vec.with_capacity<FileJob>(batch_cap)
+        while jobs.len() < need {
+            if next_matching_job(mut walker, parsed.lang) is .Some(job) {
+                jobs.push(job)
+            } else {
+                walker_done = true
+                break
+            }
+        }
+        if jobs.len() == 0 { break }
+        let before_mapped = mapped.len()
+        let batch_n = jobs.len()
+        extract_jobs_parallel(jobs, pub_only, mut mapped)
+        skipped_files += batch_n - (mapped.len() - before_mapped)
+    }
+    let truncated = false
+    if !walker_done && next_matching_job(mut walker, parsed.lang) is .Some(_) {
+        truncated = true
+        std.sys.Stdio.eprintln("bmap: warning: reached --max-files limit (${parsed.max_files}); remaining files skipped")
+    }
+
+    let searched_files: u64 = mapped.len() + skipped_files
+    let status: bcore.ScanStatus = if truncated {
+        .Truncated { reason: "max-files", shown: mapped.len(), matched: searched_files + 1 }
+    } else if skipped_files > 0 {
+        .Incomplete { reason: "skipped-files", skipped: skipped_files }
+    } else {
+        .Complete
+    }
+
+    let totals: Totals = compute_totals(mapped)
+    let stats: Vec<LangStat> = if parsed.stats { compute_stats(mapped) } else { [] }
+    let out: str = if parsed.json {
+        format_json(mapped, totals, stats, status, searched_files, skipped_files)
+    } else if parsed.stats {
+        format_stats_text(stats, totals)
+    } else {
+        format_text(mapped, totals, parsed.pub_only)
+    }
+    bstdio.write_stdout("bmap", out)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        run(std.os.args())
+    }
+}

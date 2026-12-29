@@ -1,0 +1,434 @@
+/// Core PDF inspection, text extraction, grep, split, and merge operations for `bpdf`.
+namespace bpdf
+
+priv const MAX_SNIPPET_BYTES: u64 = 240
+priv const SNIPPET_HALF_WINDOW: u64 = 100
+
+pub struct InfoRecord {
+    pub file: str
+    pub version: str
+    pub pages: u64
+    pub objects: u64
+    pub streams: u64
+    pub compressed_objects: u64
+    pub bytes: u64
+}
+
+pub struct PageText {
+    pub page: u64
+    pub text: str
+}
+
+pub struct TextResult {
+    pub file: str
+    pub pages: Vec<PageText>
+}
+
+pub struct GrepHit {
+    pub file: str
+    pub page: u64
+    pub matches: Vec<str>
+}
+
+pub struct SplitResult {
+    pub pages: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct MergeResult {
+    pub inputs: u64
+    pub pages: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct PdfMerger {
+    priv writer: pdf.Writer
+    pub inputs: u64
+    pub pages: u64
+}
+
+pub fn PdfMerger.new(estimated_bytes: u64) -> PdfMerger {
+    PdfMerger {
+        writer: pdf.Writer.new(estimated_bytes),
+        inputs: 0,
+        pages: 0,
+    }
+}
+
+pub fn PdfMerger.append(mut m: PdfMerger, data: [u8]) fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let all_pages = pdf.collect_pages(data, mut doc)?
+    let selected = all_page_indices(all_pages.len())
+    pdf.append_doc_pages(mut m.writer, data, mut doc, all_pages.view_of(), selected.view_of())?
+    m.inputs += 1
+    m.pages += all_pages.len()
+}
+
+pub fn PdfMerger.finish(move m: PdfMerger) -> MergeResult fails { pdf.Error } {
+    pdf.finish_pdf(mut m.writer)?
+    MergeResult {
+        inputs: m.inputs,
+        pages: m.pages,
+        bytes: m.writer.out.into_vec(),
+    }
+}
+
+priv fn all_page_indices(count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(i)
+    }
+    out
+}
+
+/// Parses and structurally validates a PDF byte slice into an `InfoRecord`.
+pub fn inspect_pdf(file: str, data: [u8]) -> InfoRecord fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let summary = pdf.check_doc(data, mut doc)?
+    let version = "${summary.version.major}.${summary.version.minor}"
+    InfoRecord {
+        file: file.clone(),
+        version,
+        pages: summary.pages,
+        objects: summary.objects,
+        streams: summary.streams,
+        compressed_objects: summary.compressed_objects,
+        bytes: data.len(),
+    }
+}
+
+/// Strips the synthetic trailing form-feed (`0x0c`) added per page by `pdf.extract_all_text`
+/// and any trailing CR/LF bytes.
+priv fn trim_page_tail(raw: [u8]) -> [u8] {
+    let end = raw.len()
+    if end > 0 && raw[end - 1] == 12u8 {
+        end -= 1
+    }
+    while end > 0 && (raw[end - 1] == '\n' || raw[end - 1] == '\r') {
+        end -= 1
+    }
+    raw[0..end]
+}
+
+/// Extracts per-page text from all pages or a 1-based page range spec (`1-3,5`).
+pub fn extract_pages_text(file: str, data: [u8], pages_spec: Option<str>) -> TextResult fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let all_pages = pdf.collect_pages(data, mut doc)?
+    let selected = match pages_spec {
+        .Some(spec) => pdf.parse_page_spec(spec, all_pages.len())?,
+        .None => all_page_indices(all_pages.len()),
+    }
+    let out_pages: Vec<PageText> = Vec.with_capacity(selected.len())
+    let buf = std.bytes.Bytes.new()
+    let pages_slice = all_pages.view_of()
+    for i in 0..selected.len() {
+        let idx = selected[i]
+        buf.clear()
+        pdf.extract_all_text(data, mut doc, pages_slice[idx..(idx + 1)], mut buf)?
+        let cleaned = trim_page_tail(buf.view_of())
+        let text = std.text.from_utf8_lossy(cleaned)
+        out_pages.push(PageText { page: idx + 1, text })
+    }
+    TextResult { file: file.clone(), pages: out_pages }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+/// Fast ASCII case-insensitive substring search on `[u8]` using a pre-lowercased needle
+/// and SIMD-accelerated `std.bytes.find_byte2` for the first character.
+priv fn find_ascii_ci_prelower(hay: [u8], needle_lower: [u8], first_lo: u8, first_hi: u8) -> Option<u64> {
+    let nlen = needle_lower.len()
+    if nlen == 0 { return .Some(0) }
+    let hlen = hay.len()
+    if nlen > hlen { return .None }
+    let limit = hlen - nlen + 1
+    let pos: u64 = 0
+    while pos < limit {
+        let hit = if first_lo == first_hi {
+            std.bytes.find_byte(hay, pos, limit, first_lo)
+        } else {
+            std.bytes.find_byte2(hay, pos, limit, first_lo, first_hi)
+        }
+        if hit >= limit { return .None }
+        if nlen == 1 { return .Some(hit) }
+        let matched = for j in 1..nlen {
+            if std.text.ascii_lower(hay[hit + j]) != needle_lower[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return .Some(hit) }
+        pos = hit + 1
+    }
+    .None
+}
+
+/// Fast exact substring search on `[u8]` using SIMD-accelerated `std.bytes.find_byte`.
+priv fn find_exact_bytes(hay: [u8], needle: [u8], first_b: u8) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 { return .Some(0) }
+    let hlen = hay.len()
+    if nlen > hlen { return .None }
+    let limit = hlen - nlen + 1
+    let pos: u64 = 0
+    while pos < limit {
+        let hit = std.bytes.find_byte(hay, pos, limit, first_b)
+        if hit >= limit { return .None }
+        if nlen == 1 { return .Some(hit) }
+        let matched = for j in 1..nlen {
+            if hay[hit + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return .Some(hit) }
+        pos = hit + 1
+    }
+    .None
+}
+
+priv fn make_snippet_trimmed(trimmed: str, match_at: u64, pattern_len: u64) -> str {
+    if trimmed.len() <= MAX_SNIPPET_BYTES {
+        return trimmed.clone()
+    }
+    let pos = if match_at < trimmed.len() { match_at } else { 0 }
+    let raw_start = if pos > SNIPPET_HALF_WINDOW { pos - SNIPPET_HALF_WINDOW } else { 0 }
+    let raw_end = pos + pattern_len + SNIPPET_HALF_WINDOW
+    let clamped_end = if raw_end < trimmed.len() { raw_end } else { trimmed.len() }
+    let start = trimmed.floor_char_boundary(raw_start)
+    let end = trimmed.floor_char_boundary(clamped_end)
+    let out = std.bytes.Bytes.with_capacity((end - start) + 8)
+    if start > 0 { out.push_str("...") }
+    out.push_str(trimmed[start..end])
+    if end < trimmed.len() { out.push_str("...") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Searches extracted page text page-by-page using a single reusable buffer (zero full-doc
+/// materialization, zero per-line Vec<str> allocations, pre-lowercased SIMD search).
+pub fn grep_pdf_pages(file: str, data: [u8], pattern: str, ignore_case: bool) -> Vec<GrepHit> fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let all_pages = pdf.collect_pages(data, mut doc)?
+    let pages_slice = all_pages.view_of()
+
+    let pat_bytes: [u8] = pattern
+    let pat_len = pat_bytes.len()
+    let needle_lower: Vec<u8> = if ignore_case {
+        let v: Vec<u8> = Vec.with_capacity(pat_len)
+        for k in 0..pat_len {
+            v.push(std.text.ascii_lower(pat_bytes[k]))
+        }
+        v
+    } else {
+        []
+    }
+    let first_lo: u8 = if pat_len > 0 {
+        if ignore_case { needle_lower[0] } else { pat_bytes[0] }
+    } else {
+        0u8
+    }
+    let first_hi: u8 = if ignore_case && pat_len > 0 { ascii_upper_byte(first_lo) } else { first_lo }
+
+    let hits: Vec<GrepHit> = []
+    let buf = std.bytes.Bytes.new()
+
+    for idx in 0..all_pages.len() {
+        buf.clear()
+        pdf.extract_all_text(data, mut doc, pages_slice[idx..(idx + 1)], mut buf)?
+        let cleaned = trim_page_tail(buf.view_of())
+        let clen = cleaned.len()
+        if clen == 0 { continue }
+
+        let matches: Vec<str> = []
+        let pos: u64 = 0
+        while pos < clen {
+            let nl = std.bytes.find_byte(cleaned, pos, clen, '\n')
+            let line_end = if nl > pos && cleaned[nl - 1] == '\r' { nl - 1 } else { nl }
+            let trimmed = std.bytes.trim_ascii(cleaned[pos..line_end])
+            pos = if nl < clen { nl + 1 } else { clen }
+            if trimmed.is_empty() { continue }
+
+            let found: Option<u64> = if ignore_case {
+                find_ascii_ci_prelower(trimmed, needle_lower.view_of(), first_lo, first_hi)
+            } else {
+                find_exact_bytes(trimmed, pat_bytes, first_lo)
+            }
+            if found is .Some(at) {
+                let line_str = std.text.from_utf8_lossy(trimmed)
+                let match_at = if line_str.len() == trimmed.len() {
+                    at
+                } else if ignore_case {
+                    find_ascii_ci_prelower(line_str, needle_lower.view_of(), first_lo, first_hi) ?? at
+                } else {
+                    find_exact_bytes(line_str, pat_bytes, first_lo) ?? at
+                }
+                matches.push(make_snippet_trimmed(line_str, match_at, pat_len))
+            }
+        }
+        if !matches.is_empty() {
+            hits.push(GrepHit { file: file.clone(), page: idx + 1, matches })
+        }
+    }
+    hits
+}
+
+/// Writes selected pages of `data` (1-based `spec`) into a fresh PDF 1.7 byte vector.
+pub fn split_pdf_bytes(data: [u8], spec: str) -> SplitResult fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let all_pages = pdf.collect_pages(data, mut doc)?
+    let selected = pdf.parse_page_spec(spec, all_pages.len())?
+    let w = pdf.Writer.new(data.len())
+    pdf.append_doc_pages(mut w, data, mut doc, all_pages.view_of(), selected.view_of())?
+    pdf.finish_pdf(mut w)?
+    SplitResult {
+        pages: selected.len(),
+        bytes: w.out.into_vec(),
+    }
+}
+
+/// Formats one `InfoRecord` as a compact JSON object into `out`.
+priv fn push_info_json(mut out: std.bytes.Bytes, r: InfoRecord) {
+    out.push_str("{\"file\":")
+    std.json.push_str(mut out, r.file)
+    out.push_str(",\"version\":")
+    std.json.push_str(mut out, r.version)
+    out.push_str(",\"pages\":")
+    out.push_u64(r.pages)
+    out.push_str(",\"objects\":")
+    out.push_u64(r.objects)
+    out.push_str(",\"streams\":")
+    out.push_u64(r.streams)
+    out.push_str(",\"compressed_objects\":")
+    out.push_u64(r.compressed_objects)
+    out.push_str(",\"bytes\":")
+    out.push_u64(r.bytes)
+    out.push_byte('}')
+}
+
+/// Formats `info` results as compact text or JSON.
+pub fn format_info_output(records: Vec<InfoRecord>, as_json: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if as_json {
+        if records.len() == 1 {
+            push_info_json(mut out, records[0])
+        } else {
+            out.push_byte('[')
+            for i in 0..records.len() {
+                if i > 0 { out.push_byte(',') }
+                push_info_json(mut out, records[i])
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('\n')
+    } else {
+        for i in 0..records.len() {
+            let r = records[i]
+            out.push_str("${r.file}: PDF ${r.version} pages=${r.pages} objects=${r.objects} streams=${r.streams} compressed=${r.compressed_objects} bytes=${r.bytes}\n")
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats `text` results as compact text (`--- page N ---` headers) or JSON.
+pub fn format_text_output(res: TextResult, as_json: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if as_json {
+        out.push_str("{\"file\":")
+        std.json.push_str(mut out, res.file)
+        out.push_str(",\"pages\":[")
+        for i in 0..res.pages.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"page\":")
+            out.push_u64(res.pages[i].page)
+            out.push_str(",\"text\":")
+            std.json.push_str(mut out, res.pages[i].text)
+            out.push_byte('}')
+        }
+        out.push_str("]}\n")
+    } else {
+        for i in 0..res.pages.len() {
+            let p = res.pages[i]
+            out.push_str("--- page ${p.page} ---\n")
+            if !p.text.is_empty() {
+                out.push_str(p.text)
+                if p.text.byte(p.text.len() - 1) != '\n' {
+                    out.push_byte('\n')
+                }
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats `grep` hits as `file:pN: snippet` lines or JSON array of `{file, page, matches}`.
+pub fn format_grep_output(hits: Vec<GrepHit>, as_json: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if as_json {
+        out.push_byte('[')
+        for i in 0..hits.len() {
+            if i > 0 { out.push_byte(',') }
+            let h = hits[i]
+            out.push_str("{\"file\":")
+            std.json.push_str(mut out, h.file)
+            out.push_str(",\"page\":")
+            out.push_u64(h.page)
+            out.push_str(",\"matches\":[")
+            for j in 0..h.matches.len() {
+                if j > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, h.matches[j])
+            }
+            out.push_str("]}")
+        }
+        out.push_str("]\n")
+    } else {
+        for i in 0..hits.len() {
+            let h = hits[i]
+            for j in 0..h.matches.len() {
+                out.push_str("${h.file}:p${h.page}: ${h.matches[j]}\n")
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats `split` summary as compact text or JSON.
+pub fn format_split_output(input: str, output: str, pages: u64, bytes: u64, as_json: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if as_json {
+        out.push_str("{\"input\":")
+        std.json.push_str(mut out, input)
+        out.push_str(",\"output\":")
+        std.json.push_str(mut out, output)
+        out.push_str(",\"pages\":")
+        out.push_u64(pages)
+        out.push_str(",\"bytes\":")
+        out.push_u64(bytes)
+        out.push_str("}\n")
+    } else {
+        out.push_str("wrote $output: $pages pages ($bytes bytes)\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats `merge` summary as compact text or JSON.
+pub fn format_merge_output(output: str, inputs: u64, pages: u64, bytes: u64, as_json: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if as_json {
+        out.push_str("{\"output\":")
+        std.json.push_str(mut out, output)
+        out.push_str(",\"inputs\":")
+        out.push_u64(inputs)
+        out.push_str(",\"pages\":")
+        out.push_u64(pages)
+        out.push_str(",\"bytes\":")
+        out.push_u64(bytes)
+        out.push_str("}\n")
+    } else {
+        out.push_str("wrote $output: $inputs files, $pages pages ($bytes bytes)\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

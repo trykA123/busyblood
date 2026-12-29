@@ -1,0 +1,290 @@
+/// CLI entry point for `blog`: ANSI-stripping structured log triage and error deduplicator.
+namespace blog
+
+/// Safety cap for buffered stdin / non-mmap stream reads (512 MiB).
+priv const MAX_STDIN_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+/// L2-cache-friendly chunk size for streaming ANSI stripping to stdout (256 KiB).
+priv const STRIP_CHUNK_BYTES: u64 = 256u64 * 1024u64
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Triage,
+    Strip,
+    Diagnostics,
+    Help,
+}
+
+priv struct CliConfig {
+    priv mode: Mode,
+    priv input_path: Option<str>,
+    priv top: u64,
+    priv min_level: Severity,
+    priv diag_min_level: DiagLevel,
+    priv diag_format: DiagFormat,
+    priv as_json: bool,
+    priv keep_ansi: bool,
+}
+
+priv fn help_config() -> CliConfig {
+    CliConfig {
+        mode: .Help,
+        input_path: .None,
+        top: 20,
+        min_level: .Info,
+        diag_min_level: .Help,
+        diag_format: .Auto,
+        as_json: false,
+        keep_ansi: false,
+    }
+}
+
+priv fn help_text() -> str {
+    "blog - ANSI-stripping structured log triage, error deduplicator, and compiler diagnostics parser\n\nUSAGE:\n  blog [triage] [FILE|-] [--top N] [--min-level all|warn|error] [--json] [--keep-ansi]\n  blog strip [FILE|-] [--json]\n  blog diagnostics [FILE|-] [--format auto|cargo|blood] [--min-level error|warn|all] [--top N] [--json]\n\nOPTIONS:\n  --format FORMAT      Diagnostics format: auto, cargo, blood (default: auto)\n  --top N              Max deduplicated groups/diagnostics to show (default: 20)\n  --min-level LEVEL    Minimum severity (triage: all|warn|error; diagnostics: error|warn|note|help|all)\n  --json               Emit structured JSON output\n  --keep-ansi          Preserve ANSI escape sequences instead of stripping (triage only)\n  -h, --help           Show this help message\n\nINPUT:\n  Pass a file path, '-' for stdin, or pipe data directly on stdin.\n"
+}
+
+@inline(never)
+priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.UsageError } {
+    let cur = bcore.ArgCursor.new(args)
+    let mode: Mode = .Triage
+    let mode_set = false
+    let input_path: Option<str> = .None
+    let top: u64 = 20
+    let min_level_raw: Option<str> = .None
+    let diag_format: DiagFormat = .Auto
+    let format_set = false
+    let as_json = false
+    let keep_ansi = false
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    return help_config()
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--keep-ansi" {
+                    keep_ansi = bcore.parse_bool_flag("--keep-ansi", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--top" {
+                    top = cur.take_u64("--top", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--format" {
+                    let v = cur.take_value("--format", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    let .Some(fmt) = parse_diag_format(v) else {
+                        fail bcore.UsageError { msg: "invalid --format '$v' (expected auto, cargo, or blood)" }
+                    }
+                    diag_format = fmt
+                    format_set = true
+                } else if name == "--min-level" {
+                    let v = cur.take_value("--min-level", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    min_level_raw = .Some(move v)
+                } else {
+                    fail bcore.UsageError { msg: "unknown option: $name" }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && !mode_set && input_path.is_none() {
+                    if value == "triage" {
+                        mode = .Triage
+                        mode_set = true
+                        continue
+                    }
+                    if value == "strip" {
+                        mode = .Strip
+                        mode_set = true
+                        continue
+                    }
+                    if value == "diagnostics" {
+                        mode = .Diagnostics
+                        mode_set = true
+                        continue
+                    }
+                    if value == "help" {
+                        return help_config()
+                    }
+                }
+                if input_path.is_some() {
+                    fail bcore.UsageError { msg: "unexpected extra argument: $value" }
+                }
+                input_path = .Some(move value)
+            },
+        }
+    }
+
+    if format_set && !(mode is .Diagnostics) {
+        fail bcore.UsageError { msg: "--format is only valid with the 'diagnostics' subcommand" }
+    }
+    if keep_ansi && (mode is .Diagnostics) {
+        fail bcore.UsageError { msg: "--keep-ansi is not supported with the 'diagnostics' subcommand" }
+    }
+
+    let min_level: Severity = .Info
+    let diag_min_level: DiagLevel = .Help
+    if min_level_raw is .Some(v) {
+        if mode is .Diagnostics {
+            let .Some(dlvl) = parse_diag_min_level(v) else {
+                fail bcore.UsageError { msg: "invalid --min-level '$v' (expected error, warn, note, help, or all)" }
+            }
+            diag_min_level = dlvl
+        } else {
+            let .Some(sev) = parse_min_level(v) else {
+                fail bcore.UsageError { msg: "invalid --min-level '$v' (expected all, warn, or error)" }
+            }
+            min_level = sev
+        }
+    }
+
+    CliConfig {
+        mode,
+        input_path: move input_path,
+        top,
+        min_level,
+        diag_min_level,
+        diag_format,
+        as_json,
+        keep_ansi,
+    }
+}
+
+/// Stream ANSI-stripped bytes directly to stdout in L2-cache-friendly chunks (or zero-copy if no controls).
+priv fn write_stripped_stream(raw: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = raw.len()
+    if n == 0 {
+        return
+    }
+    if ansi.find_control(raw, 0, n) == n {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(raw)?
+        return
+    }
+    let chunk_cap = if n < STRIP_CHUNK_BYTES { n } else { STRIP_CHUNK_BYTES }
+    let dst = std.bytes.Bytes.with_capacity(chunk_cap)
+    let pending: ansi.Pending = .None
+    let pos: u64 = 0
+    while pos < n {
+        let target = if n - pos > STRIP_CHUNK_BYTES { pos + STRIP_CHUNK_BYTES } else { n }
+        // Snap chunk boundary to a newline so multi-byte CSI/SGR sequences are never split mid-chunk.
+        let end = if target < n {
+            let nl = std.bytes.find_byte(raw, target, n, '\n')
+            if nl < n { nl + 1 } else { n }
+        } else {
+            n
+        }
+        dst.clear()
+        ansi.strip_into(raw[pos..end], mut pending, .All, mut dst)
+        if !dst.is_empty() {
+            let wrote = std.sys.Stdio.write_out_or_broken_pipe(dst.view_of())?
+            if !wrote {
+                return
+            }
+        }
+        pos = end
+    }
+}
+
+/// Run the `blog` CLI with explicit arguments (testable under virtual `Fs`/`Stdio`/`Random`/`Tasks` layers).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+    let cfg = try {
+        parse_args(args)?
+    } catch {
+        bcore.UsageError { msg } => {
+            std.sys.Stdio.eprintln("blog: $msg")
+            return 2
+        },
+    }
+
+    if cfg.mode is .Help {
+        return bstdio.write_stdout("blog", help_text())
+    }
+
+    let raw_map = try {
+        binput.open_input_map(cfg.input_path, MAX_STDIN_BYTES)?
+    } catch {
+        bcore.TtyInputError {} => {
+            std.sys.Stdio.eprintln("blog: no input file and stdin is a TTY (pass a file, '-', or pipe stdin; use --help)")
+            return 2
+        },
+        e => {
+            std.sys.Stdio.eprintln("blog: ${bcore.format_io_error(e)}")
+            return 1
+        },
+    }
+    defer bcore.close_read_map_quiet(move raw_map)
+    let _advised: bool = try {
+        raw_map.advise(.Sequential)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+
+    if cfg.mode is .Strip {
+        if cfg.as_json {
+            let raw = raw_map.view_of()
+            let stripped = strip_ansi_bytes(raw)
+            let json = format_strip_json(raw.len(), stripped.view_of())
+            return bstdio.write_stdout("blog", json)
+        }
+        return try {
+            write_stripped_stream(raw_map.view_of())?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("blog: ${bcore.format_io_error(e)}")
+                1
+            },
+        }
+    }
+
+    if cfg.mode is .Diagnostics {
+        let diag_opts = DiagOptions {
+            format: cfg.diag_format,
+            min_level: cfg.diag_min_level,
+            top: cfg.top,
+        }
+        let diag_report = try {
+            diagnostics_bytes(raw_map.view_of(), diag_opts)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("blog: ${bseed.format_random_error(e)}")
+                return 1
+            },
+        }
+        let has_malformed = diag_report.malformed_lines > 0
+        let output = if cfg.as_json {
+            format_diag_json(diag_report)
+        } else {
+            format_diag_text(diag_report)
+        }
+        let wrc = bstdio.write_stdout("blog", output)
+        if wrc != 0 {
+            return wrc
+        }
+        return if has_malformed { 1 } else { 0 }
+    }
+
+    let opts = TriageOptions {
+        top: cfg.top,
+        min_level: cfg.min_level,
+        keep_ansi: cfg.keep_ansi,
+    }
+    let report = try {
+        triage_bytes(raw_map.view_of(), opts)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("blog: ${bseed.format_random_error(e)}")
+            return 1
+        },
+    }
+
+    let output = if cfg.as_json {
+        format_report_json(report)
+    } else {
+        format_report_text(report)
+    }
+    bstdio.write_stdout("blog", output)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+        run_cli(std.os.args())
+    }
+}

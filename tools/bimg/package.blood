@@ -1,0 +1,20 @@
+/// bimg: native image header probe, resize, and format conversion CLI.
+Package {
+    name: "bimg"
+    src: "."
+    entry: "bimg.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Path { path: "../../libs/bjson" }, caps: [] }
+        Dep { name: "bstdio", source: .Path { path: "../../libs/bstdio" }, caps: [.Stdio] }
+        Dep { name: "bfile", source: .Path { path: "../../libs/bfile" }, caps: [.Fs] }
+        Dep { name: "image", source: .Blood, caps: [] }
+        Dep { name: "svg", source: .Blood, caps: [] }
+        Dep { name: "xml", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../../libs/btest" }, caps: [] }
+    ]
+}

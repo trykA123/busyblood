@@ -1,0 +1,7 @@
+/// btest: test-only deterministic SipHash keys, failing random mock layer, and CLI contract helpers.
+Package {
+    name: "btest"
+    src: "."
+    caps: []
+    test_caps: []
+}

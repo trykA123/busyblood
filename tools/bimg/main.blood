@@ -1,0 +1,465 @@
+/// Native image header probe, resizer, and format converter CLI.
+namespace bimg
+
+priv const USAGE: str = """
+bimg - native image header probe, resizer, and format converter
+
+Usage:
+  bimg info FILE... [--json]
+  bimg resize FILE -o OUT [-w W] [-h H] [--filter FILTER] [--quality Q] [--subsampling 444|420] [--bg RRGGBB] [--allow-partial-svg] [--json]
+  bimg convert FILE -o OUT [-w W] [-h H] [--quality Q] [--subsampling 444|420] [--bg RRGGBB] [--allow-partial-svg] [--json]
+
+Subcommands:
+  info       Fast header-only inspection (raster headers and SVG 1.1 viewport/element scan)
+  resize     Decode/rasterize, resample (aspect-preserving when one dimension given), and encode
+  convert    Convert between PNG, JPEG, WebP (VP8L), BMP, QOI, PPM, GIF, TGA, TIFF (plus SVG 1.1 input)
+
+Options:
+  -o, --out PATH         Output image path (format inferred from extension)
+  -w, --width W          Target width in pixels (resize or SVG convert)
+  -h, --height H         Target height in pixels (use --help for usage)
+  --filter NAME          lanczos (default), bilinear, nearest, box, hamming, bicubic, mks2013, mks2021
+  -q, --quality Q        JPEG quality 1..100 (default: 85)
+  --subsampling 444|420  JPEG chroma subsampling (default: 444)
+  --bg RRGGBB            Matte background hex color for JPEG/PPM alpha flattening (default: ffffff)
+  --allow-partial-svg    Rasterize SVG geometry even when unsupported visual elements are omitted
+  --json                 Emit machine-readable JSON output
+  --help                 Show this help message
+"""
+
+priv struct TransformOpts {
+    priv help: bool,
+    priv input_path: Option<str>,
+    priv out_path: Option<str>,
+    priv req_w: Option<u32>,
+    priv req_h: Option<u32>,
+    priv filter: image.Filter,
+    priv encode: EncodeOptions,
+    priv allow_partial_svg: bool,
+    priv json_mode: bool,
+}
+
+priv struct MappedImage {
+    priv img: image.Image,
+    priv src_format: str,
+    priv src_width: u32,
+    priv src_height: u32,
+    priv src_bytes: u64,
+    priv is_svg: bool,
+    priv omitted_elements: Vec<str>,
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    bstdio.write_stdout("bimg", text) == 0u8
+}
+
+priv fn decode_mapped_image(
+    src_file: str,
+    caps: image.Caps,
+    req_w: Option<u32>,
+    req_h: Option<u32>,
+    allow_partial_svg: bool,
+) -> Result<MappedImage, SvgDecodeError> needs { std.sys.Fs } {
+    let rmap = match try bfile.open_ro_map(src_file) {
+        .Ok(m) => move m,
+        .Err(err) => return .Err(.Message { msg: bcore.format_io_error(err) }),
+    }
+    defer bcore.close_read_map_quiet(move rmap)
+    let view = rmap.view_of()
+    let is_svg = looks_like_svg(view) && (try image.inspect(view, caps)).is_err()
+    if is_svg {
+        let rw: u64 = match req_w { .Some(v) => v.to_u64(), .None => 0 }
+        let rh: u64 = match req_h { .Some(v) => v.to_u64(), .None => 0 }
+        let dec = match decode_svg_image(view, rw, rh, allow_partial_svg) {
+            .Ok(d) => move d,
+            .Err(.Message { msg }) => return .Err(.Message { msg: "${src_file}: ${msg}" }),
+            .Err(.UnsupportedElements { msg, omitted }) => {
+                return .Err(.UnsupportedElements { msg: "${src_file}: ${msg}", omitted: move omitted })
+            },
+        }
+        return .Ok(MappedImage {
+            img: move dec.img,
+            src_format: "SVG",
+            src_width: dec.src_width,
+            src_height: dec.src_height,
+            src_bytes: view.len(),
+            is_svg: true,
+            omitted_elements: move dec.omitted_elements,
+        })
+    }
+    let pixels: Vec<u8> = []
+    let h = match try image.decode_into(view, caps, mut pixels) {
+        .Ok(hdr) => hdr,
+        .Err(err) => return .Err(.Message { msg: "${src_file}: ${format_image_error(err)}" }),
+    }
+    .Ok(MappedImage {
+        img: image.Image { w: h.w, h: h.h, pixels: move pixels },
+        src_format: format_name(h.format),
+        src_width: h.w,
+        src_height: h.h,
+        src_bytes: view.len(),
+        is_svg: false,
+        omitted_elements: [],
+    })
+}
+
+priv fn emit_error(json_mode: bool, message: str) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        let _ = write_stdout(error_json(message))
+    } else {
+        std.sys.Stdio.eprintln("error: ${message}")
+    }
+    1
+}
+
+priv fn emit_svg_omitted_error(json_mode: bool, message: str, omitted: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        let _ = write_stdout(error_json_omitted(message, omitted))
+    } else {
+        std.sys.Stdio.eprintln("error: ${message}")
+    }
+    1
+}
+
+priv fn emit_usage_error(json_mode: bool, message: str) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        let _ = write_stdout(error_json(message))
+    } else {
+        std.sys.Stdio.eprintln("error: ${message}")
+        std.sys.Stdio.eprintln("run 'bimg --help' for usage")
+    }
+    2
+}
+
+priv fn parse_pos_u32(raw: str) -> Option<u32> {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(val) = parsed else { return .None }
+    if val == 0 || val > 0x7fff_ffff { return .None }
+    .Some(val.to_u32())
+}
+
+priv fn parse_quality(raw: str) -> Option<u32> {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(val) = parsed else { return .None }
+    if val < 1 || val > 100 { return .None }
+    .Some(val.to_u32())
+}
+
+priv fn cmd_info(args: Vec<str>, start: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let json_hint = bcore.prescan_json(args.view_of(), start)
+    let cur = bcore.ArgCursor.from_index(args, start)
+    let files: Vec<str> = []
+    let json_mode = false
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "--help" || name == "-h" {
+                    bcore.reject_flag_value(name, inline) catch { e => return emit_usage_error(json_hint, e.msg) }
+                    return if write_stdout(USAGE) { 0 } else { 1 }
+                } else if name == "--json" {
+                    json_mode = bcore.parse_bool_flag("--json", move inline) catch { e => return emit_usage_error(json_hint, e.msg) }
+                } else {
+                    return emit_usage_error(json_hint, "unknown option '${name}'")
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && value == "-" {
+                    return emit_usage_error(json_hint, "unknown option '-'")
+                }
+                files.push(move value)
+            },
+        }
+    }
+
+    if files.is_empty() {
+        return emit_usage_error(json_mode, "info requires at least one FILE")
+    }
+
+    let caps = image.Caps.default()
+    let entries: Vec<InfoEntry> = Vec.with_capacity(files.len())
+    let failed: u64 = 0
+
+    for j in 0..files.len() {
+        let path = files[j]
+        let entry = match try bfile.open_ro_map(path) {
+            .Ok(rmap) => {
+                defer bcore.close_read_map_quiet(move rmap)
+                probe_bytes(path, rmap.view_of(), caps)
+            },
+            .Err(err) => info_error_entry(path, bcore.format_io_error(err)),
+        }
+        if !entry.ok { failed += 1 }
+        entries.push(move entry)
+    }
+
+    if json_mode {
+        let body = if entries.len() == 1 {
+            info_single_json(entries[0])
+        } else {
+            info_batch_json(entries)
+        }
+        if !write_stdout(body) { return 1 }
+        return if failed == 0 { 0 } else { 1 }
+    }
+
+    let out = std.bytes.Bytes.new()
+    for j in 0..entries.len() {
+        let e: view InfoEntry = entries[j]
+        if e.ok {
+            let alpha_s = if e.has_alpha { "yes" } else { "no" }
+            out.push_str("${e.file}: ${e.format} ${e.width}x${e.height} (${format_megapixels(e.width, e.height)} MP) ${e.layout} alpha=${alpha_s} ${e.file_bytes} B\n")
+        } else {
+            std.sys.Stdio.eprintln("error: ${e.file}: ${e.error ?? "unknown error"}")
+        }
+    }
+    if !out.is_empty() {
+        let text = match try out.to_str() {
+            .Ok(s) => move s,
+            .Err(_) => return 1,
+        }
+        if !write_stdout(text) { return 1 }
+    }
+    if failed == 0 { 0 } else { 1 }
+}
+
+priv fn parse_transform_opts(is_resize: bool, args: Vec<str>, start: u64) -> TransformOpts fails { bcore.UsageError } {
+    let cur = bcore.ArgCursor.from_index(args, start)
+    let input_path: Option<str> = .None
+    let out_path: Option<str> = .None
+    let req_w: Option<u32> = .None
+    let req_h: Option<u32> = .None
+    let filter: image.Filter = .Lanczos
+    let quality: u32 = 85
+    let subsampling: Subsampling = .S444
+    let bg: u32 = 0x00ff_ffff
+    let allow_partial_svg = false
+    let json_mode = false
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                let convert_bare_help = !is_resize && name == "-h" && inline.is_none() &&
+                    cur.peek().is_none() && input_path.is_none() && out_path.is_none()
+                if name == "--help" || convert_bare_help {
+                    bcore.reject_flag_value(name, inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    return TransformOpts {
+                        help: true,
+                        input_path: .None,
+                        out_path: .None,
+                        req_w: .None,
+                        req_h: .None,
+                        filter: .Lanczos,
+                        encode: EncodeOptions { quality: 85, subsampling: .S444, bg: 0x00ff_ffff },
+                        allow_partial_svg: false,
+                        json_mode: false,
+                    }
+                } else if name == "--json" {
+                    json_mode = bcore.parse_bool_flag("--json", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--allow-partial-svg" {
+                    allow_partial_svg = bcore.parse_bool_flag("--allow-partial-svg", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "-o" || name == "--out" || name == "--output" {
+                    let val = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    out_path = .Some(val)
+                } else if name == "-q" || name == "--quality" {
+                    let val = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    let .Some(q) = parse_quality(val) else {
+                        fail bcore.UsageError { msg: "invalid quality '${val}' (expected 1..100)" }
+                    }
+                    quality = q
+                } else if name == "--subsampling" {
+                    let val = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    let .Some(sub) = Subsampling.from_str(val) else {
+                        fail bcore.UsageError { msg: "invalid subsampling '${val}' (expected 444 or 420)" }
+                    }
+                    subsampling = sub
+                } else if name == "--bg" {
+                    let val = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    let .Some(c) = parse_hex_rgb(val) else {
+                        fail bcore.UsageError { msg: "invalid --bg color '${val}' (expected 6-digit hex RRGGBB)" }
+                    }
+                    bg = c
+                } else if name == "-w" || name == "--width" {
+                    let val = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    let .Some(w) = parse_pos_u32(val) else {
+                        fail bcore.UsageError { msg: "invalid width '${val}' (expected positive integer)" }
+                    }
+                    req_w = .Some(w)
+                } else if name == "-h" || name == "--height" {
+                    let val = cur.take_value(name, move inline) catch {
+                        e => fail bcore.UsageError { msg: "${e.msg} (use --help for usage)" },
+                    }
+                    let .Some(h) = parse_pos_u32(val) else {
+                        fail bcore.UsageError { msg: "invalid height '${val}' (expected positive integer)" }
+                    }
+                    req_h = .Some(h)
+                } else if is_resize && name == "--filter" {
+                    let val = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    let .Some(flt) = filter_from_str(val) else {
+                        fail bcore.UsageError { msg: "invalid filter '${val}' (expected lanczos, bilinear, nearest, box, hamming, bicubic, mks2013, or mks2021)" }
+                    }
+                    filter = flt
+                } else {
+                    fail bcore.UsageError { msg: "unknown option '${name}'" }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && value == "-" {
+                    fail bcore.UsageError { msg: "unknown option '-'" }
+                }
+                if input_path is .None {
+                    input_path = .Some(move value)
+                } else {
+                    fail bcore.UsageError { msg: "unexpected extra argument '${value}'" }
+                }
+            },
+        }
+    }
+
+    TransformOpts {
+        help: false,
+        input_path: move input_path,
+        out_path: move out_path,
+        req_w,
+        req_h,
+        filter,
+        encode: EncodeOptions { quality, subsampling, bg },
+        allow_partial_svg,
+        json_mode,
+    }
+}
+
+priv fn run_transform(is_resize: bool, args: Vec<str>, start: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let json_hint = bcore.prescan_json(args.view_of(), start)
+    let opts = try {
+        parse_transform_opts(is_resize, args, start)?
+    } catch {
+        bcore.UsageError { msg } => return emit_usage_error(json_hint, msg),
+    }
+    if opts.help {
+        return if write_stdout(USAGE) { 0 } else { 1 }
+    }
+    let op_name = if is_resize { "resize" } else { "convert" }
+    let .Some(src_file) = opts.input_path else {
+        return emit_usage_error(opts.json_mode, "${op_name} requires an input FILE")
+    }
+    let .Some(dst_file) = opts.out_path else {
+        return emit_usage_error(opts.json_mode, "${op_name} requires -o OUT")
+    }
+    if is_resize && opts.req_w is .None && opts.req_h is .None {
+        return emit_usage_error(opts.json_mode, "resize requires at least one of -w W or -h H")
+    }
+    let .Some(dst_format) = format_from_path(dst_file) else {
+        return emit_usage_error(opts.json_mode, "unsupported output extension for '${dst_file}' (supported: .png, .jpg, .jpeg, .webp, .bmp, .qoi, .ppm, .gif, .tga, .tif, .tiff)")
+    }
+
+    let caps = image.Caps.default()
+    let mapped = match decode_mapped_image(src_file, caps, opts.req_w, opts.req_h, opts.allow_partial_svg) {
+        .Ok(m) => move m,
+        .Err(.Message { msg }) => return emit_error(opts.json_mode, msg),
+        .Err(.UnsupportedElements { msg, omitted }) => {
+            return emit_svg_omitted_error(opts.json_mode, msg, omitted)
+        },
+    }
+
+    let src_fmt = mapped.src_format
+    let src_w = mapped.src_width
+    let src_h = mapped.src_height
+    let src_bytes = mapped.src_bytes
+    let is_svg = mapped.is_svg
+    let omitted = move mapped.omitted_elements
+    let partial_svg = is_svg && !omitted.is_empty()
+
+    let (out_img, dst_w, dst_h, flt_opt): (image.Image, u32, u32, Option<image.Filter>) = if is_svg {
+        let w = mapped.img.w
+        let h = mapped.img.h
+        (move mapped.img, w, h, .None)
+    } else if is_resize || opts.req_w.is_some() || opts.req_h.is_some() {
+        let (tw, th) = match try target_dimensions(mapped.img.w, mapped.img.h, opts.req_w, opts.req_h) {
+            .Ok(dims) => dims,
+            .Err(err) => return emit_error(opts.json_mode, format_image_error(err)),
+        }
+        let resized = match try image.resample(mapped.img, tw, th, opts.filter) {
+            .Ok(img) => move img,
+            .Err(err) => return emit_error(opts.json_mode, "resize failed: ${format_image_error(err)}"),
+        }
+        (move resized, tw, th, .Some(opts.filter))
+    } else {
+        let w = mapped.img.w
+        let h = mapped.img.h
+        (move mapped.img, w, h, .None)
+    }
+
+    let encoded = match try encode_image(out_img, dst_format, opts.encode) {
+        .Ok(b) => move b,
+        .Err(err) => return emit_error(opts.json_mode, "encode failed: ${format_image_error(err)}"),
+    }
+    let dst_bytes = encoded.len()
+
+    match try std.sys.Fs.write_atomic(dst_file, encoded.view_of()) {
+        .Ok(()) => {},
+        .Err(err) => return emit_error(opts.json_mode, bcore.format_io_error(err)),
+    }
+
+    let summary = TransformSummary {
+        input: src_file,
+        output: dst_file,
+        src_format: src_fmt,
+        dst_format,
+        src_width: src_w,
+        src_height: src_h,
+        dst_width: dst_w,
+        dst_height: dst_h,
+        src_bytes,
+        dst_bytes,
+        filter: flt_opt,
+        options: opts.encode,
+        partial_svg,
+        omitted_elements: move omitted,
+    }
+
+    if opts.json_mode {
+        return if write_stdout(transform_json(summary)) { 0 } else { 1 }
+    }
+    let partial_note = if summary.partial_svg {
+        let tags = format_unsupported_svg_tags(summary.omitted_elements)
+        std.sys.Stdio.eprintln("warning: ${summary.input}: partial SVG rasterization omitted unsupported element(s): ${tags}")
+        " (partial SVG; omitted: ${tags})"
+    } else {
+        ""
+    }
+    let line = if is_resize {
+        let flt_label = match summary.filter {
+            .Some(f) => filter_name(f),
+            .None => "vector",
+        }
+        "ok: ${summary.input} (${summary.src_width}x${summary.src_height} ${summary.src_format}) -> ${summary.output} (${summary.dst_width}x${summary.dst_height} ${format_name(summary.dst_format)}, ${flt_label}, ${summary.dst_bytes} B)${partial_note}\n"
+    } else if summary.src_width != summary.dst_width || summary.src_height != summary.dst_height {
+        "ok: ${summary.input} (${summary.src_format} ${summary.src_width}x${summary.src_height}, ${summary.src_bytes} B) -> ${summary.output} (${summary.dst_width}x${summary.dst_height} ${format_name(summary.dst_format)}, ${summary.dst_bytes} B)${partial_note}\n"
+    } else {
+        "ok: ${summary.input} (${summary.src_format} ${summary.src_width}x${summary.src_height}, ${summary.src_bytes} B) -> ${summary.output} (${format_name(summary.dst_format)}, ${summary.dst_bytes} B)${partial_note}\n"
+    }
+    if write_stdout(line) { 0 } else { 1 }
+}
+
+/// Runs the bimg CLI given `args` (first element is the first argument, not argv[0]).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        return emit_usage_error(false, "missing subcommand (expected info, resize, or convert)")
+    }
+    let first = args[0]
+    if first == "-h" || first == "--help" || first == "help" {
+        return if write_stdout(USAGE) { 0 } else { 1 }
+    }
+    if first == "info" { return cmd_info(args, 1) }
+    if first == "resize" { return run_transform(true, args, 1) }
+    if first == "convert" { return run_transform(false, args, 1) }
+    let json_hint = bcore.prescan_json(args.view_of(), 0)
+    emit_usage_error(json_hint, "unknown subcommand '${first}' (expected info, resize, or convert)")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        run_cli(std.os.args())
+    }
+}

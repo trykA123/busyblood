@@ -1,0 +1,342 @@
+/// CLI entry point and argument parser for `bgguf`.
+namespace bgguf
+
+/// Parsed CLI command for `bgguf`.
+@derive(Eq, Show)
+pub enum Command {
+    Help,
+    Info {
+        file: str,
+        vram_gib: f64,
+        ctx_tokens: u64,
+        kv_bits: u64,
+        strict: bool,
+        json: bool,
+    },
+    Kv {
+        file: str,
+        filter: Option<str>,
+        max_n: Option<u64>,
+        strict: bool,
+        json: bool,
+    },
+    Tensors {
+        file: str,
+        filter: Option<str>,
+        top_n: Option<u64>,
+        strict: bool,
+        json: bool,
+    },
+}
+
+/// Returns usage text for `bgguf --help`.
+pub fn help_text() -> str {
+    "bgguf - Zero-copy GGUF model inspector and VRAM/KV-cache fit calculator\n\n"
+        .concat("Usage:\n")
+        .concat("  bgguf [info] FILE [--vram GB] [--ctx TOKENS] [--kv-bits 16|8|4] [--strict] [--json]\n")
+        .concat("  bgguf kv FILE [--filter PREFIX] [--max N] [--strict] [--json]\n")
+        .concat("  bgguf tensors FILE [--filter SUBSTR] [--top N] [--strict] [--json]\n")
+        .concat("  bgguf --help\n\n")
+        .concat("Defaults (info):\n")
+        .concat("  --vram 12.0      Target GPU VRAM in GiB (e.g. Intel Arc B580 12 GB)\n")
+        .concat("  --ctx 8192       Context window in tokens\n")
+        .concat("  --kv-bits 16     KV-cache precision per element: 16, 8, or 4\n")
+        .concat("  --strict         Enforce strict ggml header, key, and contiguous tensor layout\n")
+        .concat("  --json           Emit compact JSON output\n")
+}
+
+priv fn parse_vram(raw: str) -> f64 fails { Error } {
+    let v = std.num.parse_f64(raw) catch {
+        std.Malformed { .. } => fail .Usage { msg: "invalid --vram value '$raw': expected positive number in GiB" }
+    }
+    if !v.is_finite() || v <= 0.0 {
+        fail .Usage { msg: "invalid --vram value '$raw': must be finite and > 0" }
+    }
+    v
+}
+
+priv fn parse_kv_bits(raw: str) -> u64 fails { Error } {
+    let bits = bcore.parse_u64_flag("--kv-bits", raw) catch { e => fail .Usage { msg: e.msg } }
+    if bits != 16 && bits != 8 && bits != 4 {
+        fail .Usage { msg: "invalid --kv-bits value '$raw': must be 16, 8, or 4" }
+    }
+    bits
+}
+
+/// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
+pub fn parse_args(args: Vec<str>) -> Command fails { Error } {
+    if args.is_empty() {
+        fail .Usage { msg: "missing file or subcommand (run 'bgguf --help' for usage)" }
+    }
+    let cur = bcore.ArgCursor.new(args)
+    let sub: str = "info"
+    if cur.peek() is .Some(first) {
+        if first == "help" {
+            return .Help
+        }
+        if first == "info" || first == "kv" || first == "tensors" {
+            sub = move first
+            cur.advance()
+        }
+    }
+
+    let file: Option<str> = .None
+    let vram_gib = DEFAULT_VRAM_GIB
+    let ctx_tokens = DEFAULT_CTX_TOKENS
+    let kv_bits = DEFAULT_KV_BITS
+    let strict = false
+    let json = false
+    let filter: Option<str> = .None
+    let max_n: Option<u64> = .None
+    let top_n: Option<u64> = .None
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "--help" || name == "-h" {
+                    bcore.reject_flag_value(name, inline) catch { e => fail .Usage { msg: e.msg } }
+                    return .Help
+                } else if name == "--json" {
+                    json = bcore.parse_bool_flag("--json", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if name == "--strict" {
+                    strict = bcore.parse_bool_flag("--strict", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if name == "--vram" {
+                    if sub != "info" {
+                        fail .Usage { msg: "--vram is only valid for the 'info' subcommand" }
+                    }
+                    let raw = cur.take_value("--vram", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    vram_gib = parse_vram(raw)?
+                } else if name == "--ctx" {
+                    if sub != "info" {
+                        fail .Usage { msg: "--ctx is only valid for the 'info' subcommand" }
+                    }
+                    ctx_tokens = cur.take_u64("--ctx", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if name == "--kv-bits" {
+                    if sub != "info" {
+                        fail .Usage { msg: "--kv-bits is only valid for the 'info' subcommand" }
+                    }
+                    let raw = cur.take_value("--kv-bits", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    kv_bits = parse_kv_bits(raw)?
+                } else if name == "--filter" {
+                    if sub != "kv" && sub != "tensors" {
+                        fail .Usage { msg: "--filter is only valid for 'kv' or 'tensors'" }
+                    }
+                    let raw = cur.take_value("--filter", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    filter = .Some(raw)
+                } else if name == "--max" {
+                    if sub != "kv" {
+                        fail .Usage { msg: "--max is only valid for 'kv'" }
+                    }
+                    let n = cur.take_u64("--max", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    max_n = .Some(n)
+                } else if name == "--top" {
+                    if sub != "tensors" {
+                        fail .Usage { msg: "--top is only valid for 'tensors'" }
+                    }
+                    let n = cur.take_u64("--top", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    top_n = .Some(n)
+                } else {
+                    fail .Usage { msg: "unknown flag '$name'" }
+                }
+            },
+            .Pos { value, after_dd: _ } => {
+                if file is .Some(_) {
+                    fail .Usage { msg: "unexpected extra positional argument '$value'" }
+                }
+                file = .Some(value)
+            },
+        }
+    }
+
+    let .Some(path) = file else {
+        fail .Usage { msg: "missing FILE argument for '$sub'" }
+    }
+    if sub == "info" {
+        .Info { file: move path, vram_gib, ctx_tokens, kv_bits, strict, json }
+    } else if sub == "kv" {
+        .Kv { file: move path, filter: move filter, max_n, strict, json }
+    } else {
+        .Tensors { file: move path, filter: move filter, top_n, strict, json }
+    }
+}
+
+priv fn push_opt_u64(mut out: str, label: str, val: Option<u64>) {
+    if val is .Some(v) {
+        out.push("  $label: $v\n")
+    }
+}
+
+/// Formats `InfoReport` as compact, agent-friendly plain text.
+pub fn format_info_text(r: InfoReport) -> str {
+    let out: str = ""
+    let model_name = match r.name {
+        .Some(n) => n.clone(),
+        .None => "<unnamed>",
+    }
+    let arch_name = match r.architecture {
+        .Some(a) => a.clone(),
+        .None => "<unknown>",
+    }
+    let ftype_str = match (r.file_type, r.file_type_name) {
+        (.Some(ft), .Some(ftn)) => "$ftn ($ft)",
+        (.Some(ft), .None) => "$ft",
+        _ => "<unspecified>",
+    }
+    let mode_tag = if r.strict { " [strict]" } else { "" }
+    out.push("GGUF v${r.version}$mode_tag | $model_name | arch=$arch_name | file_type=$ftype_str\n")
+    out.push("file: ${r.file}\n")
+    out.push("size: ${fmt_bytes_human(r.file_size)} | header_read: ${fmt_bytes_human(r.bytes_read)} | alignment: ${r.alignment}\n")
+    out.push("counts: ${r.tensor_count} tensors, ${r.kv_count} kv | weights: ${fmt_fixed2(r.weights_gib)} GiB (${r.weights_bytes} B)\n")
+
+    if !r.quant_breakdown.is_empty() {
+        out.push("quantization:\n")
+        for qb in r.quant_breakdown {
+            out.push("  ${qb.type_name}: ${qb.tensor_count} tensors, ${fmt_fixed2(qb.mib)} MiB\n")
+        }
+    }
+
+    let has_arch = r.arch.block_count.is_some()
+        || r.arch.context_length.is_some()
+        || r.arch.embedding_length.is_some()
+        || r.arch.head_count.is_some()
+        || r.arch.head_count_kv.is_some()
+        || r.arch.key_length.is_some()
+        || r.arch.value_length.is_some()
+    if has_arch {
+        out.push("architecture:\n")
+        push_opt_u64(mut out, "block_count", r.arch.block_count)
+        push_opt_u64(mut out, "context_length", r.arch.context_length)
+        push_opt_u64(mut out, "embedding_length", r.arch.embedding_length)
+        push_opt_u64(mut out, "attention.head_count", r.arch.head_count)
+        push_opt_u64(mut out, "attention.head_count_kv", r.arch.head_count_kv)
+        push_opt_u64(mut out, "attention.key_length", r.arch.key_length)
+        push_opt_u64(mut out, "attention.value_length", r.arch.value_length)
+    }
+
+    let verdict = if r.vram.fits { "FITS" } else { "DOES NOT FIT" }
+    out.push("vram fit (budget=${fmt_fixed2(r.vram.vram_gib)} GiB, ctx=${r.vram.ctx_tokens}, kv=${r.vram.kv_bits}-bit, overhead=${fmt_fixed2(r.vram.overhead_gib)} GiB):\n")
+    if r.vram.kv_cache_available {
+        let max_ctx_s = match r.vram.max_ctx_fit {
+            .Some(c) => "$c",
+            .None => "n/a",
+        }
+        out.push("  weights=${fmt_fixed2(r.vram.weights_gib)} GiB + kv=${fmt_fixed2(r.vram.kv_cache_gib)} GiB (${r.vram.kv_bytes_per_token} B/tok) + overhead=${fmt_fixed2(r.vram.overhead_gib)} GiB = ${fmt_fixed2(r.vram.total_vram_gib)} GiB\n")
+        out.push("  verdict: $verdict | headroom=${fmt_fixed2(r.vram.headroom_gib)} GiB | max_ctx_fit=$max_ctx_s\n")
+    } else {
+        out.push("  weights=${fmt_fixed2(r.vram.weights_gib)} GiB + kv=n/a + overhead=${fmt_fixed2(r.vram.overhead_gib)} GiB = ${fmt_fixed2(r.vram.total_vram_gib)} GiB\n")
+        out.push("  verdict: $verdict | headroom=${fmt_fixed2(r.vram.headroom_gib)} GiB | max_ctx_fit=n/a (missing arch KV params)\n")
+    }
+    out
+}
+
+/// Formats `KvReport` as compact plain text.
+pub fn format_kv_text(r: KvReport) -> str {
+    let out: str = "kv: ${r.shown}/${r.matched} matched (${r.kv_count} total) in ${r.file}\n"
+    for item in r.entries {
+        out.push("${item.key} [${item.value_type}] = ${item.value}\n")
+    }
+    out
+}
+
+priv fn format_dims(dims: Vec<u64>) -> str {
+    let out: str = ""
+    for i in 0..dims.len() {
+        if i > 0 {
+            out.push("x")
+        }
+        out.push("${dims[i]}")
+    }
+    out
+}
+
+/// Formats `TensorsReport` as compact plain text.
+pub fn format_tensors_text(r: TensorsReport) -> str {
+    let out: str = "tensors: ${r.shown}/${r.matched} matched (${r.tensor_count} total, ${fmt_bytes_human(r.total_bytes)}) in ${r.file}\n"
+    for t in r.tensors {
+        let dims_s = format_dims(t.dims)
+        out.push("${t.name}\t$dims_s\t${t.type_name}\t${t.byte_len} B (${fmt_fixed2(t.mib)} MiB)\n")
+    }
+    out
+}
+
+priv fn execute(cmd: Command) -> str needs { std.sys.Fs } fails { Error } {
+    match cmd {
+        .Help => help_text(),
+        .Info { file, vram_gib, ctx_tokens, kv_bits, strict, json } => {
+            let (rmap, file_size, bytes_read, info) = open_gguf_mapped(file, strict)?
+            defer bcore.close_read_map_quiet(move rmap)
+            let report = analyze_info(
+                file,
+                rmap.view_of()[0..bytes_read],
+                file_size,
+                bytes_read,
+                info,
+                strict,
+                vram_gib,
+                ctx_tokens,
+                kv_bits,
+            )
+            if json {
+                "${std.json.encode(report)}\n"
+            } else {
+                format_info_text(report)
+            }
+        },
+        .Kv { file, filter, max_n, strict, json } => {
+            let (rmap, _file_size, bytes_read, info) = open_gguf_mapped(file, strict)?
+            defer bcore.close_read_map_quiet(move rmap)
+            let report = collect_kvs(
+                file,
+                rmap.view_of()[0..bytes_read],
+                info,
+                filter,
+                max_n,
+                json,
+            )
+            if json {
+                "${std.json.encode(report)}\n"
+            } else {
+                format_kv_text(report)
+            }
+        },
+        .Tensors { file, filter, top_n, strict, json } => {
+            let (rmap, _file_size, bytes_read, info) = open_gguf_mapped(file, strict)?
+            defer bcore.close_read_map_quiet(move rmap)
+            let report = collect_tensors(
+                file,
+                rmap.view_of()[0..bytes_read],
+                info,
+                filter,
+                top_n,
+            )
+            if json {
+                "${std.json.encode(report)}\n"
+            } else {
+                format_tensors_text(report)
+            }
+        },
+    }
+}
+
+/// Runs `bgguf` against parsed `args`, returning the process exit code.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = parse_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("bgguf: ${e.message()}")
+            return 2
+        }
+    }
+    let output = execute(cmd) catch {
+        e => {
+            std.sys.Stdio.eprintln("bgguf: ${e.message()}")
+            return 1
+        }
+    }
+    bstdio.write_stdout("bgguf", output)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        run(std.os.args())
+    }
+}

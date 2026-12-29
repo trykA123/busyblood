@@ -1,0 +1,751 @@
+/// Shared domain types, HashDoS-safe key seeding, and compact text/JSON renderers for `barc`.
+namespace barc
+
+/// Supported archive container formats.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Tar
+    TarGz
+    TarZst
+    Zip
+}
+
+/// Returns the canonical lowercase string label for `Format`.
+pub fn Format.label(f: Format) -> str {
+    match f {
+        .Tar => "tar",
+        .TarGz => "tar.gz",
+        .TarZst => "tar.zst",
+        .Zip => "zip",
+    }
+}
+
+/// Normalized member entry kind across TAR and ZIP archives.
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    File
+    Dir
+    Symlink
+    Other
+}
+
+/// Returns the canonical lowercase string label for `EntryKind`.
+pub fn EntryKind.label(k: EntryKind) -> str {
+    match k {
+        .File => "file",
+        .Dir => "dir",
+        .Symlink => "symlink",
+        .Other => "other",
+    }
+}
+
+/// Top-N largest archive member summary.
+@derive(Eq)
+pub struct TopEntry {
+    pub path: str,
+    pub kind: EntryKind,
+    pub uncompressed_bytes: u64,
+    pub compressed_bytes: Option<u64>,
+}
+
+/// Aggregated entry count and uncompressed byte total per file extension.
+@derive(Eq)
+pub struct ExtBucket {
+    pub ext: str,
+    pub count: u64,
+    pub uncompressed_bytes: u64,
+}
+
+/// Structured result of `barc inspect`.
+pub struct InspectReport {
+    pub format: Format,
+    pub source: str,
+    pub prefix: Option<str>,
+    pub complete: bool,
+    pub unknown_sizes: bool,
+    pub archive_bytes: u64,
+    pub total_entries: u64,
+    pub matched_entries: u64,
+    pub files: u64,
+    pub dirs: u64,
+    pub symlinks: u64,
+    pub other: u64,
+    pub total_uncompressed_bytes: u64,
+    pub total_compressed_bytes: Option<u64>,
+    pub extensions: Vec<ExtBucket>,
+    pub top_entries: Vec<TopEntry>,
+}
+
+/// Categories of security hazards emitted by `barc audit`.
+@derive(Copy, Eq, Show)
+pub enum FindingKind {
+    ZipSlip
+    AbsolutePath
+    NulByte
+    SymlinkEscape
+    DuplicateMember
+    CompressionRatio
+    MaxTotalMib
+    TruncatedTrailer
+    ZipOverlap
+    LocalHeaderMismatch
+    BudgetExceeded
+}
+
+/// Returns the canonical snake_case identifier for `FindingKind`.
+pub fn FindingKind.label(k: FindingKind) -> str {
+    match k {
+        .ZipSlip => "zip_slip",
+        .AbsolutePath => "absolute_path",
+        .NulByte => "nul_byte",
+        .SymlinkEscape => "symlink_escape",
+        .DuplicateMember => "duplicate_member",
+        .CompressionRatio => "compression_ratio",
+        .MaxTotalMib => "max_total_mib",
+        .TruncatedTrailer => "truncated_trailer",
+        .ZipOverlap => "zip_overlap",
+        .LocalHeaderMismatch => "local_header_mismatch",
+        .BudgetExceeded => "budget_exceeded",
+    }
+}
+
+/// One structured security hazard finding.
+@derive(Eq)
+pub struct AuditFinding {
+    pub kind: FindingKind,
+    pub path: str,
+    pub detail: str,
+}
+
+/// Structured result of `barc audit`.
+pub struct AuditReport {
+    pub format: Format,
+    pub source: str,
+    pub safe: bool,
+    pub complete: bool,
+    pub archive_bytes: u64,
+    pub total_entries: u64,
+    pub total_uncompressed_bytes: u64,
+    pub total_compressed_bytes: Option<u64>,
+    pub max_ratio: f64,
+    pub max_total_mib: f64,
+    pub findings_total: u64,
+    pub findings_truncated: bool,
+    pub findings: Vec<AuditFinding>,
+}
+
+/// Options controlling `barc inspect`.
+pub struct InspectOpts {
+    pub top_n: u64 = 10,
+    pub prefix: Option<str> = .None,
+}
+
+/// Options controlling `barc audit`.
+@derive(Copy)
+pub struct AuditOpts {
+    pub max_ratio: f64 = 100.0,
+    pub max_total_mib: f64 = 1024.0,
+    pub max_total_bytes: u64 = 1_073_741_824,
+}
+
+/// Operational and usage errors (always exit code 2).
+@derive(Eq)
+pub enum Error {
+    Usage { msg: str }
+    Io { msg: str }
+    Malformed { msg: str }
+}
+
+/// Returns a human-readable diagnostic string for `Error`.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Usage { msg } => msg.clone(),
+        .Io { msg } => msg.clone(),
+        .Malformed { msg } => msg.clone(),
+    }
+}
+
+/// Hard cap on distinct extensions tracked before folding into `(other)`.
+pub const MAX_EXT_BUCKETS: u64 = 4_096
+
+/// Hard cap on stored audit findings (total count still increments accurately).
+pub const MAX_AUDIT_FINDINGS: u64 = 1_024
+
+/// Hard cap on `--top N` entries retained in memory.
+pub const MAX_TOP_ENTRIES: u64 = 10_000
+
+/// Hard cap on normalized member names tracked for duplicate/symlink-ancestor checks.
+pub const MAX_TRACKED_MEMBERS: u64 = 524_288
+
+/// Hard cap on total retained path bytes in `AuditState.seen` (16 MiB).
+pub const MAX_TRACKED_BYTES: u64 = 16_777_216
+
+/// Hard cap on tracked ancestor directory depth per member path (prevents quadratic cloning).
+pub const MAX_PATH_DEPTH: u64 = 128
+
+/// Streaming I/O and decompression chunk size (64 KiB).
+pub const STREAM_CHUNK: u64 = 65_536
+
+/// Maximum buffered stdin size for non-seekable ZIP streams (16 MiB).
+pub const MAX_STDIN_ZIP_BYTES: u64 = 16_777_216
+
+/// Streaming accumulator for `barc inspect`.
+pub struct InspectAcc {
+    pub format: Format,
+    pub source: str,
+    pub prefix: Option<str>,
+    pub top_limit: u64,
+    pub complete: bool,
+    pub unknown_sizes: bool,
+    pub archive_bytes: u64,
+    pub total_entries: u64,
+    pub matched_entries: u64,
+    pub files: u64,
+    pub dirs: u64,
+    pub symlinks: u64,
+    pub other: u64,
+    pub total_uncompressed_bytes: u64,
+    pub sum_entry_compressed: u64,
+    pub has_entry_compressed: bool,
+    pub all_entries_have_compressed: bool,
+    pub ext_map: std.SecureMap<str, (u64, u64)>,
+    pub other_ext_count: u64,
+    pub other_ext_bytes: u64,
+    pub top_entries: Vec<TopEntry>,
+}
+
+/// Creates a new `InspectAcc`.
+pub fn InspectAcc.new(format: Format, source: str, opts: InspectOpts, key: std.crypto.SipKey) -> InspectAcc {
+    let lim = if opts.top_n > MAX_TOP_ENTRIES { MAX_TOP_ENTRIES } else { opts.top_n }
+    let pref: Option<str> = match opts.prefix {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    InspectAcc {
+        format,
+        source: source.clone(),
+        prefix: pref,
+        top_limit: lim,
+        complete: true,
+        unknown_sizes: false,
+        archive_bytes: 0,
+        total_entries: 0,
+        matched_entries: 0,
+        files: 0,
+        dirs: 0,
+        symlinks: 0,
+        other: 0,
+        total_uncompressed_bytes: 0,
+        sum_entry_compressed: 0,
+        has_entry_compressed: false,
+        all_entries_have_compressed: true,
+        ext_map: std.SecureMap.with_key<str, (u64, u64)>(key),
+        other_ext_count: 0,
+        other_ext_bytes: 0,
+        top_entries: Vec.with_capacity<TopEntry>(if lim > 64 { 64 } else { lim }),
+    }
+}
+
+/// Saturating `u64` addition preventing arithmetic overflow on untrusted archive headers.
+@inline
+pub fn sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Extracts lowercase ASCII extension from a member path (`foo.RS` -> `.rs`, `Makefile` -> `(none)`).
+pub fn extract_extension(path: str) -> str {
+    let b: [u8] = path
+    let n = b.len
+    while n > 0 && (b[n - 1] == '/' || b[n - 1] == '\\') {
+        n -= 1
+    }
+    if n == 0 { return "(none)" }
+    let base_start: u64 = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' || b[i] == '\\' {
+            base_start = i + 1
+            break
+        }
+    }
+    let dot_pos: u64 = std.u64.MAX
+    let j = n
+    while j > base_start {
+        j -= 1
+        if b[j] == '.' {
+            dot_pos = j
+            break
+        }
+    }
+    if dot_pos == std.u64.MAX || dot_pos == base_start || dot_pos + 1 >= n {
+        return "(none)"
+    }
+    let ext_len = n - dot_pos
+    if ext_len > 32 {
+        return "(other)"
+    }
+    let out = std.bytes.Bytes.with_capacity(ext_len)
+    for k in dot_pos..n {
+        let c = b[k]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Checks whether `path` matches an optional `--prefix` filter (honoring optional leading `./`).
+pub fn matches_prefix(path: str, prefix_opt: Option<str>) -> bool {
+    let .Some(pref) = prefix_opt else { return true }
+    if pref.is_empty() { return true }
+    if path.starts_with(pref) { return true }
+    if path.starts_with("./") {
+        let trimmed = path[2..path.len()]
+        if trimmed.starts_with(pref) { return true }
+    }
+    false
+}
+
+/// Maintains bounded top-N entries sorted descending by `uncompressed_bytes`, then ascending by `path`.
+priv fn maybe_insert_top(mut top: Vec<TopEntry>, limit: u64, move cand: TopEntry) {
+    if limit == 0 { return }
+    let n = top.len()
+    if n >= limit {
+        let last = top[n - 1]
+        if cand.uncompressed_bytes < last.uncompressed_bytes {
+            return
+        }
+        if cand.uncompressed_bytes == last.uncompressed_bytes && cand.path >= last.path {
+            return
+        }
+    }
+    let insert_at: u64 = n
+    for i in 0..n {
+        if cand.uncompressed_bytes > top[i].uncompressed_bytes
+            || (cand.uncompressed_bytes == top[i].uncompressed_bytes && cand.path < top[i].path)
+        {
+            insert_at = i
+            break
+        }
+    }
+    if n < limit {
+        top.push(move cand)
+        let k = n
+        while k > insert_at {
+            let prev = k - 1
+            let tmp = std.mem.replace(mut top[prev], TopEntry { path: "", kind: .File, uncompressed_bytes: 0, compressed_bytes: .None })
+            let cur = std.mem.replace(mut top[k], move tmp)
+            top[prev] = move cur
+            k -= 1
+        }
+    } else {
+        let k = limit - 1
+        while k > insert_at {
+            let prev = k - 1
+            let tmp = std.mem.replace(mut top[prev], TopEntry { path: "", kind: .File, uncompressed_bytes: 0, compressed_bytes: .None })
+            top[k] = move tmp
+            k -= 1
+        }
+        top[insert_at] = move cand
+    }
+}
+
+/// Records one archive member into `InspectAcc`.
+pub fn InspectAcc.record(
+    mut acc: InspectAcc,
+    path: str,
+    kind: EntryKind,
+    uncomp: u64,
+    comp: Option<u64>,
+) {
+    acc.total_entries += 1
+    if !matches_prefix(path, acc.prefix) {
+        return
+    }
+    acc.matched_entries += 1
+    match kind {
+        .File => {
+            acc.files += 1
+            acc.total_uncompressed_bytes = sat_add(acc.total_uncompressed_bytes, uncomp)
+            let ext = extract_extension(path)
+            match acc.ext_map.index_of_str_opt(ext) {
+                .Some(idx) => {
+                    acc.ext_map.with_value_mut(idx, |mut v: (u64, u64)| -> () {
+                        v = (v.0 + 1, sat_add(v.1, uncomp))
+                    })
+                },
+                .None => {
+                    if acc.ext_map.len() < MAX_EXT_BUCKETS {
+                        acc.ext_map.insert(move ext, (1u64, uncomp))
+                    } else {
+                        acc.other_ext_count += 1
+                        acc.other_ext_bytes = sat_add(acc.other_ext_bytes, uncomp)
+                    }
+                },
+            }
+        },
+        .Dir => acc.dirs += 1,
+        .Symlink => acc.symlinks += 1,
+        .Other => acc.other += 1,
+    }
+    match comp {
+        .Some(c) => {
+            acc.has_entry_compressed = true
+            acc.sum_entry_compressed = sat_add(acc.sum_entry_compressed, c)
+        },
+        .None => {
+            acc.all_entries_have_compressed = false
+        },
+    }
+    if !(kind is .Dir) && acc.top_limit > 0 {
+        maybe_insert_top(mut acc.top_entries, acc.top_limit, TopEntry {
+            path: path.clone(),
+            kind,
+            uncompressed_bytes: uncomp,
+            compressed_bytes: comp,
+        })
+    }
+}
+
+priv fn ext_less(a: ExtBucket, b: ExtBucket) -> bool {
+    if a.uncompressed_bytes != b.uncompressed_bytes { return a.uncompressed_bytes > b.uncompressed_bytes }
+    if a.count != b.count { return a.count > b.count }
+    a.ext < b.ext
+}
+
+priv fn swap_ext(mut v: Vec<ExtBucket>, i: u64, j: u64) {
+    if i == j { return }
+    let a = std.mem.replace(mut v[i], ExtBucket { ext: "", count: 0, uncompressed_bytes: 0 })
+    let b = std.mem.replace(mut v[j], move a)
+    v[i] = move b
+}
+
+/// Compact O(n log n) heapsort for extension buckets (avoids generic `std.sort_by` bloat).
+priv fn sort_ext_buckets(mut v: Vec<ExtBucket>) {
+    let n = v.len()
+    if n <= 1 { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= n { break }
+            let best = root
+            if ext_less(v[best], v[child]) { best = child }
+            if child + 1 < n && ext_less(v[best], v[child + 1]) { best = child + 1 }
+            if best == root { break }
+            swap_ext(mut v, root, best)
+            root = best
+        }
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        swap_ext(mut v, 0, end)
+        let root: u64 = 0
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            let best = root
+            if ext_less(v[best], v[child]) { best = child }
+            if child + 1 < end && ext_less(v[best], v[child + 1]) { best = child + 1 }
+            if best == root { break }
+            swap_ext(mut v, root, best)
+            root = best
+        }
+    }
+}
+
+/// Finalizes `InspectAcc` into a sorted `InspectReport`.
+pub fn InspectAcc.finish(move acc: InspectAcc) -> InspectReport {
+    let exts: Vec<ExtBucket> = Vec.with_capacity<ExtBucket>(acc.ext_map.len() + 1)
+    let keys = acc.ext_map.keys_view()
+    let vals = acc.ext_map.values_view()
+    for i in 0..keys.len() {
+        exts.push(ExtBucket {
+            ext: keys[i].clone(),
+            count: vals[i].0,
+            uncompressed_bytes: vals[i].1,
+        })
+    }
+    if acc.other_ext_count > 0 {
+        exts.push(ExtBucket {
+            ext: "(other)",
+            count: acc.other_ext_count,
+            uncompressed_bytes: acc.other_ext_bytes,
+        })
+    }
+    sort_ext_buckets(mut exts)
+
+    let is_filtered = match acc.prefix {
+        .Some(p) => !p.is_empty(),
+        .None => false,
+    }
+    let total_comp: Option<u64> = match acc.format {
+        .Zip => {
+            if acc.all_entries_have_compressed {
+                .Some(acc.sum_entry_compressed)
+            } else {
+                .None
+            }
+        },
+        .TarGz | .TarZst => {
+            if is_filtered {
+                .None
+            } else {
+                .Some(acc.archive_bytes)
+            }
+        },
+        .Tar => .None,
+    }
+    let unknown_sizes = acc.unknown_sizes || match acc.format {
+        .TarGz | .TarZst => is_filtered,
+        .Zip => !acc.all_entries_have_compressed,
+        .Tar => false,
+    }
+
+    InspectReport {
+        format: acc.format,
+        source: acc.source,
+        prefix: acc.prefix,
+        complete: acc.complete,
+        unknown_sizes,
+        archive_bytes: acc.archive_bytes,
+        total_entries: acc.total_entries,
+        matched_entries: acc.matched_entries,
+        files: acc.files,
+        dirs: acc.dirs,
+        symlinks: acc.symlinks,
+        other: acc.other,
+        total_uncompressed_bytes: acc.total_uncompressed_bytes,
+        total_compressed_bytes: total_comp,
+        extensions: exts,
+        top_entries: acc.top_entries,
+    }
+}
+
+// Non-inlined compact JSON helpers keep release binary size small (~60 KiB saved vs inline).
+@cold
+priv fn j_key(mut out: std.bytes.Bytes, name: str, first: bool) {
+    if !first { out.push_byte(',') }
+    std.json.push_str(mut out, name)
+    out.push_byte(':')
+}
+
+@cold
+priv fn j_kv_str(mut out: std.bytes.Bytes, name: str, val: str, first: bool) {
+    j_key(mut out, name, first)
+    std.json.push_str(mut out, val)
+}
+
+@cold
+priv fn j_kv_opt_str(mut out: std.bytes.Bytes, name: str, val: Option<str>, first: bool) {
+    j_key(mut out, name, first)
+    match val {
+        .Some(s) => std.json.push_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+@cold
+priv fn j_kv_u64(mut out: std.bytes.Bytes, name: str, val: u64, first: bool) {
+    j_key(mut out, name, first)
+    out.push_u64(val)
+}
+
+@cold
+priv fn j_kv_opt_u64(mut out: std.bytes.Bytes, name: str, val: Option<u64>, first: bool) {
+    j_key(mut out, name, first)
+    match val {
+        .Some(v) => out.push_u64(v),
+        .None => out.push_str("null"),
+    }
+}
+
+@cold
+priv fn j_kv_bool(mut out: std.bytes.Bytes, name: str, val: bool, first: bool) {
+    j_key(mut out, name, first)
+    out.push_str(if val { "true" } else { "false" })
+}
+
+@cold
+priv fn j_kv_raw(mut out: std.bytes.Bytes, name: str, raw: str, first: bool) {
+    j_key(mut out, name, first)
+    out.push_str(raw)
+}
+
+@cold
+priv fn push_text_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64(v)
+}
+
+/// Formats `InspectReport` as concise agent-friendly plain text.
+pub fn format_inspect_text(r: InspectReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let c_str = if r.complete { "true" } else { "false" }
+    let u_str = if r.unknown_sizes { "true" } else { "false" }
+    out.push_str("format: ${r.format.label()} | source: ${r.source} | complete: $c_str | unknown_sizes: $u_str\n")
+
+    if r.prefix is .Some(p) {
+        if !p.is_empty() {
+            out.push_str("prefix: $p (matched ${r.matched_entries}/${r.total_entries} entries)\n")
+        }
+    }
+
+    out.push_str("entries: ${r.matched_entries} (files=${r.files}, dirs=${r.dirs}, symlinks=${r.symlinks}, other=${r.other})\n")
+    out.push_str("sizes: uncompressed=${bcore.fmt_bytes_human(r.total_uncompressed_bytes)}")
+    match r.total_compressed_bytes {
+        .Some(c) => {
+            out.push_str(" | compressed=${bcore.fmt_bytes_human(c)}")
+            if c > 0 {
+                let ratio = r.total_uncompressed_bytes.to_f64() / c.to_f64()
+                out.push_str(" (ratio=${bcore.fmt_fixed2(ratio)}x)")
+            }
+        },
+        .None => {
+            out.push_str(" | archive=${bcore.fmt_bytes_human(r.archive_bytes)}")
+            if r.unknown_sizes {
+                out.push_str(" | compressed=unknown")
+            }
+        },
+    }
+    out.push_byte('\n')
+
+    if !r.extensions.is_empty() {
+        out.push_str("extensions:\n")
+        let show_ext = if r.extensions.len() > 15 { 15 } else { r.extensions.len() }
+        for i in 0..show_ext {
+            let e = r.extensions[i]
+            out.push_str("  ${e.ext}: ")
+            push_text_u64(mut out, e.count)
+            out.push_str(" files, ${bcore.fmt_bytes_human(e.uncompressed_bytes)}\n")
+        }
+        if r.extensions.len() > show_ext {
+            out.push_str("  ... (${r.extensions.len() - show_ext} more extensions)\n")
+        }
+    }
+
+    if !r.top_entries.is_empty() {
+        out.push_str("largest:\n")
+        for t in r.top_entries {
+            out.push_str("  ${bcore.fmt_bytes_human(t.uncompressed_bytes)}")
+            if t.compressed_bytes is .Some(c) {
+                out.push_str(" [comp ")
+                push_text_u64(mut out, c)
+                out.push_str(" B]")
+            }
+            out.push_str("  ${t.kind.label()}  ${bcore.cap_utf8(t.path, 200)}\n")
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Formats `InspectReport` as compact JSON.
+pub fn format_inspect_json(r: InspectReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    j_kv_str(mut out, "format", r.format.label(), true)
+    j_kv_str(mut out, "source", r.source, false)
+    j_kv_opt_str(mut out, "prefix", r.prefix, false)
+    j_kv_bool(mut out, "complete", r.complete, false)
+    j_kv_bool(mut out, "unknown_sizes", r.unknown_sizes, false)
+    j_kv_u64(mut out, "archive_bytes", r.archive_bytes, false)
+    j_kv_u64(mut out, "total_entries", r.total_entries, false)
+    j_kv_u64(mut out, "matched_entries", r.matched_entries, false)
+    j_key(mut out, "counts", false)
+    out.push_byte('{')
+    j_kv_u64(mut out, "files", r.files, true)
+    j_kv_u64(mut out, "dirs", r.dirs, false)
+    j_kv_u64(mut out, "symlinks", r.symlinks, false)
+    j_kv_u64(mut out, "other", r.other, false)
+    out.push_byte('}')
+    j_kv_u64(mut out, "total_uncompressed_bytes", r.total_uncompressed_bytes, false)
+    j_kv_opt_u64(mut out, "total_compressed_bytes", r.total_compressed_bytes, false)
+    j_key(mut out, "extensions", false)
+    out.push_byte('[')
+    let ext_cap = if r.extensions.len() > 64 { 64 } else { r.extensions.len() }
+    for i in 0..ext_cap {
+        let e = r.extensions[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        j_kv_str(mut out, "ext", e.ext, true)
+        j_kv_u64(mut out, "count", e.count, false)
+        j_kv_u64(mut out, "uncompressed_bytes", e.uncompressed_bytes, false)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    j_key(mut out, "top_entries", false)
+    out.push_byte('[')
+    for i in 0..r.top_entries.len() {
+        let t = r.top_entries[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        j_kv_str(mut out, "path", t.path, true)
+        j_kv_str(mut out, "kind", t.kind.label(), false)
+        j_kv_u64(mut out, "uncompressed_bytes", t.uncompressed_bytes, false)
+        j_kv_opt_u64(mut out, "compressed_bytes", t.compressed_bytes, false)
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out.into_str_lossy()
+}
+
+/// Formats `AuditReport` as concise plain text.
+pub fn format_audit_text(r: AuditReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let verdict = if r.safe { "SAFE" } else { "HAZARD" }
+    let comp_s = if r.complete { "true" } else { "false" }
+    out.push_str("audit: $verdict | format: ${r.format.label()} | source: ${r.source} | entries: ${r.total_entries} | findings: ${r.findings_total} | complete: $comp_s\n")
+    out.push_str("limits: max_ratio=${bcore.fmt_fixed2(r.max_ratio)}x | max_total_mib=${bcore.fmt_fixed2(r.max_total_mib)} | uncompressed=${bcore.fmt_bytes_human(r.total_uncompressed_bytes)}")
+    if r.total_compressed_bytes is .Some(c) {
+        out.push_str(" | compressed=${bcore.fmt_bytes_human(c)}")
+    }
+    out.push_byte('\n')
+
+    for f in r.findings {
+        if !f.path.is_empty() {
+            out.push_str("  [${f.kind.label()}] ${bcore.cap_utf8(f.path, 200)}: ${f.detail}\n")
+        } else {
+            out.push_str("  [${f.kind.label()}] ${f.detail}\n")
+        }
+    }
+    if r.findings_truncated {
+        out.push_str("  ... (${r.findings_total - r.findings.len()} additional findings omitted)\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Formats `AuditReport` as compact JSON.
+pub fn format_audit_json(r: AuditReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    j_kv_bool(mut out, "safe", r.safe, true)
+    j_kv_str(mut out, "format", r.format.label(), false)
+    j_kv_str(mut out, "source", r.source, false)
+    j_kv_bool(mut out, "complete", r.complete, false)
+    j_kv_u64(mut out, "archive_bytes", r.archive_bytes, false)
+    j_kv_u64(mut out, "total_entries", r.total_entries, false)
+    j_kv_u64(mut out, "total_uncompressed_bytes", r.total_uncompressed_bytes, false)
+    j_kv_opt_u64(mut out, "total_compressed_bytes", r.total_compressed_bytes, false)
+    j_kv_raw(mut out, "max_ratio", bcore.fmt_fixed2(r.max_ratio), false)
+    j_kv_raw(mut out, "max_total_mib", bcore.fmt_fixed2(r.max_total_mib), false)
+    j_kv_u64(mut out, "findings_total", r.findings_total, false)
+    j_kv_bool(mut out, "findings_truncated", r.findings_truncated, false)
+    j_key(mut out, "findings", false)
+    out.push_byte('[')
+    for i in 0..r.findings.len() {
+        let f = r.findings[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        j_kv_str(mut out, "kind", f.kind.label(), true)
+        j_kv_str(mut out, "path", f.path, false)
+        j_kv_str(mut out, "detail", f.detail, false)
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out.into_str_lossy()
+}

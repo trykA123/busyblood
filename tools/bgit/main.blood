@@ -1,0 +1,215 @@
+/// bgit: one-shot read-only Git repository and worktree snapshotter (pure Blood, zero shell-outs).
+namespace bgit
+
+/// Default number of commits returned by `snap` and `log`.
+pub const DEFAULT_LOG_N: u64 = 5
+
+/// Default per-bucket file cap for status listings.
+pub const DEFAULT_MAX_FILES: u64 = 50
+
+/// CLI subcommands supported by `bgit`.
+@derive(Copy, Eq, Show)
+pub enum Subcmd {
+    Snap
+    Status
+    Log
+    Files
+    Branches
+    Help
+}
+
+/// Parsed CLI options for `bgit`.
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub cmd: Subcmd
+    pub path: str
+    pub log_n: u64
+    pub max_files: u64
+    pub prefix: str
+    pub json: bool
+}
+
+/// Builds usage help text for `bgit`.
+pub fn usage_text() -> str {
+    let s: str = "bgit - one-shot read-only Git repository and worktree snapshotter\n\n"
+    s.push("Usage:\n")
+    s.push("  bgit [-C PATH] [snap] [PATH] [--log N] [--max-files N] [--json]\n")
+    s.push("  bgit [-C PATH] status [PATH] [--max-files N] [--json]\n")
+    s.push("  bgit [-C PATH] log [PATH] [-n N] [--json]\n")
+    s.push("  bgit [-C PATH] files [PATH] [--prefix P] [--json]\n")
+    s.push("  bgit [-C PATH] branches [PATH] [--json]\n\n")
+    s.push("Options:\n")
+    s.push("  -C PATH          Run as if bgit was started in PATH (before or after subcommand)\n")
+    s.push("  --log N, -n N    Number of commits to show (default: 5)\n")
+    s.push("  --max-files N    Max file paths per status bucket (default: 50)\n")
+    s.push("  --prefix P       Filter tracked files by path prefix (for `files`)\n")
+    s.push("  --json           Emit structured JSON output\n")
+    s.push("  -h, --help       Show this help message\n")
+    s
+}
+
+/// Matches a known subcommand keyword.
+priv fn match_subcmd(word: str) -> Option<Subcmd> {
+    if word == "snap" { return .Some(.Snap) }
+    if word == "status" { return .Some(.Status) }
+    if word == "log" { return .Some(.Log) }
+    if word == "files" { return .Some(.Files) }
+    if word == "branches" { return .Some(.Branches) }
+    if word == "help" { return .Some(.Help) }
+    .None
+}
+
+/// Combines a `-C` directory with a previously specified `-C` directory, matching `git -C`.
+priv fn push_c_path(cur: Option<str>, next_dir: str) -> Result<Option<str>, str> {
+    if next_dir.len() == 0 {
+        return .Err("bgit: -C requires a non-empty path")
+    }
+    match cur {
+        .Some(prev) => {
+            if std.path.is_abs(next_dir) {
+                .Ok(.Some(next_dir.clone()))
+            } else {
+                .Ok(.Some(std.path.join(prev, next_dir)))
+            }
+        },
+        .None => .Ok(.Some(next_dir.clone())),
+    }
+}
+
+/// Parses CLI arguments (`std.os.args()` omits program name).
+pub fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
+    let cur = bcore.ArgCursor.new(args)
+    let cmd: Subcmd = .Snap
+    let cmd_explicit = false
+    let c_path: Option<str> = .None
+    let pos_path: Option<str> = .None
+    let log_n: u64 = DEFAULT_LOG_N
+    let max_files: u64 = DEFAULT_MAX_FILES
+    let prefix: str = ""
+    let json = false
+    let help = false
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-C" {
+                    let v = cur.take_value("-C", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                    match push_c_path(c_path, v) {
+                        .Ok(updated) => c_path = updated,
+                        .Err(e) => return .Err(e),
+                    }
+                } else if bcore.strip_short_attached(name, "-C") is .Some(v) {
+                    let full_path = match inline {
+                        .Some(rest) => "${v}=${rest}",
+                        .None => move v,
+                    }
+                    match push_c_path(c_path, full_path) {
+                        .Ok(updated) => c_path = updated,
+                        .Err(e) => return .Err(e),
+                    }
+                } else if name == "--help" || name == "-h" {
+                    bcore.reject_flag_value(name, inline) catch { e => return .Err("bgit: ${e.msg}") }
+                    help = true
+                } else if name == "--json" {
+                    json = bcore.parse_bool_flag("--json", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                } else if name == "--log" || name == "-n" {
+                    log_n = cur.take_u64(name, move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                } else if name == "--max-files" {
+                    max_files = cur.take_u64("--max-files", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                } else if name == "--prefix" {
+                    prefix = cur.take_value("--prefix", move inline) catch { e => return .Err("bgit: ${e.msg}") }
+                } else {
+                    return .Err("bgit: unknown flag '${name}' (use --help)")
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && !cmd_explicit && pos_path is .None {
+                    if match_subcmd(value) is .Some(sc) {
+                        cmd = sc
+                        cmd_explicit = true
+                        continue
+                    }
+                }
+                if pos_path is .Some(_) {
+                    return .Err("bgit: unexpected extra argument '${value}'")
+                }
+                pos_path = .Some(move value)
+            },
+        }
+    }
+
+    if help { cmd = .Help }
+    let path: str = match (c_path, pos_path) {
+        (.Some(base), .Some(rel)) => if std.path.is_abs(rel) { rel } else { std.path.join(base, rel) },
+        (.Some(base), .None) => base,
+        (.None, .Some(p)) => p,
+        (.None, .None) => ".",
+    }
+    .Ok(CliArgs { cmd, path, log_n, max_files, prefix, json })
+}
+
+priv fn execute_cmd(parsed: CliArgs) -> Result<str, str> needs { std.sys.Fs } {
+    match parsed.cmd {
+        .Help => .Ok(usage_text()),
+        .Snap => try {
+            let snap = collect_snap(parsed.path, parsed.log_n, parsed.max_files)?
+            .Ok(if parsed.json { "${std.json.encode(snap)}\n" } else { format_snap_text(snap) })
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind.message()),
+            e => .Err(format_git_error(e)),
+        },
+        .Status => try {
+            let rep = collect_status(parsed.path, parsed.max_files)?
+            .Ok(if parsed.json { "${std.json.encode(rep)}\n" } else { format_status_text(rep) })
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind.message()),
+            e => .Err(format_git_error(e)),
+        },
+        .Log => try {
+            let rep = collect_log(parsed.path, parsed.log_n)?
+            .Ok(if parsed.json { "${std.json.encode(rep)}\n" } else { format_log_text(rep) })
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind.message()),
+            e => .Err(format_git_error(e)),
+        },
+        .Files => try {
+            let rep = collect_files(parsed.path, parsed.prefix)?
+            .Ok(if parsed.json { "${std.json.encode(rep)}\n" } else { format_files_text(rep) })
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind.message()),
+            std.Malformed { .. } => .Err("non-UTF-8 path in git index"),
+            e => .Err(format_index_error(e)),
+        },
+        .Branches => try {
+            let rep = collect_branches(parsed.path)?
+            .Ok(if parsed.json { "${std.json.encode(rep)}\n" } else { format_branches_text(rep) })
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind.message()),
+            e => .Err(format_git_error(e)),
+        },
+    }
+}
+
+/// Executes `bgit` with the provided arguments.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed: CliArgs = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2u8
+        },
+    }
+    match execute_cmd(parsed) {
+        .Ok(text) => bstdio.write_stdout("bgit", text),
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bgit: ${parsed.path}: ${msg}")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        run(std.os.args())
+    }
+}

@@ -1,0 +1,146 @@
+/// Language detection and CLI `--lang` filter normalization for `bmap`.
+namespace bmap
+
+/// Total number of supported languages.
+pub const LANG_COUNT: u64 = 13
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Lang {
+    Rust
+    Ts
+    Js
+    Kotlin
+    Dart
+    Python
+    Go
+    C
+    Cpp
+    Shell
+    Blood
+    Sql
+    Markdown
+}
+
+/// Canonical short name for a language (used in text and JSON output).
+pub fn Lang.name(lang: Lang) -> str {
+    match lang {
+        .Rust => "rust",
+        .Ts => "ts",
+        .Js => "js",
+        .Kotlin => "kotlin",
+        .Dart => "dart",
+        .Python => "python",
+        .Go => "go",
+        .C => "c",
+        .Cpp => "cpp",
+        .Shell => "sh",
+        .Blood => "blood",
+        .Sql => "sql",
+        .Markdown => "markdown",
+    }
+}
+
+/// Canonical short name for an alphabetical language index (0..LANG_COUNT).
+priv fn lang_name_by_index(idx: u64) -> str {
+    match idx {
+        0 => "blood", 1 => "c", 2 => "cpp", 3 => "dart", 4 => "go", 5 => "js",
+        6 => "kotlin", 7 => "markdown", 8 => "python", 9 => "rust", 10 => "sh",
+        11 => "sql", 12 => "ts", _ => "",
+    }
+}
+
+/// Maps a canonical `Lang.name()` string to its alphabetical index (0..LANG_COUNT).
+priv fn lang_index_from_name(name: str) -> Option<u64> {
+    let b: [u8] = name
+    if b.len() == 0 { return .None }
+    match b[0] {
+        'b' => if name == "blood" { .Some(0) } else { .None },
+        'c' => if name == "c" { .Some(1) } else if name == "cpp" { .Some(2) } else { .None },
+        'd' => if name == "dart" { .Some(3) } else { .None },
+        'g' => if name == "go" { .Some(4) } else { .None },
+        'j' => if name == "js" { .Some(5) } else { .None },
+        'k' => if name == "kotlin" { .Some(6) } else { .None },
+        'm' => if name == "markdown" { .Some(7) } else { .None },
+        'p' => if name == "python" { .Some(8) } else { .None },
+        'r' => if name == "rust" { .Some(9) } else { .None },
+        's' => if name == "sh" { .Some(10) } else if name == "sql" { .Some(11) } else { .None },
+        't' => if name == "ts" { .Some(12) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Case-insensitive ASCII equality against a lowercase literal without heap allocation.
+priv fn eq_ascii_ci(s: str, lit: str) -> bool {
+    let b: [u8] = s
+    b.len() == lit.len() && std.bytes.eq_ignore_ascii_case(b, 0, b.len(), lit)
+}
+
+/// Parses a user-provided `--lang` name or file extension alias (case-insensitive).
+pub fn Lang.from_name(raw: str) -> Option<Lang> {
+    let s: view str = std.text.trim_view(raw)
+    if eq_ascii_ci(s, "rust") || eq_ascii_ci(s, "rs") { return .Some(.Rust) }
+    if eq_ascii_ci(s, "ts") || eq_ascii_ci(s, "tsx") || eq_ascii_ci(s, "typescript") { return .Some(.Ts) }
+    if eq_ascii_ci(s, "js") || eq_ascii_ci(s, "jsx") || eq_ascii_ci(s, "mjs") || eq_ascii_ci(s, "cjs") || eq_ascii_ci(s, "javascript") { return .Some(.Js) }
+    if eq_ascii_ci(s, "kotlin") || eq_ascii_ci(s, "kt") || eq_ascii_ci(s, "kts") { return .Some(.Kotlin) }
+    if eq_ascii_ci(s, "dart") { return .Some(.Dart) }
+    if eq_ascii_ci(s, "python") || eq_ascii_ci(s, "py") || eq_ascii_ci(s, "py3") || eq_ascii_ci(s, "python3") { return .Some(.Python) }
+    if eq_ascii_ci(s, "go") || eq_ascii_ci(s, "golang") { return .Some(.Go) }
+    if eq_ascii_ci(s, "c") || eq_ascii_ci(s, "h") { return .Some(.C) }
+    if eq_ascii_ci(s, "cpp") || eq_ascii_ci(s, "cc") || eq_ascii_ci(s, "cxx") || eq_ascii_ci(s, "c++") || eq_ascii_ci(s, "hpp") || eq_ascii_ci(s, "hxx") { return .Some(.Cpp) }
+    if eq_ascii_ci(s, "sh") || eq_ascii_ci(s, "bash") || eq_ascii_ci(s, "zsh") || eq_ascii_ci(s, "shell") { return .Some(.Shell) }
+    if eq_ascii_ci(s, "blood") { return .Some(.Blood) }
+    if eq_ascii_ci(s, "sql") { return .Some(.Sql) }
+    if eq_ascii_ci(s, "md") || eq_ascii_ci(s, "markdown") { return .Some(.Markdown) }
+    .None
+}
+
+/// Detects the supported language of `path` by its file extension (zero allocations).
+pub fn detect_lang(path: str) -> Option<Lang> {
+    let .Some(ext) = std.path.extension_view(path) else { return .None }
+    match ext.len() {
+        1 => if eq_ascii_ci(ext, "c") || eq_ascii_ci(ext, "h") { return .Some(.C) },
+        2 => {
+            if eq_ascii_ci(ext, "rs") { return .Some(.Rust) }
+            if eq_ascii_ci(ext, "ts") { return .Some(.Ts) }
+            if eq_ascii_ci(ext, "js") { return .Some(.Js) }
+            if eq_ascii_ci(ext, "kt") { return .Some(.Kotlin) }
+            if eq_ascii_ci(ext, "py") { return .Some(.Python) }
+            if eq_ascii_ci(ext, "go") { return .Some(.Go) }
+            if eq_ascii_ci(ext, "cc") { return .Some(.Cpp) }
+            if eq_ascii_ci(ext, "sh") { return .Some(.Shell) }
+            if eq_ascii_ci(ext, "md") { return .Some(.Markdown) }
+        },
+        3 => {
+            if eq_ascii_ci(ext, "tsx") { return .Some(.Ts) }
+            if eq_ascii_ci(ext, "jsx") || eq_ascii_ci(ext, "mjs") || eq_ascii_ci(ext, "cjs") { return .Some(.Js) }
+            if eq_ascii_ci(ext, "kts") { return .Some(.Kotlin) }
+            if eq_ascii_ci(ext, "cpp") || eq_ascii_ci(ext, "hpp") { return .Some(.Cpp) }
+            if eq_ascii_ci(ext, "zsh") { return .Some(.Shell) }
+            if eq_ascii_ci(ext, "sql") { return .Some(.Sql) }
+        },
+        4 => {
+            if eq_ascii_ci(ext, "dart") { return .Some(.Dart) }
+            if eq_ascii_ci(ext, "bash") { return .Some(.Shell) }
+        },
+        5 => if eq_ascii_ci(ext, "blood") { return .Some(.Blood) },
+        _ => (),
+    }
+    .None
+}
+
+/// Selects the `pkg/syntax` lexer name matching `path` and `lang` (zero allocations).
+pub fn syntax_name_for(path: str, lang: Lang) -> str {
+    match lang {
+        .Rust => "rust",
+        .Ts => if std.path.extension_view(path) is .Some(ext) && eq_ascii_ci(ext, "tsx") { "tsx" } else { "ts" },
+        .Js => if std.path.extension_view(path) is .Some(ext) && eq_ascii_ci(ext, "jsx") { "jsx" } else { "js" },
+        .Kotlin | .Dart => "kotlin",
+        .Python => "python",
+        .Go | .C => "c",
+        .Cpp => "cpp",
+        .Shell => "sh",
+        .Blood => "blood",
+        .Sql => "sql",
+        .Markdown => "plain",
+    }
+}

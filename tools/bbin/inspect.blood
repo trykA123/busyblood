@@ -1,0 +1,1305 @@
+/// Pure binary inspection, policy checking, and ABI comparison over `pkg/binfmt`.
+/// Zero `unsafe`, zero FFI, never executes inspected binaries, and fails closed on
+/// malformed or unreadable metadata.
+namespace bbin
+
+priv const ELF_ET_CORE: u16 = 4
+priv const ELF_EM_386: u16 = 3
+priv const ELF_EM_PPC64: u16 = 21
+priv const ELF_EM_S390: u16 = 22
+priv const ELF_EM_ARM: u16 = 40
+priv const ELF_EM_RISCV: u16 = 243
+priv const ELF_EM_LOONGARCH: u16 = 258
+
+priv const SHT_SYMTAB: u32 = 2
+priv const SHT_NOBITS: u32 = 8
+priv const SHT_RELR: u32 = 19
+priv const SHF_EXECINSTR: u64 = 4
+
+priv const PE_MACHINE_I386: u16 = 0x014C
+priv const PE_MACHINE_ARMNT: u16 = 0x01C4
+priv const PE_CHAR_EXECUTABLE: u16 = 0x0002
+priv const PE_CHAR_DLL: u16 = 0x2000
+
+priv const MH_MAGIC_32: u32 = 0xFEED_FACE
+priv const MH_CIGAM_32: u32 = 0xCEFA_EDFE
+priv const MH_CIGAM_64: u32 = 0xCFFA_EDFE
+priv const MH_DYLINKER: u32 = 7
+priv const MH_BUNDLE: u32 = 8
+priv const MH_DSYM: u32 = 10
+
+priv const AR_MAGIC_LE: u64 = 0x0A3E_6863_7261_3C21
+priv const AR_THIN_MAGIC_LE: u64 = 0x0A3E_6E69_6874_3C21
+
+priv const MAX_LEAK_FINDINGS_PER_FILE: u64 = 32
+priv const MAX_SNIPPET_BYTES: u64 = 96
+
+priv const GLIBC_NEEDED_DSOS: [str; 9] = [
+    "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1",
+    "libresolv.so.2", "libutil.so.1", "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1",
+]
+
+/// Typed error for CLI usage, I/O, malformed inputs, or unsupported binary variants.
+@derive(Eq, Show)
+pub enum BinError {
+    Usage { msg: str },
+    Io { msg: str },
+    Malformed { path: str, reason: str },
+    Unsupported { path: str, reason: str },
+}
+
+/// Returns a concise human-readable diagnostic message for `BinError`.
+pub fn BinError.message(e: BinError) -> str {
+    match e {
+        .Usage { msg } => msg.clone(),
+        .Io { msg } => msg.clone(),
+        .Malformed { path, reason } => "$path: $reason",
+        .Unsupported { path, reason } => "$path: $reason",
+    }
+}
+
+/// Parsed x86-64 microarchitecture ISA ceiling for `--max-isa`.
+@derive(Copy, Eq, Show)
+pub enum IsaLevel {
+    Baseline,
+    V2,
+    V3,
+    V4,
+}
+
+/// Canonical string label for an `IsaLevel`.
+pub fn IsaLevel.label(lvl: IsaLevel) -> str {
+    match lvl {
+        .Baseline => "x86-64",
+        .V2 => "x86-64-v2",
+        .V3 => "x86-64-v3",
+        .V4 => "x86-64-v4",
+    }
+}
+
+/// Numeric rank (1..=4) for ordering `IsaLevel` values.
+pub fn IsaLevel.rank(lvl: IsaLevel) -> u64 {
+    match lvl {
+        .Baseline => 1,
+        .V2 => 2,
+        .V3 => 3,
+        .V4 => 4,
+    }
+}
+
+/// Parses a CLI `--max-isa` level (`x86-64`, `v2`, `v3`, `v4`, and `x86-64-v{2,3,4}` forms).
+pub fn parse_isa_level(raw: str) -> IsaLevel fails { BinError } {
+    let lower = std.text.ascii_lower_str(raw)
+    if lower == "x86-64" || lower == "x86-64-baseline" || lower == "baseline" || lower == "v1" || lower == "x86-64-v1" {
+        .Baseline
+    } else if lower == "v2" || lower == "x86-64-v2" {
+        .V2
+    } else if lower == "v3" || lower == "x86-64-v3" {
+        .V3
+    } else if lower == "v4" || lower == "x86-64-v4" {
+        .V4
+    } else {
+        fail .Usage { msg: "invalid --max-isa value '$raw': expected x86-64, v2, v3, or v4" }
+    }
+}
+
+/// Parses and validates a `--max-glibc` version ceiling (`2.27`, `2.34`, `2.34.0`, or `GLIBC_2.34`).
+pub fn parse_glibc_ceiling(raw: str) -> str fails { BinError } {
+    let stripped = if raw.starts_with("GLIBC_") {
+        raw[6..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    match binfmt.parse_version(stripped) {
+        .Some(parts) => {
+            if parts.len() < 2 || parts.len() > 3 {
+                fail .Usage { msg: "invalid --max-glibc value '$raw': expected dotted version like 2.27 or 2.34.0" }
+            }
+            stripped
+        },
+        .None => fail .Usage { msg: "invalid --max-glibc value '$raw': expected dotted version like 2.27 or 2.34.0" },
+    }
+}
+
+/// Structured binary inspection metadata emitted by `bbin inspect`.
+@derive(Eq, Show)
+pub struct BinInfo {
+    pub path: str,
+    pub format: str,
+    pub arch: str,
+    pub endianness: str,
+    pub kind: str,
+    pub interpreter: Option<str>,
+    pub soname: Option<str>,
+    pub needed: Vec<str>,
+    pub max_glibc: Option<str>,
+    pub glibc_versions: Vec<str>,
+    pub has_relr: bool,
+    pub declared_isa: str,
+    pub scanned_isa: Option<str>,
+    pub scanned_instructions: Option<u64>,
+    pub scanned_undecodable: Option<u64>,
+    pub stripped: bool,
+    pub size_bytes: u64,
+    pub ar_members: Option<u64>,
+}
+
+/// Policy configuration for `bbin check`.
+@derive(Eq, Show)
+pub struct CheckPolicy {
+    pub max_glibc: Option<str>,
+    pub no_relr: bool,
+    pub max_isa: Option<IsaLevel>,
+    pub no_home_paths: bool,
+    pub scan_isa: bool,
+}
+
+/// One structured policy violation finding from `bbin check`.
+@derive(Eq, Show)
+pub struct CheckFinding {
+    pub path: str,
+    pub rule: str,
+    pub detail: str,
+    pub section: Option<str>,
+    pub offset: Option<u64>,
+}
+
+/// Result of checking one binary under `CheckPolicy`.
+@derive(Eq, Show)
+pub struct FileCheckResult {
+    pub info: BinInfo,
+    pub complete: bool,
+    pub compliant: bool,
+    pub findings: Vec<CheckFinding>,
+}
+
+/// Aggregated result of `bbin check` across one or more files.
+@derive(Eq, Show)
+pub struct CheckReport {
+    pub compliant: bool,
+    pub files: Vec<FileCheckResult>,
+}
+
+/// One changed scalar field between binary A and binary B.
+@derive(Eq, Show)
+pub struct FieldDiff {
+    pub field: str,
+    pub from: str,
+    pub to: str,
+}
+
+/// Structured comparison delta produced by `bbin compare`.
+@derive(Eq, Show)
+pub struct CompareReport {
+    pub path_a: str,
+    pub path_b: str,
+    pub abi_changed: bool,
+    pub size_a: u64,
+    pub size_b: u64,
+    pub size_delta_bytes: i64,
+    pub field_diffs: Vec<FieldDiff>,
+    pub needed_added: Vec<str>,
+    pub needed_removed: Vec<str>,
+    pub glibc_added: Vec<str>,
+    pub glibc_removed: Vec<str>,
+}
+
+priv fn elf_arch_name(machine: u16) -> str {
+    if machine == binfmt.EM_X86_64 { "x86_64" }
+    else if machine == binfmt.EM_AARCH64 { "aarch64" }
+    else if machine == ELF_EM_386 { "x86" }
+    else if machine == ELF_EM_ARM { "arm" }
+    else if machine == ELF_EM_RISCV { "riscv64" }
+    else if machine == ELF_EM_PPC64 { "ppc64" }
+    else if machine == ELF_EM_S390 { "s390x" }
+    else if machine == ELF_EM_LOONGARCH { "loongarch64" }
+    else { "unknown($machine)" }
+}
+
+priv fn elf_kind_name(e_type: u16) -> str {
+    if e_type == binfmt.ET_EXEC { "EXEC" }
+    else if e_type == binfmt.ET_DYN { "DYN" }
+    else if e_type == binfmt.ET_REL { "REL" }
+    else if e_type == ELF_ET_CORE { "CORE" }
+    else { "UNKNOWN($e_type)" }
+}
+
+priv fn pe_arch_name(machine: u16) -> str {
+    if machine == binfmt.PE_MACHINE_AMD64 { "x86_64" }
+    else if machine == binfmt.PE_MACHINE_ARM64 { "aarch64" }
+    else if machine == PE_MACHINE_I386 { "x86" }
+    else if machine == PE_MACHINE_ARMNT { "arm" }
+    else { "unknown($machine)" }
+}
+
+priv fn pe_kind_name(characteristics: u16) -> str {
+    if (characteristics & PE_CHAR_DLL) != 0 { "DLL" }
+    else if (characteristics & PE_CHAR_EXECUTABLE) != 0 { "EXEC" }
+    else { "OBJ" }
+}
+
+priv fn macho_arch_name(cputype: u32) -> str {
+    if cputype == binfmt.CPU_TYPE_X86_64 { "x86_64" }
+    else if cputype == binfmt.CPU_TYPE_ARM64 { "aarch64" }
+    else { "unknown($cputype)" }
+}
+
+priv fn macho_kind_name(filetype: u32) -> str {
+    if filetype == binfmt.MH_EXECUTE { "EXEC" }
+    else if filetype == binfmt.MH_DYLIB { "DYLIB" }
+    else if filetype == binfmt.MH_OBJECT { "REL" }
+    else if filetype == MH_BUNDLE { "BUNDLE" }
+    else if filetype == MH_DYLINKER { "DYLINKER" }
+    else if filetype == MH_DSYM { "DSYM" }
+    else { "UNKNOWN($filetype)" }
+}
+
+priv fn isa_rank_from_label(label: str) -> Option<u64> {
+    if label == "x86-64" { .Some(1) }
+    else if label == "x86-64-v2" { .Some(2) }
+    else if label == "x86-64-v3" { .Some(3) }
+    else if label == "x86-64-v4" { .Some(4) }
+    else { .None }
+}
+
+priv fn isa_label_from_rank(rank: u64) -> str {
+    if rank >= 4 { "x86-64-v4" }
+    else if rank == 3 { "x86-64-v3" }
+    else if rank == 2 { "x86-64-v2" }
+    else { "x86-64" }
+}
+
+priv fn isa_kind_rank(kind: binfmt.IsaKind) -> u64 {
+    match kind {
+        .Evex => 4,
+        .Vex | .Bmi1 | .Bmi2 | .Fma | .Tzcnt | .Lzcnt | .Movbe | .Adx => 3,
+        .Sse3 | .Ssse3 | .Sse41 | .Sse42 | .Popcnt | .Crc32 | .Aes | .Pclmul | .Sha | .LegacyExt => 2,
+    }
+}
+
+priv fn declared_isa_from_note(note: binfmt.X86IsaNote) -> str {
+    if !note.present {
+        return "Unknown"
+    }
+    if (note.needed & binfmt.X86_ISA_1_V4) != 0 {
+        "x86-64-v4"
+    } else if (note.needed & binfmt.X86_ISA_1_V3) != 0 {
+        "x86-64-v3"
+    } else if (note.needed & binfmt.X86_ISA_1_V2) != 0 {
+        "x86-64-v2"
+    } else {
+        "x86-64"
+    }
+}
+
+@derive(Copy)
+priv struct IsaScanSummary {
+    priv saw_code: bool,
+    priv max_rank: u64,
+    priv exec_bytes: u64,
+    priv instructions: u64,
+    priv undecodable: u64,
+}
+
+priv fn isa_scan_add(mut acc: IsaScanSummary, sec: [u8], file_len: u64, path: str) -> () fails { BinError } {
+    if sec.len == 0 {
+        return ()
+    }
+    if sec.len > file_len - acc.exec_bytes {
+        fail .Malformed { path: path.clone(), reason: "overlapping executable sections exceed file size" }
+    }
+    acc.saw_code = true
+    acc.exec_bytes += sec.len
+    let sc = binfmt.scan_x86_64(sec)
+    acc.instructions += sc.instructions
+    acc.undecodable += sc.undecodable
+    for h in sc.hits.view_of() {
+        let r = isa_kind_rank(h.kind)
+        if r > acc.max_rank {
+            acc.max_rank = r
+        }
+    }
+}
+
+priv fn scan_elf_isa(bytes: [u8], file: binfmt.Elf64File, path: str) -> (str, u64, u64) fails { BinError } {
+    if file.ehdr.e_machine != binfmt.EM_X86_64 {
+        return ("Unknown", 0, 0)
+    }
+    let acc = IsaScanSummary { saw_code: false, max_rank: 1, exec_bytes: 0, instructions: 0, undecodable: 0 }
+    for i in 0u64..file.shdrs.len() {
+        let sh = file.shdrs[i]
+        if (sh.sh_flags & SHF_EXECINSTR) != 0 && sh.sh_type != SHT_NOBITS {
+            let .Some(sec) = binfmt.section_bytes(bytes, file, i) else {
+                fail .Malformed { path: path.clone(), reason: "unreadable executable ELF section #$i" }
+            }
+            isa_scan_add(mut acc, sec, bytes.len, path)?
+        }
+    }
+    if !acc.saw_code {
+        return ("Unknown", 0, 0)
+    }
+    (isa_label_from_rank(acc.max_rank), acc.instructions, acc.undecodable)
+}
+
+priv fn scan_pe_isa(bytes: [u8], file: view binfmt.PeFile, path: str) -> (str, u64, u64) fails { BinError } {
+    if file.header.machine != binfmt.PE_MACHINE_AMD64 {
+        return ("Unknown", 0, 0)
+    }
+    let acc = IsaScanSummary { saw_code: false, max_rank: 1, exec_bytes: 0, instructions: 0, undecodable: 0 }
+    for i in 0u64..file.sections.len() {
+        let sec = file.sections[i]
+        if sec.executable() {
+            let raw_off = sec.pointer_to_raw_data.to_u64()
+            let raw_sz = sec.size_of_raw_data.to_u64()
+            let virt_sz = sec.virtual_size.to_u64()
+            if raw_sz == 0 {
+                if virt_sz > 0 {
+                    fail .Malformed { path: path.clone(), reason: "executable PE section #$i has zero raw data" }
+                }
+            } else {
+                let .Some(raw) = binfmt.span(bytes, raw_off, raw_sz) else {
+                    fail .Malformed { path: path.clone(), reason: "executable PE section #$i runs past file end" }
+                }
+                let span_len = if virt_sz != 0 && virt_sz < raw_sz { virt_sz } else { raw_sz }
+                isa_scan_add(mut acc, raw[0..span_len], bytes.len, path)?
+            }
+        }
+    }
+    if !acc.saw_code {
+        return ("Unknown", 0, 0)
+    }
+    (isa_label_from_rank(acc.max_rank), acc.instructions, acc.undecodable)
+}
+
+priv fn scan_macho_isa(bytes: [u8], file: binfmt.Mach64File, path: str) -> (str, u64, u64) fails { BinError } {
+    if file.header.cputype != binfmt.CPU_TYPE_X86_64 {
+        return ("Unknown", 0, 0)
+    }
+    let .Some(slice) = binfmt.span(bytes, file.slice_offset, file.slice_size) else {
+        fail .Malformed { path: path.clone(), reason: "Mach-O slice runs past file end" }
+    }
+    let acc = IsaScanSummary { saw_code: false, max_rank: 1, exec_bytes: 0, instructions: 0, undecodable: 0 }
+    for i in 0u64..file.sections.len() {
+        let sec = file.sections[i]
+        if sec.executable() && sec.size > 0 {
+            let .Some(raw) = binfmt.span(slice, sec.offset.to_u64(), sec.size) else {
+                fail .Malformed { path: path.clone(), reason: "executable Mach-O section #$i runs past slice end" }
+            }
+            isa_scan_add(mut acc, raw, slice.len, path)?
+        }
+    }
+    if !acc.saw_code {
+        return ("Unknown", 0, 0)
+    }
+    (isa_label_from_rank(acc.max_rank), acc.instructions, acc.undecodable)
+}
+
+priv fn compare_glibc_tag(a: str, b: str) -> Ordering {
+    match binfmt.compare_versions(a, b) {
+        .Some(ord) => ord,
+        .None => {
+            let a_num = binfmt.parse_version(a) is .Some(_)
+            let b_num = binfmt.parse_version(b) is .Some(_)
+            if a_num && !b_num {
+                Ordering.Less
+            } else if !a_num && b_num {
+                Ordering.Greater
+            } else {
+                a.cmp(b)
+            }
+        },
+    }
+}
+
+priv fn sort_and_dedup_glibc(move raw: Vec<str>) -> Vec<str> {
+    if raw.len() <= 1 {
+        return raw
+    }
+    raw.sort_by({ a, b => compare_glibc_tag(a, b) })
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    for v in raw {
+        if out.is_empty() || out[out.len() - 1] != v {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+priv fn inspect_elf64(path: str, bytes: [u8], scan_isa: bool) -> BinInfo fails { BinError } {
+    if bytes.len < 16 {
+        fail .Malformed { path: path.clone(), reason: "truncated ELF header" }
+    }
+    if bytes[4] != binfmt.ELF_CLASS64 {
+        fail .Unsupported { path: path.clone(), reason: "unsupported ELF class (${bytes[4]}); only ELF64 little-endian is supported" }
+    }
+    if bytes[5] != binfmt.ELF_DATA_2LSB {
+        fail .Unsupported { path: path.clone(), reason: "unsupported ELF endianness (${bytes[5]}); only ELF64 little-endian is supported" }
+    }
+    let .Some(elf) = binfmt.parse_elf64(bytes) else {
+        fail .Malformed { path: path.clone(), reason: "malformed or truncated ELF64 image" }
+    }
+
+    let has_interp_phdr = binfmt.find_phdr(elf, binfmt.PT_INTERP) is .Some(_)
+    let interpreter = binfmt.interp(bytes, elf)
+    if has_interp_phdr && interpreter is .None {
+        fail .Malformed { path: path.clone(), reason: "unreadable or unterminated PT_INTERP segment" }
+    }
+
+    let has_dyn_phdr = binfmt.find_phdr(elf, binfmt.PT_DYNAMIC) is .Some(_)
+    let needed: Vec<str> = []
+    let soname: Option<str> = .None
+    let has_relr = false
+    match binfmt.dynamic_info(bytes, elf) {
+        .Some(dyn_info) => {
+            needed = move dyn_info.needed
+            soname = move dyn_info.soname
+            has_relr = dyn_info.has_relr || dyn_info.relr_size > 0
+        },
+        .None => {
+            if has_dyn_phdr {
+                fail .Malformed { path: path.clone(), reason: "malformed or unreadable PT_DYNAMIC table" }
+            }
+        },
+    }
+
+    let stripped = true
+    for i in 0u64..elf.shdrs.len() {
+        let sh = elf.shdrs[i]
+        if sh.sh_type == SHT_SYMTAB {
+            stripped = false
+        }
+        if sh.sh_type == SHT_RELR {
+            has_relr = true
+        }
+    }
+
+    let has_verneed = binfmt.find_section_by_type(elf, binfmt.SHT_GNU_VERNEED) is .Some(_)
+    let max_glibc: Option<str> = .None
+    let glibc_versions: Vec<str> = []
+    match binfmt.glibc_needs(bytes, elf) {
+        .Some(gn) => {
+            if !gn.max.is_empty() {
+                max_glibc = .Some("GLIBC_${gn.max}")
+            }
+            for v in gn.versions.view_of() {
+                if v == "ABI_DT_RELR" {
+                    has_relr = true
+                }
+            }
+            glibc_versions = sort_and_dedup_glibc(move gn.versions)
+        },
+        .None => {
+            if has_verneed {
+                fail .Malformed { path: path.clone(), reason: "malformed or unreadable .gnu.version_r section" }
+            }
+        },
+    }
+
+    let declared_isa: str = if elf.ehdr.e_machine == binfmt.EM_X86_64 {
+        let .Some(note) = binfmt.x86_isa_needed(bytes, elf) else {
+            fail .Malformed { path: path.clone(), reason: "malformed or truncated ELF note / GNU property section" }
+        }
+        declared_isa_from_note(note)
+    } else {
+        "Unknown"
+    }
+
+    let scanned_isa: Option<str> = .None
+    let scanned_instructions: Option<u64> = .None
+    let scanned_undecodable: Option<u64> = .None
+    if scan_isa {
+        let (s_isa, ins, undec) = scan_elf_isa(bytes, elf, path)?
+        scanned_isa = .Some(s_isa)
+        scanned_instructions = .Some(ins)
+        scanned_undecodable = .Some(undec)
+    }
+
+    BinInfo {
+        path: path.clone(),
+        format: "ELF64",
+        arch: elf_arch_name(elf.ehdr.e_machine),
+        endianness: "little",
+        kind: elf_kind_name(elf.ehdr.e_type),
+        interpreter: move interpreter,
+        soname: move soname,
+        needed: move needed,
+        max_glibc: move max_glibc,
+        glibc_versions: move glibc_versions,
+        has_relr,
+        declared_isa,
+        scanned_isa: move scanned_isa,
+        scanned_instructions,
+        scanned_undecodable,
+        stripped,
+        size_bytes: bytes.len,
+        ar_members: .None,
+    }
+}
+
+priv fn pe_has_debug_section(pe: view binfmt.PeFile) -> bool {
+    for i in 0u64..pe.sections.len() {
+        let nm = pe.sections[i].name()
+        if nm == ".debug_i" || nm == ".debug_l" || nm == ".debug_a" || nm.starts_with(".debug") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn inspect_pe(path: str, bytes: [u8], scan_isa: bool) -> BinInfo fails { BinError } {
+    let .Some(pe) = binfmt.parse_pe(bytes) else {
+        fail .Malformed { path: path.clone(), reason: "malformed or truncated PE image" }
+    }
+    let .Some(dlls) = binfmt.try_imported_dlls(bytes, pe) else {
+        fail .Malformed { path: path.clone(), reason: "malformed, truncated, or unmapped PE import directory" }
+    }
+    let stripped = pe.header.pointer_to_symbol_table == 0
+        && pe.header.number_of_symbols == 0
+        && !pe_has_debug_section(pe)
+    let scanned_isa: Option<str> = .None
+    let scanned_instructions: Option<u64> = .None
+    let scanned_undecodable: Option<u64> = .None
+    if scan_isa {
+        let (s_isa, ins, undec) = scan_pe_isa(bytes, pe, path)?
+        scanned_isa = .Some(s_isa)
+        scanned_instructions = .Some(ins)
+        scanned_undecodable = .Some(undec)
+    }
+
+    BinInfo {
+        path: path.clone(),
+        format: if pe.header.pe32_plus { "PE32+" } else { "PE32" },
+        arch: pe_arch_name(pe.header.machine),
+        endianness: "little",
+        kind: pe_kind_name(pe.header.characteristics),
+        interpreter: .None,
+        soname: .None,
+        needed: move dlls,
+        max_glibc: .None,
+        glibc_versions: [],
+        has_relr: false,
+        declared_isa: "Unknown",
+        scanned_isa: move scanned_isa,
+        scanned_instructions,
+        scanned_undecodable,
+        stripped,
+        size_bytes: bytes.len,
+        ar_members: .None,
+    }
+}
+
+priv fn inspect_macho64(path: str, bytes: [u8], scan_isa: bool) -> BinInfo fails { BinError } {
+    let .Some(mach) = binfmt.parse_macho64(bytes) else {
+        fail .Malformed { path: path.clone(), reason: "malformed or truncated Mach-O 64 image" }
+    }
+    let needed = binfmt.linked_dylibs(mach)
+    let soname = binfmt.install_name(mach)
+    let stripped = match mach.symtab {
+        .None => true,
+        .Some(st) => {
+            if st.nsyms == 0 {
+                true
+            } else {
+                match mach.dysymtab {
+                    .Some(ds) => ds.nlocalsym == 0,
+                    .None => false,
+                }
+            }
+        },
+    }
+    let scanned_isa: Option<str> = .None
+    let scanned_instructions: Option<u64> = .None
+    let scanned_undecodable: Option<u64> = .None
+    if scan_isa {
+        let (s_isa, ins, undec) = scan_macho_isa(bytes, mach, path)?
+        scanned_isa = .Some(s_isa)
+        scanned_instructions = .Some(ins)
+        scanned_undecodable = .Some(undec)
+    }
+
+    BinInfo {
+        path: path.clone(),
+        format: "MachO64",
+        arch: macho_arch_name(mach.header.cputype),
+        endianness: "little",
+        kind: macho_kind_name(mach.header.filetype),
+        interpreter: .None,
+        soname: move soname,
+        needed: move needed,
+        max_glibc: .None,
+        glibc_versions: [],
+        has_relr: false,
+        declared_isa: "Unknown",
+        scanned_isa: move scanned_isa,
+        scanned_instructions,
+        scanned_undecodable,
+        stripped,
+        size_bytes: bytes.len,
+        ar_members: .None,
+    }
+}
+
+priv fn max_isa_label(a: str, b: str) -> str {
+    match (isa_rank_from_label(a), isa_rank_from_label(b)) {
+        (.Some(ra), .Some(rb)) => if rb > ra { b.clone() } else { a.clone() },
+        (.None, .Some(_)) => b.clone(),
+        (.Some(_), .None) => a.clone(),
+        (.None, .None) => a.clone(),
+    }
+}
+
+priv fn max_glibc_opt(a: Option<str>, b: Option<str>) -> Option<str> {
+    match (a, b) {
+        (.Some(sa), .Some(sb)) => {
+            let na = binfmt.strip_glibc(sa)
+            let nb = binfmt.strip_glibc(sb)
+            match binfmt.compare_versions(nb, na) {
+                .Some(Ordering.Greater) => .Some(sb.clone()),
+                _ => .Some(sa.clone()),
+            }
+        },
+        (.None, .Some(sb)) => .Some(sb.clone()),
+        (.Some(sa), .None) => .Some(sa.clone()),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn inspect_ar(path: str, bytes: [u8], scan_isa: bool) -> BinInfo fails { BinError } {
+    let .Some(ar) = binfmt.parse_ar(bytes) else {
+        fail .Malformed { path: path.clone(), reason: "malformed or truncated AR archive" }
+    }
+    let obj_count: u64 = 0
+    let arch: str = "none"
+    let endianness: str = "none"
+    let needed: Vec<str> = []
+    let glibc_versions: Vec<str> = []
+    let max_glibc: Option<str> = .None
+    let has_relr = false
+    let declared_isa: str = "Unknown"
+    let scanned_isa: str = "Unknown"
+    let scanned_insns: u64 = 0
+    let scanned_undec: u64 = 0
+    for m in ar.members.view_of() {
+        if m.is_symbol_table || m.is_string_table {
+            continue
+        }
+        obj_count += 1
+        if !ar.thin {
+            if binfmt.span(bytes, m.data_offset, m.size) is .Some(mb) {
+                let mlabel = "${path}(${m.name})"
+                let mres: Result<BinInfo, BinError> = try { .Ok(inspect_non_ar_bytes(mlabel, mb, scan_isa)?) } catch { e => .Err(e) }
+                if mres is .Ok(mi) {
+                    if arch == "none" {
+                        arch = mi.arch.clone()
+                        endianness = mi.endianness.clone()
+                    }
+                    if mi.has_relr { has_relr = true }
+                    max_glibc = max_glibc_opt(max_glibc, mi.max_glibc)
+                    for n in mi.needed.view_of() {
+                        if !needed.contains(n) { needed.push(n.clone()) }
+                    }
+                    for gv in mi.glibc_versions.view_of() {
+                        if !glibc_versions.contains(gv) { glibc_versions.push(gv.clone()) }
+                    }
+                    declared_isa = max_isa_label(declared_isa, mi.declared_isa)
+                    if scan_isa {
+                        if mi.scanned_isa is .Some(si) {
+                            scanned_isa = max_isa_label(scanned_isa, si)
+                        }
+                        scanned_insns += mi.scanned_instructions ?? 0
+                        scanned_undec += mi.scanned_undecodable ?? 0
+                    }
+                }
+            }
+        }
+    }
+    BinInfo {
+        path: path.clone(),
+        format: "AR",
+        arch,
+        endianness,
+        kind: if ar.thin { "THIN_ARCHIVE" } else { "ARCHIVE" },
+        interpreter: .None,
+        soname: .None,
+        needed: move needed,
+        max_glibc: move max_glibc,
+        glibc_versions: move glibc_versions,
+        has_relr,
+        declared_isa,
+        scanned_isa: if scan_isa { .Some(scanned_isa) } else { .None },
+        scanned_instructions: if scan_isa { .Some(scanned_insns) } else { .None },
+        scanned_undecodable: if scan_isa { .Some(scanned_undec) } else { .None },
+        stripped: false,
+        size_bytes: bytes.len,
+        ar_members: .Some(obj_count),
+    }
+}
+
+priv fn inspect_non_ar_bytes(path: str, bytes: [u8], scan_isa: bool) -> BinInfo fails { BinError } {
+    if bytes.len == 0 {
+        fail .Malformed { path: path.clone(), reason: "empty file (0 bytes)" }
+    }
+    if bytes.len >= 4 {
+        let w0 = std.bytes.load_u32_le(bytes, 0)
+        if w0 == binfmt.ELF_MAGIC {
+            return inspect_elf64(path, bytes, scan_isa)?
+        }
+        if w0 == MH_MAGIC_32 || w0 == MH_CIGAM_32 || w0 == MH_CIGAM_64 {
+            fail .Unsupported { path: path.clone(), reason: "unsupported Mach-O variant (only little-endian Mach-O 64 / universal is supported)" }
+        }
+    }
+    if bytes.len >= 2 && std.bytes.load_u16_le(bytes, 0) == binfmt.PE_DOS_MAGIC {
+        return inspect_pe(path, bytes, scan_isa)?
+    }
+    if !(binfmt.mach_magic(bytes) is .Other) {
+        return inspect_macho64(path, bytes, scan_isa)?
+    }
+    fail .Malformed { path: path.clone(), reason: "unrecognized or unsupported binary format" }
+}
+
+/// Inspects raw binary bytes from `path` (ELF64, PE32, PE32+, Mach-O 64, or AR).
+/// Fails closed with `BinError.Malformed` or `BinError.Unsupported` on invalid inputs.
+pub fn inspect_bytes(path: str, bytes: [u8], scan_isa: bool) -> BinInfo fails { BinError } {
+    if bytes.len == 0 {
+        fail .Malformed { path: path.clone(), reason: "empty file (0 bytes)" }
+    }
+    if bytes.len >= 8 {
+        let m8 = std.bytes.load_u64_le(bytes, 0)
+        if m8 == AR_MAGIC_LE || m8 == AR_THIN_MAGIC_LE {
+            return inspect_ar(path, bytes, scan_isa)?
+        }
+    }
+    inspect_non_ar_bytes(path, bytes, scan_isa)?
+}
+
+priv fn is_path_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+priv fn is_user_initial(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn scan_ascii_run_end(sec: [u8], at: u64) -> u64 {
+    let end = at
+    while end < sec.len && binfmt.is_printable(sec[end]) {
+        end += 1
+    }
+    end
+}
+
+priv fn scan_utf16_run_end(sec: [u8], at: u64) -> u64 {
+    let end = at
+    while end + 1 < sec.len && binfmt.is_printable(sec[end]) && sec[end + 1] == 0 {
+        end += 2
+    }
+    end
+}
+
+priv fn decode_utf16_ascii(sec: [u8], start: u64, end: u64) -> str {
+    let chars = (end - start) / 2
+    let buf: Vec<u8> = Vec.with_capacity(chars)
+    let p = start
+    while p + 1 < end {
+        buf.push(sec[p])
+        p += 2
+    }
+    buf.into_str_lossy()
+}
+
+priv fn brew_exempt_root() -> str {
+    std.text.concat("/home", "/linuxbrew/.linuxbrew")
+}
+
+priv fn is_brew_exempt_at(text: str, hit: u64) -> bool {
+    let root = brew_exempt_root()
+    let rest_len = text.len() - hit
+    rest_len >= root.len() && text[hit..hit + root.len()] == root
+}
+
+priv fn find_valid_home_leak_in_text(text: str, needle: str) -> Option<(u64, str)> {
+    let exempt = brew_exempt_root()
+    let at: u64 = 0
+    while at < text.len() {
+        let hit = text.find_from(needle, at) catch { NotFound => return .None }
+        if is_brew_exempt_at(text, hit) {
+            at = hit + exempt.len()
+            continue
+        }
+        let before_ok = hit == 0 || !is_path_ident_byte(text.byte(hit - 1))
+        let after = hit + needle.len()
+        let after_ok = after < text.len() && is_user_initial(text.byte(after))
+        if before_ok && after_ok {
+            let end = after
+            while end < text.len() && end - hit < MAX_SNIPPET_BYTES {
+                let c = text.byte(end)
+                if c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '>' || c == '<' {
+                    break
+                }
+                end += 1
+            }
+            return .Some((hit, text[hit..end].clone()))
+        }
+        at = hit + 1
+    }
+    .None
+}
+
+priv fn scan_slice_home_leaks(
+    path: str,
+    section_label: Option<str>,
+    base_off: u64,
+    sec: [u8],
+    mut findings: Vec<CheckFinding>,
+) {
+    if sec.len < 6 || findings.len() >= MAX_LEAK_FINDINGS_PER_FILE {
+        return ()
+    }
+    let needles: [str; 5] = ["/home/", "/Users/", "/users/", "\\Users\\", "\\users\\"]
+    let leaks = binfmt.scan_leaks(sec, needles)
+    for lk in leaks {
+        if findings.len() >= MAX_LEAK_FINDINGS_PER_FILE {
+            break
+        }
+        let text = if lk.utf16 {
+            let end = scan_utf16_run_end(sec, lk.offset)
+            decode_utf16_ascii(sec, lk.offset, end)
+        } else {
+            let end = scan_ascii_run_end(sec, lk.offset)
+            std.text.from_utf8_lossy(sec[lk.offset..end])
+        }
+        if find_valid_home_leak_in_text(text, lk.needle) is .Some((rel_hit, snippet)) {
+            let enc = if lk.utf16 { "utf16" } else { "ascii" }
+            let stride: u64 = if lk.utf16 { 2 } else { 1 }
+            let sec_str = match section_label {
+                .Some(s) => s.clone(),
+                .None => "<image>",
+            }
+            findings.push(CheckFinding {
+                path: path.clone(),
+                rule: "no-home-paths",
+                detail: "leaked home path '$snippet' ($enc) in $sec_str",
+                section: match section_label { .Some(s) => .Some(s.clone()), .None => .None },
+                offset: .Some(base_off + lk.offset + rel_hit * stride),
+            })
+        }
+    }
+}
+
+priv fn scan_home_path_leaks(path: str, bytes: [u8], mut findings: Vec<CheckFinding>) {
+    if binfmt.parse_elf64(bytes) is .Some(elf) {
+        if elf.shdrs.is_empty() {
+            scan_slice_home_leaks(path, .None, 0, bytes, mut findings)
+            return ()
+        }
+        for i in 0u64..elf.shdrs.len() {
+            if findings.len() >= MAX_LEAK_FINDINGS_PER_FILE {
+                break
+            }
+            let sh = elf.shdrs[i]
+            if sh.sh_type == SHT_NOBITS || (sh.sh_flags & SHF_EXECINSTR) != 0 {
+                continue
+            }
+            if binfmt.section_bytes(bytes, elf, i) is .Some(sec) {
+                let name = binfmt.section_name(bytes, elf, i) ?? "section#$i"
+                scan_slice_home_leaks(path, .Some(name), sh.sh_offset, sec, mut findings)
+            }
+        }
+        return ()
+    }
+    if binfmt.parse_pe(bytes) is .Some(pe) {
+        if pe.sections.is_empty() {
+            scan_slice_home_leaks(path, .None, 0, bytes, mut findings)
+            return ()
+        }
+        for i in 0u64..pe.sections.len() {
+            if findings.len() >= MAX_LEAK_FINDINGS_PER_FILE {
+                break
+            }
+            let sec = pe.sections[i]
+            if sec.executable() || sec.size_of_raw_data == 0 {
+                continue
+            }
+            if binfmt.span(bytes, sec.pointer_to_raw_data.to_u64(), sec.size_of_raw_data.to_u64()) is .Some(raw) {
+                scan_slice_home_leaks(path, .Some(sec.name()), sec.pointer_to_raw_data.to_u64(), raw, mut findings)
+            }
+        }
+        return ()
+    }
+    if binfmt.parse_macho64(bytes) is .Some(mach) {
+        if mach.sections.is_empty() {
+            scan_slice_home_leaks(path, .None, 0, bytes, mut findings)
+            return ()
+        }
+        if binfmt.span(bytes, mach.slice_offset, mach.slice_size) is .Some(slice) {
+            for i in 0u64..mach.sections.len() {
+                if findings.len() >= MAX_LEAK_FINDINGS_PER_FILE {
+                    break
+                }
+                let sec = mach.sections[i]
+                if sec.executable() || sec.size == 0 {
+                    continue
+                }
+                if binfmt.span(slice, sec.offset.to_u64(), sec.size) is .Some(raw) {
+                    let label = "${sec.segment_name()},${sec.name()}"
+                    scan_slice_home_leaks(path, .Some(label), mach.slice_offset + sec.offset.to_u64(), raw, mut findings)
+                }
+            }
+        }
+        return ()
+    }
+    scan_slice_home_leaks(path, .None, 0, bytes, mut findings)
+}
+
+priv fn elf_links_libc(info: BinInfo) -> bool {
+    if info.interpreter is .Some(_) {
+        return true
+    }
+    for name in info.needed.view_of() {
+        if name.starts_with("libc.so") {
+            return true
+        }
+        for dso in GLIBC_NEEDED_DSOS {
+            if name == dso {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn policy_has_binary_checks(policy: CheckPolicy) -> bool {
+    policy.no_relr || policy.max_glibc.is_some() || policy.max_isa.is_some() || policy.no_home_paths
+}
+
+priv fn check_ar_bytes(path: str, bytes: [u8], policy: CheckPolicy, move info: BinInfo) -> FileCheckResult fails { BinError } {
+    let .Some(ar) = binfmt.parse_ar(bytes) else {
+        fail .Malformed { path: path.clone(), reason: "malformed or truncated AR archive" }
+    }
+    let findings: Vec<CheckFinding> = []
+    let complete = true
+    let has_policies = policy_has_binary_checks(policy)
+
+    if ar.thin {
+        complete = false
+        if has_policies {
+            findings.push(CheckFinding {
+                path: path.clone(),
+                rule: "archive-incomplete",
+                detail: "thin AR archive references external member files that cannot be inspected (fail closed)",
+                section: .None,
+                offset: .None,
+            })
+        }
+        return FileCheckResult {
+            info: move info,
+            complete,
+            compliant: findings.is_empty() && complete,
+            findings: move findings,
+        }
+    }
+
+    let member_count: u64 = 0
+    for m in ar.members.view_of() {
+        if m.is_symbol_table || m.is_string_table {
+            continue
+        }
+        member_count += 1
+        let mlabel = "${path}(${m.name})"
+        let .Some(mb) = binfmt.span(bytes, m.data_offset, m.size) else {
+            complete = false
+            findings.push(CheckFinding {
+                path: mlabel,
+                rule: "archive-incomplete",
+                detail: "AR member '${m.name}' exceeds archive byte bounds",
+                section: .None,
+                offset: .Some(m.data_offset),
+            })
+            continue
+        }
+        let mres: Result<FileCheckResult, BinError> = try {
+            .Ok(check_non_ar_bytes(mlabel, mb, policy)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move mres {
+            .Ok(mr) => {
+                if !mr.complete { complete = false }
+                for f in move mr.findings {
+                    findings.push(CheckFinding {
+                        path: path.clone(),
+                        rule: f.rule,
+                        detail: "member '${m.name}': ${f.detail}",
+                        section: f.section,
+                        offset: f.offset,
+                    })
+                }
+            },
+            .Err(_) => {
+                if policy.no_home_paths {
+                    scan_slice_home_leaks(path, .Some("member:${m.name}"), m.data_offset, mb, mut findings)
+                }
+                if policy.no_relr || policy.max_glibc.is_some() || policy.max_isa.is_some() {
+                    complete = false
+                    findings.push(CheckFinding {
+                        path: path.clone(),
+                        rule: "archive-unverifiable",
+                        detail: "AR member '${m.name}' is not a supported ELF64/PE/Mach-O binary; policy cannot be certified (fail closed)",
+                        section: .None,
+                        offset: .Some(m.data_offset),
+                    })
+                }
+            },
+        }
+    }
+
+    if member_count == 0 && (policy.no_relr || policy.max_glibc.is_some() || policy.max_isa.is_some()) {
+        complete = false
+        findings.push(CheckFinding {
+            path: path.clone(),
+            rule: "archive-incomplete",
+            detail: "AR archive has no inspectable object members to verify requested policy (fail closed)",
+            section: .None,
+            offset: .None,
+        })
+    }
+
+    let compliant = findings.is_empty() && complete
+    FileCheckResult { info: move info, complete, compliant, findings: move findings }
+}
+
+/// Evaluates `CheckPolicy` against raw binary bytes from `path`.
+/// Fails with `BinError` (rc=2) on malformed/unsupported inputs; policy violations return
+/// `FileCheckResult { compliant: false, findings: [...] }` (rc=1).
+pub fn check_bytes(path: str, bytes: [u8], policy: CheckPolicy) -> FileCheckResult fails { BinError } {
+    let need_isa_scan = policy.scan_isa || (policy.max_isa is .Some(_))
+    let info = inspect_bytes(path, bytes, need_isa_scan)?
+    if info.format == "AR" {
+        return check_ar_bytes(path, bytes, policy, move info)?
+    }
+    check_non_ar_with_info(path, bytes, policy, move info)
+}
+
+priv fn check_non_ar_bytes(path: str, bytes: [u8], policy: CheckPolicy) -> FileCheckResult fails { BinError } {
+    let need_isa_scan = policy.scan_isa || (policy.max_isa is .Some(_))
+    let info = inspect_non_ar_bytes(path, bytes, need_isa_scan)?
+    check_non_ar_with_info(path, bytes, policy, move info)
+}
+
+priv fn check_non_ar_with_info(path: str, bytes: [u8], policy: CheckPolicy, move info: BinInfo) -> FileCheckResult {
+    let findings: Vec<CheckFinding> = []
+
+    if policy.no_relr && info.has_relr {
+        findings.push(CheckFinding {
+            path: path.clone(),
+            rule: "no-relr",
+            detail: "RELR packed relative relocations present (pre-glibc-2.36 loaders cannot run this binary)",
+            section: .None,
+            offset: .None,
+        })
+    }
+
+    if policy.max_glibc is .Some(ceiling) {
+        if info.format == "ELF64" {
+            for v in info.glibc_versions.view_of() {
+                if v != "ABI_DT_RELR" && binfmt.parse_version(v) is .None {
+                    findings.push(CheckFinding {
+                        path: path.clone(),
+                        rule: "max-glibc",
+                        detail: "non-numeric symbol version GLIBC_$v cannot be verified against ceiling $ceiling",
+                        section: .Some(".gnu.version_r"),
+                        offset: .None,
+                    })
+                }
+            }
+            match info.max_glibc {
+                .Some(max_full) => {
+                    let max_num = binfmt.strip_glibc(max_full)
+                    let exceeds = match binfmt.compare_versions(max_num, ceiling) {
+                        .Some(ord) => ord is Ordering.Greater,
+                        .None => true,
+                    }
+                    if exceeds {
+                        findings.push(CheckFinding {
+                            path: path.clone(),
+                            rule: "max-glibc",
+                            detail: "max GLIBC $max_full exceeds allowed ceiling $ceiling",
+                            section: .Some(".gnu.version_r"),
+                            offset: .None,
+                        })
+                    }
+                },
+                .None => {
+                    if elf_links_libc(info) {
+                        findings.push(CheckFinding {
+                            path: path.clone(),
+                            rule: "max-glibc",
+                            detail: "dynamically linked ELF exposes no GLIBC symbol versions (fail closed)",
+                            section: .None,
+                            offset: .None,
+                        })
+                    }
+                },
+            }
+        }
+    }
+
+    if policy.max_isa is .Some(max_lvl) {
+        let max_rank = max_lvl.rank()
+        if isa_rank_from_label(info.declared_isa) is .Some(dr) {
+            if dr > max_rank {
+                findings.push(CheckFinding {
+                    path: path.clone(),
+                    rule: "max-isa",
+                    detail: "declared ISA ${info.declared_isa} exceeds allowed ceiling ${max_lvl.label()}",
+                    section: .Some(".note.gnu.property"),
+                    offset: .None,
+                })
+            }
+        }
+        if info.arch == "x86_64" {
+            let undec = info.scanned_undecodable ?? 0
+            if undec > 0 {
+                findings.push(CheckFinding {
+                    path: path.clone(),
+                    rule: "max-isa",
+                    detail: "$undec undecodable byte(s) in executable section(s); fail closed",
+                    section: .Some(".text"),
+                    offset: .None,
+                })
+            }
+            match info.scanned_isa {
+                .Some(sc_label) => {
+                    match isa_rank_from_label(sc_label) {
+                        .Some(sr) => {
+                            if sr > max_rank {
+                                findings.push(CheckFinding {
+                                    path: path.clone(),
+                                    rule: "max-isa",
+                                    detail: "scanned ISA $sc_label exceeds allowed ceiling ${max_lvl.label()}",
+                                    section: .Some(".text"),
+                                    offset: .None,
+                                })
+                            }
+                        },
+                        .None => {
+                            if info.kind == "EXEC" || info.kind == "DYN" || info.kind == "DLL" || info.kind == "DYLIB" {
+                                findings.push(CheckFinding {
+                                    path: path.clone(),
+                                    rule: "max-isa",
+                                    detail: "no executable x86_64 code section found to verify ISA ceiling",
+                                    section: .None,
+                                    offset: .None,
+                                })
+                            }
+                        },
+                    }
+                },
+                .None => {
+                    findings.push(CheckFinding {
+                        path: path.clone(),
+                        rule: "max-isa",
+                        detail: "ISA instruction scan unavailable",
+                        section: .None,
+                        offset: .None,
+                    })
+                },
+            }
+        }
+    }
+
+    if policy.no_home_paths {
+        scan_home_path_leaks(path, bytes, mut findings)
+    }
+
+    let compliant = findings.is_empty()
+    FileCheckResult { info: move info, complete: true, compliant, findings: move findings }
+}
+
+priv fn push_field_diff(mut diffs: Vec<FieldDiff>, field: str, a: str, b: str) {
+    if a != b {
+        diffs.push(FieldDiff { field: field.clone(), from: a.clone(), to: b.clone() })
+    }
+}
+
+priv fn opt_str_or_none(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => "none",
+    }
+}
+
+priv fn bool_label(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn vec_diff(a: [str], b: [str]) -> (Vec<str>, Vec<str>) {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for item in b {
+        let found = for prev in a {
+            if prev == item {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found && !added.contains(item) {
+            added.push(item.clone())
+        }
+    }
+    for item in a {
+        let found = for next in b {
+            if next == item {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found && !removed.contains(item) {
+            removed.push(item.clone())
+        }
+    }
+    (added, removed)
+}
+
+/// Computes a structured ABI, dependency, GLIBC, RELR, ISA, and size delta between `a` and `b`.
+pub fn compare_infos(a: BinInfo, b: BinInfo) -> CompareReport {
+    let diffs: Vec<FieldDiff> = []
+    push_field_diff(mut diffs, "format", a.format, b.format)
+    push_field_diff(mut diffs, "arch", a.arch, b.arch)
+    push_field_diff(mut diffs, "endianness", a.endianness, b.endianness)
+    push_field_diff(mut diffs, "kind", a.kind, b.kind)
+    push_field_diff(mut diffs, "interpreter", opt_str_or_none(a.interpreter), opt_str_or_none(b.interpreter))
+    push_field_diff(mut diffs, "soname", opt_str_or_none(a.soname), opt_str_or_none(b.soname))
+    push_field_diff(mut diffs, "max_glibc", opt_str_or_none(a.max_glibc), opt_str_or_none(b.max_glibc))
+    push_field_diff(mut diffs, "has_relr", bool_label(a.has_relr), bool_label(b.has_relr))
+    push_field_diff(mut diffs, "declared_isa", a.declared_isa, b.declared_isa)
+    if a.scanned_isa is .Some(_) || b.scanned_isa is .Some(_) {
+        push_field_diff(mut diffs, "scanned_isa", opt_str_or_none(a.scanned_isa), opt_str_or_none(b.scanned_isa))
+    }
+    push_field_diff(mut diffs, "stripped", bool_label(a.stripped), bool_label(b.stripped))
+
+    let (needed_added, needed_removed) = vec_diff(a.needed.view_of(), b.needed.view_of())
+    let (glibc_added, glibc_removed) = vec_diff(a.glibc_versions.view_of(), b.glibc_versions.view_of())
+    let abi_changed = !diffs.is_empty()
+        || !needed_added.is_empty()
+        || !needed_removed.is_empty()
+        || !glibc_added.is_empty()
+        || !glibc_removed.is_empty()
+    let size_delta_bytes = b.size_bytes.to_i64() - a.size_bytes.to_i64()
+
+    CompareReport {
+        path_a: a.path.clone(),
+        path_b: b.path.clone(),
+        abi_changed,
+        size_a: a.size_bytes,
+        size_b: b.size_bytes,
+        size_delta_bytes,
+        field_diffs: move diffs,
+        needed_added: move needed_added,
+        needed_removed: move needed_removed,
+        glibc_added: move glibc_added,
+        glibc_removed: move glibc_removed,
+    }
+}

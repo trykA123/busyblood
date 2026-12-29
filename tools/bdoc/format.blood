@@ -1,0 +1,404 @@
+/// Compact RFC 8259 JSON and human-readable text formatters for `bdoc`.
+namespace bdoc
+
+priv const HEX_LOWER: str = "0123456789abcdef"
+
+/// Out-of-line append helpers to prevent `--opt 3` capacity-growth inlining bloat.
+@inline(never)
+pub fn w_s(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+}
+
+@inline(never)
+pub fn w_b(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(b)
+}
+
+@inline(never)
+pub fn w_bs(mut out: std.bytes.Bytes, bs: [u8]) {
+    out.push_bytes(bs)
+}
+
+/// Converts already-validated UTF-8 bytes into an owned `str` without pulling `from_utf8_lossy`.
+@inline(never)
+pub fn utf8_str(bs: [u8]) -> str {
+    std.text.from_utf8_slice(bs) catch {
+        std.Malformed { .. } => "?",
+    }
+}
+
+/// Consumes a `Bytes` buffer of valid UTF-8 into an owned `str`.
+@inline(never)
+pub fn buf_to_str(out: std.bytes.Bytes) -> str {
+    utf8_str(out.view_of())
+}
+
+/// Concatenates two strings out-of-line to avoid `str_join_alloc` bloat at call sites.
+@inline(never)
+pub fn cat2(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    w_s(mut out, a)
+    w_s(mut out, b)
+    buf_to_str(out)
+}
+
+@inline(never)
+pub fn cat3(a: str, b: str, c: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    w_s(mut out, a)
+    w_s(mut out, b)
+    w_s(mut out, c)
+    buf_to_str(out)
+}
+
+/// Appends decimal representation of `v`.
+@inline(never)
+pub fn push_dec_u64(mut out: std.bytes.Bytes, v0: u64) {
+    let v = v0
+    if v == 0 {
+        w_b(mut out, '0')
+        return
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    let pos: u64 = 20
+    while v > 0 {
+        pos -= 1
+        buf[pos] = (48u64 + (v % 10)).to_u8()
+        v /= 10
+    }
+    w_bs(mut out, buf[pos..20])
+}
+
+/// Appends a quoted RFC 8259 JSON string directly from raw UTF-8 bytes.
+@inline(never)
+pub fn push_json_bytes(mut out: std.bytes.Bytes, bs: [u8]) {
+    let hex: [u8] = HEX_LOWER
+    w_b(mut out, '"')
+    let seg: u64 = 0
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            if i > seg {
+                w_bs(mut out, bs[seg..i])
+            }
+            if b == '"' { w_s(mut out, "\\\"") }
+            else if b == '\\' { w_s(mut out, "\\\\") }
+            else if b == '\n' { w_s(mut out, "\\n") }
+            else if b == '\r' { w_s(mut out, "\\r") }
+            else if b == '\t' { w_s(mut out, "\\t") }
+            else if b == 0x08u8 { w_s(mut out, "\\b") }
+            else if b == 0x0cu8 { w_s(mut out, "\\f") }
+            else {
+                w_s(mut out, "\\u00")
+                w_b(mut out, hex[(b >> 4u8).to_u64()])
+                w_b(mut out, hex[(b & 0x0fu8).to_u64()])
+            }
+            seg = i + 1
+        }
+    }
+    if seg < bs.len {
+        w_bs(mut out, bs[seg..bs.len])
+    }
+    w_b(mut out, '"')
+}
+
+@inline(never)
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    push_json_bytes(mut out, bs)
+}
+
+@inline(never)
+priv fn key_only(mut out: std.bytes.Bytes, k: str, first: bool) {
+    if !first { w_b(mut out, ',') }
+    push_json_str(mut out, k)
+    w_b(mut out, ':')
+}
+
+@inline(never)
+priv fn kv_str(mut out: std.bytes.Bytes, k: str, v: str, first: bool) {
+    key_only(mut out, k, first)
+    push_json_str(mut out, v)
+}
+
+@inline(never)
+priv fn kv_u64(mut out: std.bytes.Bytes, k: str, v: u64, first: bool) {
+    key_only(mut out, k, first)
+    push_dec_u64(mut out, v)
+}
+
+@inline(never)
+priv fn kv_bool(mut out: std.bytes.Bytes, k: str, v: bool, first: bool) {
+    key_only(mut out, k, first)
+    w_s(mut out, if v { "true" } else { "false" })
+}
+
+@inline(never)
+priv fn push_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    w_b(mut out, '[')
+    for i in 0..items.len {
+        if i > 0 { w_b(mut out, ',') }
+        push_json_str(mut out, items[i])
+    }
+    w_b(mut out, ']')
+}
+
+/// Formats `bdoc toc` output as compact JSON.
+@inline(never)
+pub fn format_toc_json(source: str, headings: [Heading], max_level: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let kept: u64 = 0
+    for i in 0..headings.len {
+        if headings[i].level <= max_level {
+            kept += 1
+        }
+    }
+    w_b(mut out, '{')
+    kv_str(mut out, "source", source, true)
+    kv_u64(mut out, "heading_count", kept, false)
+    key_only(mut out, "headings", false)
+    w_b(mut out, '[')
+    let first = true
+    for i in 0..headings.len {
+        let h = headings[i]
+        if h.level > max_level {
+            continue
+        }
+        if !first { w_b(mut out, ',') }
+        first = false
+        w_b(mut out, '{')
+        kv_u64(mut out, "level", h.level, true)
+        kv_str(mut out, "title", h.title, false)
+        kv_str(mut out, "slug", h.slug, false)
+        kv_u64(mut out, "start_line", h.start_line, false)
+        kv_u64(mut out, "end_line", h.end_line, false)
+        kv_u64(mut out, "start_byte", h.start_byte, false)
+        kv_u64(mut out, "end_byte", h.end_byte, false)
+        w_b(mut out, '}')
+    }
+    w_s(mut out, "]}\n")
+    out
+}
+
+/// Formats `bdoc toc` output as concise indented outline text.
+@inline(never)
+pub fn format_toc_text(headings: [Heading], max_level: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..headings.len {
+        let h = headings[i]
+        if h.level > max_level {
+            continue
+        }
+        let ind = if h.level > 1 { (h.level - 1) * 2 } else { 0 }
+        for _ in 0..ind {
+            w_b(mut out, ' ')
+        }
+        w_b(mut out, 'H')
+        push_dec_u64(mut out, h.level)
+        w_b(mut out, ' ')
+        w_s(mut out, h.title)
+        w_s(mut out, " (#")
+        w_s(mut out, h.slug)
+        w_s(mut out, ") [L")
+        push_dec_u64(mut out, h.start_line)
+        w_s(mut out, "-L")
+        push_dec_u64(mut out, h.end_line)
+        w_s(mut out, ", B")
+        push_dec_u64(mut out, h.start_byte)
+        w_s(mut out, "..")
+        push_dec_u64(mut out, h.end_byte)
+        w_s(mut out, "]\n")
+    }
+    out
+}
+
+/// Formats `bdoc slice --json` output with exact byte-faithful `content`.
+@inline(never)
+pub fn format_slice_json(
+    source: str,
+    h: Heading,
+    end_line: u64,
+    end_byte: u64,
+    no_children: bool,
+    content_bytes: [u8],
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    w_b(mut out, '{')
+    kv_str(mut out, "source", source, true)
+    kv_u64(mut out, "level", h.level, false)
+    kv_str(mut out, "title", h.title, false)
+    kv_str(mut out, "slug", h.slug, false)
+    kv_u64(mut out, "start_line", h.start_line, false)
+    kv_u64(mut out, "end_line", end_line, false)
+    kv_u64(mut out, "start_byte", h.start_byte, false)
+    kv_u64(mut out, "end_byte", end_byte, false)
+    kv_bool(mut out, "no_children", no_children, false)
+    key_only(mut out, "content", false)
+    push_json_bytes(mut out, content_bytes)
+    w_s(mut out, "}\n")
+    out
+}
+
+/// Formats `bdoc tables --json` output (`headers`, `alignments`, `rows`).
+@inline(never)
+pub fn format_tables_json(source: str, tables: [Table], indices: [u64]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    w_b(mut out, '{')
+    kv_str(mut out, "source", source, true)
+    kv_u64(mut out, "table_count", indices.len, false)
+    key_only(mut out, "tables", false)
+    w_b(mut out, '[')
+    for pos in 0..indices.len {
+        if pos > 0 { w_b(mut out, ',') }
+        let t = tables[indices[pos]]
+        w_b(mut out, '{')
+        kv_u64(mut out, "index", pos, true)
+        kv_u64(mut out, "start_line", t.start_line, false)
+        kv_u64(mut out, "end_line", t.end_line, false)
+        kv_str(mut out, "section", t.section, false)
+        key_only(mut out, "headers", false)
+        push_str_array(mut out, t.headers.view_of())
+        key_only(mut out, "alignments", false)
+        push_str_array(mut out, t.alignments.view_of())
+        key_only(mut out, "rows", false)
+        w_b(mut out, '[')
+        for r in 0..t.rows.len() {
+            if r > 0 { w_b(mut out, ',') }
+            push_str_array(mut out, t.rows[r].view_of())
+        }
+        w_s(mut out, "]}")
+    }
+    w_s(mut out, "]}\n")
+    out
+}
+
+@inline(never)
+priv fn write_pipe_row(mut out: std.bytes.Bytes, cells: [str]) {
+    w_s(mut out, "  | ")
+    for c in 0..cells.len {
+        if c > 0 { w_s(mut out, " | ") }
+        w_s(mut out, cells[c])
+    }
+    w_s(mut out, " |\n")
+}
+
+/// Formats `bdoc tables` output as compact human-readable text.
+@inline(never)
+pub fn format_tables_text(tables: [Table], indices: [u64]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for pos in 0..indices.len {
+        let t = tables[indices[pos]]
+        w_s(mut out, "table #")
+        push_dec_u64(mut out, pos)
+        w_s(mut out, " (L")
+        push_dec_u64(mut out, t.start_line)
+        w_s(mut out, "-L")
+        push_dec_u64(mut out, t.end_line)
+        w_s(mut out, ", ")
+        push_dec_u64(mut out, t.headers.len())
+        w_s(mut out, " cols, ")
+        push_dec_u64(mut out, t.rows.len())
+        w_s(mut out, " rows):\n")
+        write_pipe_row(mut out, t.headers.view_of())
+        for r in 0..t.rows.len() {
+            write_pipe_row(mut out, t.rows[r].view_of())
+        }
+    }
+    out
+}
+
+/// Formats `bdoc check --json` output.
+@inline(never)
+pub fn format_check_json(results: [FileCheckResult]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let all_ok = true
+    let total_local: u64 = 0
+    let total_ext: u64 = 0
+    let total_broken: u64 = 0
+    let total_open: u64 = 0
+    let total_done: u64 = 0
+    for i in 0..results.len {
+        let r = results[i]
+        if !r.ok { all_ok = false }
+        total_local += r.local_links
+        total_ext += r.external_links
+        total_broken += r.broken_links
+        total_open += r.tasks_open
+        total_done += r.tasks_done
+    }
+    w_b(mut out, '{')
+    kv_bool(mut out, "ok", all_ok, true)
+    kv_u64(mut out, "files_checked", results.len, false)
+    kv_u64(mut out, "total_links", total_local + total_ext, false)
+    kv_u64(mut out, "local_links", total_local, false)
+    kv_u64(mut out, "external_links", total_ext, false)
+    kv_u64(mut out, "broken_links", total_broken, false)
+    kv_u64(mut out, "tasks_open", total_open, false)
+    kv_u64(mut out, "tasks_done", total_done, false)
+    key_only(mut out, "files", false)
+    w_b(mut out, '[')
+    for i in 0..results.len {
+        if i > 0 { w_b(mut out, ',') }
+        let r = results[i]
+        w_b(mut out, '{')
+        kv_str(mut out, "file", r.file, true)
+        kv_bool(mut out, "ok", r.ok, false)
+        kv_u64(mut out, "local_links", r.local_links, false)
+        kv_u64(mut out, "external_links", r.external_links, false)
+        kv_u64(mut out, "broken_links", r.broken_links, false)
+        kv_u64(mut out, "tasks_open", r.tasks_open, false)
+        kv_u64(mut out, "tasks_done", r.tasks_done, false)
+        key_only(mut out, "issues", false)
+        w_b(mut out, '[')
+        for j in 0..r.issues.len() {
+            if j > 0 { w_b(mut out, ',') }
+            let iss = r.issues[j]
+            w_b(mut out, '{')
+            kv_str(mut out, "file", iss.file, true)
+            kv_u64(mut out, "line", iss.line, false)
+            kv_str(mut out, "target", iss.target, false)
+            kv_str(mut out, "kind", iss.kind, false)
+            kv_str(mut out, "message", iss.message, false)
+            w_b(mut out, '}')
+        }
+        w_s(mut out, "]}")
+    }
+    w_s(mut out, "]}\n")
+    out
+}
+
+/// Formats `bdoc check` output as concise human-readable text.
+@inline(never)
+pub fn format_check_text(results: [FileCheckResult]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..results.len {
+        let r = results[i]
+        w_s(mut out, r.file)
+        w_s(mut out, if r.ok { ": ok, local_links=" } else { ": broken, local_links=" })
+        push_dec_u64(mut out, r.local_links)
+        w_s(mut out, ", external_links=")
+        push_dec_u64(mut out, r.external_links)
+        w_s(mut out, ", broken=")
+        push_dec_u64(mut out, r.broken_links)
+        w_s(mut out, ", tasks_open=")
+        push_dec_u64(mut out, r.tasks_open)
+        w_s(mut out, ", tasks_done=")
+        push_dec_u64(mut out, r.tasks_done)
+        w_b(mut out, '\n')
+        for j in 0..r.issues.len() {
+            let iss = r.issues[j]
+            w_s(mut out, "  ")
+            w_s(mut out, iss.file)
+            w_b(mut out, ':')
+            push_dec_u64(mut out, iss.line)
+            w_s(mut out, " [")
+            w_s(mut out, iss.kind)
+            w_s(mut out, "] ")
+            w_s(mut out, iss.target)
+            w_s(mut out, " (")
+            w_s(mut out, iss.message)
+            w_s(mut out, ")\n")
+        }
+    }
+    out
+}

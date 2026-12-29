@@ -1,0 +1,801 @@
+/// Unit and CLI integration tests for `byq`.
+namespace byq
+
+priv fn doc_first_to_json(input: [u8], pretty: bool) -> str fails { yaml.Error, QueryError } {
+    doc_first_to_json_bytes_with_key(input, pretty, false, btest.test_sip_key())?.into_str_lossy()
+}
+
+priv fn doc_get(input: [u8], path: str, opts: GetOptions) -> str fails { yaml.Error, QueryError } {
+    doc_get_bytes_with_key(input, path, opts, false, btest.test_sip_key())?.into_str_lossy()
+}
+
+priv fn doc_keys(input: [u8], path: str) -> Vec<str> fails { yaml.Error, QueryError } {
+    doc_keys_with_key(input, path, btest.test_sip_key())?
+}
+
+priv fn doc_all_to_json(input: [u8], opts: DocsOptions) -> str fails { yaml.Error, QueryError } {
+    doc_all_to_json_bytes_with_key(input, opts, btest.test_sip_key())?.into_str_lossy()
+}
+
+priv fn json_field(v: std.json.Value, k: str) -> std.json.Value fails { QueryError } {
+    let .Some(found) = v.get_view(k) else {
+        fail QueryError { msg: "missing JSON field: $k" }
+    }
+    found.to_owned()
+}
+
+priv fn json_at(v: std.json.Value, i: u64) -> std.json.Value fails { QueryError } {
+    let .Some(found) = v.at_view(i) else {
+        fail QueryError { msg: "missing JSON index: $i" }
+    }
+    found.to_owned()
+}
+
+test "doc_first_to_json converts YAML 1.2.2 Core Schema scalars faithfully" {
+    let yml = "n1: null\nn2: ~\nn3:\nb1: true\nb2: False\ni1: -42\ni2: 0x10\ni3: 0o10\nu_big: 18446744073709551615\nf1: 3.5\nf_inf: .inf\nf_nan: .nan\ns1: \"true\"\ns2: '123'\ns3: \"line1\\n\\\"quoted\\\"\"\ns4: !!str 42\nseq: [1, two, null]\n"
+    let b: [u8] = yml
+    let json = doc_first_to_json(b, false)?
+    let val = std.json.Value.parse(json)?
+    assert json_field(val, "n1")?.is_null()
+    assert json_field(val, "n2")?.is_null()
+    assert json_field(val, "n3")?.is_null()
+    assert json_field(val, "b1")?.as_bool() == .Some(true)
+    assert json_field(val, "b2")?.as_bool() == .Some(false)
+    assert json_field(val, "i1")?.as_i64() == .Some(-42)
+    assert json_field(val, "i2")?.as_i64() == .Some(16)
+    assert json_field(val, "i3")?.as_i64() == .Some(8)
+    assert json_field(val, "u_big")?.as_u64() == .Some(18446744073709551615)
+    assert json_field(val, "f1")?.as_f64() == .Some(3.5)
+    assert json_field(val, "f_inf")?.is_null()
+    assert json_field(val, "f_nan")?.is_null()
+    assert json_field(val, "s1")?.as_str() == .Some("true")
+    assert json_field(val, "s2")?.as_str() == .Some("123")
+    assert json_field(val, "s3")?.as_str() == .Some("line1\n\"quoted\"")
+    assert json_field(val, "s4")?.as_str() == .Some("42")
+
+    let seq = json_field(val, "seq")?
+    assert seq.len() == 3
+    assert json_at(seq, 0)?.as_i64() == .Some(1)
+    assert json_at(seq, 1)?.as_str() == .Some("two")
+    assert json_at(seq, 2)?.is_null()
+
+    let pretty = doc_first_to_json(b, true)?
+    assert pretty.contains("\n  \"n1\": null")
+}
+
+test "doc_first_to_json and doc_get resolve anchors and aliases" {
+    let yml = "defaults: &def\n  host: 127.0.0.1\n  ports:\n    - 8080\n    - 8443\nservices:\n  web: *def\n"
+    let b: [u8] = yml
+    let json = doc_first_to_json(b, false)?
+    let val = std.json.Value.parse(json)?
+    let services = json_field(val, "services")?
+    let web = json_field(services, "web")?
+    assert json_field(web, "host")?.as_str() == .Some("127.0.0.1")
+
+    assert doc_get(b, ".services.web.ports.0", GetOptions {})? == "8080"
+    assert doc_get(b, "services.web.ports[1]", GetOptions {})? == "8443"
+    assert doc_get(b, ".services.web.host", GetOptions {})? == "\"127.0.0.1\""
+    assert doc_get(b, ".services.web.host", GetOptions { raw: true })? == "127.0.0.1"
+}
+
+test "doc_get supports quoted bracket keys, root sequence, and missing path errors" {
+    let yml = "meta:\n  \"app.name\": \"agent-box\"\n  items:\n    - name: alpha\n"
+    let b: [u8] = yml
+    assert doc_get(b, ".meta[\"app.name\"]", GetOptions { raw: true })? == "agent-box"
+    assert doc_get(b, "meta.items[0].name", GetOptions { raw: true })? == "alpha"
+
+    let seq_yml = "- one\n- two\n"
+    let seq_b: [u8] = seq_yml
+    assert doc_get(seq_b, ".[1]", GetOptions { raw: true })? == "two"
+
+    let missed = try {
+        let _ = doc_get(b, ".meta.missing", GetOptions {})?
+        false
+    } catch {
+        QueryError { .. } => true,
+        _ => ?,
+    }
+    assert missed
+}
+
+test "doc_first_to_json rejects cyclic aliases cleanly without overflowing" {
+    let yml = "a: &loop\n  - *loop\n"
+    let b: [u8] = yml
+    let rejected = try {
+        let _ = doc_first_to_json(b, false)?
+        false
+    } catch {
+        QueryError { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "doc_keys lists root and nested mapping keys in order" {
+    let yml = "defaults: &d\n  alpha: 1\n  beta: 2\nservices:\n  web: *d\n"
+    let b: [u8] = yml
+    let root_keys = doc_keys(b, ".")?
+    assert root_keys.len() == 2
+    assert root_keys[0] == "defaults"
+    assert root_keys[1] == "services"
+
+    let web_keys = doc_keys(b, ".services.web")?
+    assert web_keys.len() == 2
+    assert web_keys[0] == "alpha"
+    assert web_keys[1] == "beta"
+
+    let json_keys = format_keys(web_keys, KeysFormat { as_json: true })
+    assert json_keys == "[\"alpha\",\"beta\"]\n"
+}
+
+test "doc_all_to_json handles multi-document YAML streams as JSON array and NDJSON" {
+    let yml = "---\nname: doc1\ncount: 1\n---\nname: doc2\ncount: 2\n...\n"
+    let b: [u8] = yml
+    let arr_json = doc_all_to_json(b, DocsOptions {})?
+    let val = std.json.Value.parse(arr_json)?
+    assert val.is_array()
+    assert val.len() == 2
+    let d0 = json_at(val, 0)?
+    let d1 = json_at(val, 1)?
+    assert json_field(d0, "name")?.as_str() == .Some("doc1")
+    assert json_field(d1, "count")?.as_i64() == .Some(2)
+
+    let nd = doc_all_to_json(b, DocsOptions { ndjson: true })?
+    assert nd == "{\"name\":\"doc1\",\"count\":1}\n{\"name\":\"doc2\",\"count\":2}\n"
+}
+
+test "check_yaml validates YAML 1.2.2 and enforces strict duplicate keys and aliases" {
+    let dup_yml = "a: 1\na: 2\n"
+    let dup_b: [u8] = dup_yml
+    let relaxed = check_yaml(dup_b, false)
+    assert relaxed.ok
+    assert relaxed.documents == 1
+
+    let strict_dup = check_yaml(dup_b, true)
+    assert !strict_dup.ok
+    assert strict_dup.err_kind == "DuplicateKey"
+
+    let bad_alias = "x: *missing\n"
+    let alias_b: [u8] = bad_alias
+    let strict_alias = check_yaml(alias_b, true)
+    assert !strict_alias.ok
+    assert strict_alias.err_kind == "UndefinedAlias"
+
+    let json_err = format_check_json(strict_alias)
+    let val = std.json.Value.parse(json_err)?
+    assert json_field(val, "ok")?.as_bool() == .Some(false)
+    let err_obj = json_field(val, "error")?
+    assert json_field(err_obj, "kind")?.as_str() == .Some("UndefinedAlias")
+}
+
+test "run_cli supports json, get, keys, docs, check, file input, --help, and TTY rejection" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text("services:\n  api:\n    port: 9000\n")
+        let rc = run_cli(["get", ".services.api.port"])
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "9000\n"
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.write_text("/cfg.yaml", "a: 1\nb:\n  c: 2\n")?
+        let rc = run_cli(["keys", "/cfg.yaml"])
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "a\nb\n"
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text("a: 1\nb: 2\n")
+        let rc = run_cli(["keys", "--json"])
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[\"a\",\"b\"]\n"
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text("---\nx: 1\n---\nx: 2\n")
+        let rc = run_cli(["docs", "--ndjson"])
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"x\":1}\n{\"x\":2}\n"
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text("k: 1\nk: 2\n")
+        let rc = run_cli(["check", "--strict", "--json"])
+        assert rc == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let val = std.json.Value.parse(out)?
+        assert json_field(val, "ok")?.as_bool() == .Some(false)
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        let rc = run_cli(["--help"])
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("USAGE:")
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let rc = run_cli([])
+        assert rc == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("TTY")
+    }
+}
+
+test "yaml merge keys expand single alias, sequence precedence, host overrides, nested merges, and quoted keys" {
+    // 1. Single merge `<<: *def` with explicit override and `get` / `keys` checks.
+    let single_yml = "defaults: &def\n  host: 127.0.0.1\n  timeout: 30\n  retries: 3\nservice:\n  <<: *def\n  retries: 5\n  name: api\n"
+    let single_b: [u8] = single_yml
+    let single_json = doc_first_to_json(single_b, false)?
+    assert !single_json.contains("\"<<\"")
+    let single_val = std.json.Value.parse(single_json)?
+    let svc = json_field(single_val, "service")?
+    assert json_field(svc, "host")?.as_str() == .Some("127.0.0.1")
+    assert json_field(svc, "timeout")?.as_i64() == .Some(30)
+    assert json_field(svc, "retries")?.as_i64() == .Some(5)
+    assert json_field(svc, "name")?.as_str() == .Some("api")
+
+    // Merged key lookup via `get` and host override lookup.
+    assert doc_get(single_b, ".service.timeout", GetOptions {})? == "30"
+    assert doc_get(single_b, ".service.retries", GetOptions {})? == "5"
+    assert doc_get(single_b, ".service.host", GetOptions { raw: true })? == "127.0.0.1"
+
+    // `keys` on merged mapping shows merged keys without "<<".
+    let svc_keys = doc_keys(single_b, ".service")?
+    assert svc_keys.len() == 4
+    assert !svc_keys.contains("<<")
+    assert svc_keys.contains("host")
+    assert svc_keys.contains("timeout")
+    assert svc_keys.contains("retries")
+    assert svc_keys.contains("name")
+
+    // Explicit host key appearing BEFORE `<<: *def` still takes precedence and emits no duplicates.
+    let before_yml = "defaults: &def\n  timeout: 30\n  host: localhost\nservice:\n  timeout: 90\n  <<: *def\n"
+    let before_b: [u8] = before_yml
+    let before_json = doc_first_to_json(before_b, false)?
+    let before_val = std.json.Value.parse(before_json)?
+    let before_svc = json_field(before_val, "service")?
+    assert json_field(before_svc, "timeout")?.as_i64() == .Some(90)
+    assert json_field(before_svc, "host")?.as_str() == .Some("localhost")
+    assert doc_get(before_b, ".service.timeout", GetOptions {})? == "90"
+    // Ensure "timeout" is emitted only once inside `.service`.
+    let svc_only_json = doc_get(before_b, ".service", GetOptions {})?
+    assert svc_only_json == "{\"timeout\":90,\"host\":\"localhost\"}"
+
+    // 2. Sequence merge `<<: [*a, *b]` where earlier mapping takes precedence over later, and host wins over all.
+    let seq_yml = "a: &a\n  x: 1\n  y: 2\n  timeout: 10\nb: &b\n  y: 20\n  z: 30\n  timeout: 20\nservice:\n  <<: [*a, *b]\n  z: 99\n"
+    let seq_b: [u8] = seq_yml
+    let seq_svc_json = doc_get(seq_b, ".service", GetOptions {})?
+    assert !seq_svc_json.contains("\"<<\"")
+    let seq_svc = std.json.Value.parse(seq_svc_json)?
+    assert json_field(seq_svc, "x")?.as_i64() == .Some(1)
+    assert json_field(seq_svc, "y")?.as_i64() == .Some(2)
+    assert json_field(seq_svc, "timeout")?.as_i64() == .Some(10)
+    assert json_field(seq_svc, "z")?.as_i64() == .Some(99)
+    assert doc_get(seq_b, ".service.timeout", GetOptions {})? == "10"
+    let seq_keys = doc_keys(seq_b, ".service")?
+    assert seq_keys.len() == 4
+    assert !seq_keys.contains("<<")
+
+    // 3. Nested merge (`leaf` -> `mid` -> `base`).
+    let nested_yml = "base: &base\n  a: 1\n  b: 2\n  c: 3\nmid: &mid\n  <<: *base\n  b: 20\nleaf:\n  <<: *mid\n  c: 300\n"
+    let nested_b: [u8] = nested_yml
+    assert doc_get(nested_b, ".leaf.a", GetOptions {})? == "1"
+    assert doc_get(nested_b, ".leaf.b", GetOptions {})? == "20"
+    assert doc_get(nested_b, ".leaf.c", GetOptions {})? == "300"
+
+    // 4. Quoted `"<<"` is treated as a literal key, NOT expanded.
+    let quoted_yml = "defaults: &def\n  a: 1\nobj:\n  \"<<\": *def\n"
+    let quoted_b: [u8] = quoted_yml
+    let quoted_keys = doc_keys(quoted_b, ".obj")?
+    assert quoted_keys.len() == 1
+    assert quoted_keys[0] == "<<"
+    assert doc_get(quoted_b, ".obj[\"<<\"].a", GetOptions {})? == "1"
+
+    // 5. Duplicate explicit keys are deduplicated in JSON output (last value wins).
+    let dup_yml = "a: 1\nb: 2\na: 3\n"
+    let dup_b: [u8] = dup_yml
+    assert doc_first_to_json(dup_b, false)? == "{\"a\":3,\"b\":2}"
+
+    // 6. Cyclic merge fails cleanly with QueryError.
+    let cyclic_yml = "a: &self\n  <<: *self\n  x: 1\n"
+    let cyclic_b: [u8] = cyclic_yml
+    let cyclic_rejected = try {
+        let _ = doc_first_to_json(cyclic_b, false)?
+        false
+    } catch {
+        QueryError { .. } => true,
+        _ => ?,
+    }
+    assert cyclic_rejected
+
+    // 7. CLI `byq get` and `byq keys` work on merged mappings end-to-end.
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text(single_yml)
+        let rc = run_cli(["get", ".service.timeout"])
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "30\n"
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text(single_yml)
+        let rc = run_cli(["keys", ".service"])
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains("<<")
+        assert out.contains("timeout\n")
+        assert out.contains("host\n")
+    }
+}
+
+test "byq rejects exponential merge-key DAG bomb, wide merge bomb, and multi-doc ndjson budget bomb fast" {
+    // 1. Exponential 2^25 merge-key DAG bomb (identical shape to byq-mergebomb.yml).
+    let dag = std.bytes.Bytes.new()
+    dag.push_str("m0: &m0\n  x: 1\n  y: 2\n")
+    for i in 1..26 {
+        let prev = i - 1
+        dag.push_str("m${i}: &m${i}\n  <<: [*m${prev}, *m${prev}]\n")
+    }
+    dag.push_str("root:\n  <<: *m25\n")
+    let dag_rejected = try {
+        let _ = doc_first_to_json(dag.view_of(), false)?
+        false
+    } catch {
+        QueryError { .. } => true,
+        _ => ?,
+    }
+    assert dag_rejected
+
+    // 2. Wide base (600 keys) merged 400 times = 240,000 merged entries (>200,000 entry budget).
+    let wide = std.bytes.Bytes.new()
+    wide.push_str("base: &base\n")
+    for i in 0..600 {
+        wide.push_str("  k${i}: ${i}\n")
+    }
+    for j in 0..400 {
+        wide.push_str("u${j}:\n  <<: *base\n")
+    }
+    let wide_rejected = try {
+        let _ = doc_first_to_json(wide.view_of(), false)?
+        false
+    } catch {
+        QueryError { .. } => true,
+        _ => ?,
+    }
+    assert wide_rejected
+
+    // 3. Multi-doc --ndjson shares alias budget across docs (does not reset per doc).
+    let nd = std.bytes.Bytes.new()
+    for d in 0..4 {
+        nd.push_str("---\na: &a\n  x: 1\n")
+        for m in 0..3000 {
+            nd.push_str("k${m}: *a\n")
+        }
+    }
+    let nd_rejected = try {
+        let _ = doc_all_to_json(nd.view_of(), DocsOptions { ndjson: true })?
+        false
+    } catch {
+        QueryError { .. } => true,
+        _ => ?,
+    }
+    assert nd_rejected
+}
+
+test "byq handles HashDoS large mappings, >128 nesting depth, escaped bracket quotes, and non-UTF8" {
+    // 1. Large non-merge mapping (HashDoS / SecureMap path >16 keys) with duplicate key override.
+    let big = std.bytes.Bytes.new()
+    for i in 0..250 {
+        big.push_str("key_${i}: ${i}\n")
+    }
+    big.push_str("key_0: 9999\n")
+    let big_json = doc_first_to_json(big.view_of(), false)?
+    let big_val = std.json.Value.parse(big_json)?
+    assert json_field(big_val, "key_0")?.as_i64() == .Some(9999)
+    assert json_field(big_val, "key_249")?.as_i64() == .Some(249)
+    assert doc_get(big.view_of(), ".key_0", GetOptions {})? == "9999"
+    assert doc_get(big.view_of(), ".key_123", GetOptions {})? == "123"
+
+    // 2. >128 nesting depth rejected cleanly.
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..140 {
+        deep.push_byte('[')
+    }
+    deep.push_byte('1')
+    for _ in 0..140 {
+        deep.push_byte(']')
+    }
+    let deep_rejected = try {
+        let _ = doc_first_to_json(deep.view_of(), false)?
+        false
+    } catch {
+        QueryError { .. } => true,
+        yaml.Error { .. } => true,
+    }
+    assert deep_rejected
+
+    // 3. Escaped bracket quotes in paths.
+    let esc_yml = "a:\n  'x\"y':\n    \"p'q\": found_it\n  \"back\\\\slash\": ok\n"
+    let esc_b: [u8] = esc_yml
+    assert doc_get(esc_b, ".a[\"x\\\"y\"]['p\\'q']", GetOptions { raw: true })? == "found_it"
+    assert doc_get(esc_b, ".a[\"back\\\\slash\"]", GetOptions { raw: true })? == "ok"
+
+    // 4. Non-UTF8 input rejected cleanly.
+    let bad_utf8: [u8; 6] = ['a', ':', ' ', 0xFFu8, 0xFEu8, '\n']
+    let chk = check_yaml(bad_utf8, false)
+    assert !chk.ok
+    assert chk.err_kind == "InvalidUtf8"
+}
+
+test "byq check --strict detects cyclic aliases and cyclic merges and streaming pretty matches" {
+    let cyc_alias = "a: &x\n  - *x\n"
+    let ca_b: [u8] = cyc_alias
+    let res1 = check_yaml(ca_b, true)
+    assert !res1.ok
+    assert res1.err_kind == "AliasLimit"
+
+    let cyc_merge = "a: &self\n  <<: *self\n  x: 1\n"
+    let cm_b: [u8] = cyc_merge
+    let res2 = check_yaml(cm_b, true)
+    assert !res2.ok
+    assert res2.err_kind == "AliasLimit"
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text(cyc_alias)
+        let rc = run_cli(["check", "--strict"])
+        assert rc == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cyclic")
+    }
+
+    // Streaming pretty JSON parity on empty objects, empty arrays, and nested containers.
+    let pretty_yml = "a: {}\nb: []\nc:\n  - 1\n  - {}\n  - []\nd:\n  x: 1\n"
+    let pb: [u8] = pretty_yml
+    let direct_pretty = doc_first_to_json(pb, true)?
+    let compact = doc_first_to_json(pb, false)?
+    let ref_pretty = std.json.format_pretty(compact)?
+    assert direct_pretty == ref_pretty
+}
+
+test "byq fails closed under btest.FailingRandom and honors CLI flag contracts" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, btest.FailingRandom } {
+        std.sys.write_text("/cfg.yml", "a: 1\nb: 2\n")?
+        let rc = run_cli(["json", "/cfg.yml"])
+        assert rc == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("randomness")
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.write_text("/cfg.yml", "a: 1\nb: 2\n")?
+        // -- --help treats --help as file operand (missing -> rc=1)
+        assert run_cli(["--", "--help"]) == 1u8
+        // --json=false emits plain keys; --json=xyz exits 2
+        assert run_cli(["keys", "--json=false", "/cfg.yml"]) == 0u8
+        assert !std.sys.Stdio.Capture.stdout_text()?.starts_with("[")
+        assert run_cli(["keys", "--json=xyz", "/cfg.yml"]) == 2u8
+    }
+}
+
+priv fn doc_services(input: [u8], opts: ServicesOptions) -> str fails { yaml.Error, QueryError } {
+    doc_services_bytes_with_key(input, opts, btest.test_sip_key())?.into_str_lossy()
+}
+
+test "byq services strictly enforces allowlist and never leaks CANARY_COMPOSE_SECRET_42" {
+    let torture = """
+services:
+  api:
+    image: ghcr.io/org/api:1.2.3
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+      args:
+        BUILD_SECRET: CANARY_COMPOSE_SECRET_42
+        API_TOKEN: CANARY_COMPOSE_SECRET_42
+    ports:
+      - "8080:80"
+      - published: 8443
+        target: 443
+        protocol: tcp
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      backend:
+        ipv4_address: 172.20.0.10
+      frontend: {}
+    volumes:
+      - ./CANARY_COMPOSE_SECRET_42/key.pem:/run/secrets/key:ro
+      - type: bind
+        source: /srv/CANARY_COMPOSE_SECRET_42
+        target: /data
+    healthcheck:
+      test: ["CMD", "curl", "-H", "Authorization: Bearer CANARY_COMPOSE_SECRET_42", "http://127.0.0.1/health"]
+      interval: 10s
+    restart: unless-stopped
+    profiles:
+      - prod
+      - api
+    environment:
+      DATABASE_PASSWORD: CANARY_COMPOSE_SECRET_42
+      JWT_SECRET: CANARY_COMPOSE_SECRET_42
+    env_file:
+      - ./CANARY_COMPOSE_SECRET_42.env
+    secrets:
+      - CANARY_COMPOSE_SECRET_42
+    configs:
+      - CANARY_COMPOSE_SECRET_42
+    command: ["serve", "--secret", "CANARY_COMPOSE_SECRET_42"]
+    entrypoint: ["/bin/sh", "-c", "echo CANARY_COMPOSE_SECRET_42"]
+    labels:
+      com.example.token: CANARY_COMPOSE_SECRET_42
+secrets:
+  CANARY_COMPOSE_SECRET_42:
+    file: ./CANARY_COMPOSE_SECRET_42.txt
+"""
+    let tb: [u8] = torture
+    let json_out = doc_services(tb, ServicesOptions { as_json: true })?
+    let text_out = doc_services(tb, ServicesOptions { as_json: false })?
+    assert !json_out.contains("CANARY_COMPOSE_SECRET_42")
+    assert !text_out.contains("CANARY_COMPOSE_SECRET_42")
+    assert !json_out.contains("environment")
+    assert !json_out.contains("env_file")
+    assert !json_out.contains("secrets")
+    assert !json_out.contains("configs")
+    assert !json_out.contains("command")
+    assert !json_out.contains("entrypoint")
+    assert !json_out.contains("labels")
+    assert !json_out.contains("BUILD_SECRET")
+
+    let val = std.json.Value.parse(json_out)?
+    assert json_field(val, "ok")?.as_bool() == .Some(true)
+    assert json_field(val, "complete")?.as_bool() == .Some(true)
+    assert json_field(val, "total_services")?.as_u64() == .Some(1)
+    assert json_field(val, "matched_services")?.as_u64() == .Some(1)
+    let svcs = json_field(val, "services")?
+    let api = json_at(svcs, 0)?
+    assert json_field(api, "name")?.as_str() == .Some("api")
+    assert json_field(api, "image")?.as_str() == .Some("ghcr.io/org/api:1.2.3")
+    assert json_field(api, "has_build")?.as_bool() == .Some(true)
+    assert json_field(api, "volumes_count")?.as_u64() == .Some(2)
+    assert json_field(api, "has_healthcheck")?.as_bool() == .Some(true)
+    assert json_field(api, "restart")?.as_str() == .Some("unless-stopped")
+    let ports = json_field(api, "ports")?
+    assert ports.len() == 2
+    assert json_at(ports, 0)?.as_str() == .Some("8080:80")
+    assert json_at(ports, 1)?.as_str() == .Some("8443:443/tcp")
+    let deps = json_field(api, "depends_on")?
+    assert deps.len() == 2
+    assert json_at(deps, 0)?.as_str() == .Some("db")
+    assert json_at(deps, 1)?.as_str() == .Some("redis")
+    let nets = json_field(api, "networks")?
+    assert nets.len() == 2
+    assert json_at(nets, 0)?.as_str() == .Some("backend")
+    assert json_at(nets, 1)?.as_str() == .Some("frontend")
+    let profs = json_field(api, "profiles")?
+    assert profs.len() == 2
+    assert json_at(profs, 0)?.as_str() == .Some("prod")
+    assert json_at(profs, 1)?.as_str() == .Some("api")
+
+    // Verify CLI run_cli also leaks zero canary bytes across stdout and stderr.
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.write_text("/compose.yml", torture)?
+        assert run_cli(["services", "/compose.yml", "--json"]) == 0u8
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("CANARY_COMPOSE_SECRET_42")
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("CANARY_COMPOSE_SECRET_42")
+    }
+}
+
+test "byq services handles >= 20 Compose fixtures, filters, multi-doc, merges, and unresolved semantics" {
+    // Fixture 1: minimal image-only service
+    let f1: [u8] = "services:\n  web:\n    image: nginx:1.27\n"
+    let r1 = std.json.Value.parse(doc_services(f1, ServicesOptions { as_json: true })?)?
+    assert json_field(r1, "complete")?.as_bool() == .Some(true)
+    assert json_field(r1, "total_services")?.as_u64() == .Some(1)
+
+    // Fixture 2: build string without image
+    let f2: [u8] = "services:\n  worker:\n    build: ./worker\n"
+    let r2 = std.json.Value.parse(doc_services(f2, ServicesOptions { as_json: true })?)?
+    let w2 = json_at(json_field(r2, "services")?, 0)?
+    assert json_field(w2, "image")?.is_null()
+    assert json_field(w2, "has_build")?.as_bool() == .Some(true)
+
+    // Fixture 3: short port variations (bare int, IPv4, IPv6, range, udp, ephemeral)
+    let f3: [u8] = "services:\n  edge:\n    image: caddy:2\n    ports:\n      - 80\n      - \"127.0.0.1:8080:8081/tcp\"\n      - \"[::1]:9090:9091/udp\"\n      - \"8000-8010:8000-8010\"\n      - \"127.0.0.1::3000\"\n"
+    let r3_hit_range = std.json.Value.parse(doc_services(f3, ServicesOptions { as_json: true, port_filter: .Some("8005") })?)?
+    assert json_field(r3_hit_range, "matched_services")?.as_u64() == .Some(1)
+    let r3_hit_v6 = std.json.Value.parse(doc_services(f3, ServicesOptions { as_json: true, port_filter: .Some("9091") })?)?
+    assert json_field(r3_hit_v6, "matched_services")?.as_u64() == .Some(1)
+    let r3_hit_eph = std.json.Value.parse(doc_services(f3, ServicesOptions { as_json: true, port_filter: .Some("3000") })?)?
+    assert json_field(r3_hit_eph, "matched_services")?.as_u64() == .Some(1)
+    // Anti-false-positive: --port 808 must NOT match 8080:8081
+    let r3_miss = std.json.Value.parse(doc_services(f3, ServicesOptions { as_json: true, port_filter: .Some("808") })?)?
+    assert json_field(r3_miss, "matched_services")?.as_u64() == .Some(0)
+
+    // Fixture 4: long port syntax with target-only and host_ip
+    let f4: [u8] = "services:\n  db:\n    image: postgres:17\n    ports:\n      - target: 5432\n      - host_ip: 127.0.0.1\n        published: \"15432\"\n        target: 5432\n        protocol: tcp\n"
+    let r4 = std.json.Value.parse(doc_services(f4, ServicesOptions { as_json: true, port_filter: .Some("15432") })?)?
+    assert json_field(r4, "matched_services")?.as_u64() == .Some(1)
+    let p4 = json_field(json_at(json_field(r4, "services")?, 0)?, "ports")?
+    assert json_at(p4, 0)?.as_str() == .Some("5432")
+    assert json_at(p4, 1)?.as_str() == .Some("127.0.0.1:15432:5432/tcp")
+
+    // Fixture 5: depends_on sequence form + --depends-on filter
+    let f5: [u8] = "services:\n  web:\n    image: app:1\n    depends_on: [api, cache]\n  api:\n    image: api:1\n    depends_on: [db]\n  db:\n    image: postgres:17\n"
+    let r5 = std.json.Value.parse(doc_services(f5, ServicesOptions { as_json: true, depends_on_filter: .Some("db") })?)?
+    assert json_field(r5, "total_services")?.as_u64() == .Some(3)
+    assert json_field(r5, "matched_services")?.as_u64() == .Some(1)
+    assert json_field(json_at(json_field(r5, "services")?, 0)?, "name")?.as_str() == .Some("api")
+
+    // Fixture 6: depends_on map form + combined --port and --depends-on filter
+    let f6: [u8] = "services:\n  a:\n    image: a:1\n    ports: [\"8080:80\"]\n    depends_on:\n      db:\n        condition: service_healthy\n  b:\n    image: b:1\n    ports: [\"9090:80\"]\n    depends_on:\n      db:\n        condition: service_started\n"
+    let r6 = std.json.Value.parse(doc_services(f6, ServicesOptions { as_json: true, port_filter: .Some("8080"), depends_on_filter: .Some("db") })?)?
+    assert json_field(r6, "matched_services")?.as_u64() == .Some(1)
+    assert json_field(json_at(json_field(r6, "services")?, 0)?, "name")?.as_str() == .Some("a")
+
+    // Fixture 7: networks sequence form
+    let f7: [u8] = "services:\n  web:\n    image: nginx\n    networks: [front, back]\n"
+    let r7 = std.json.Value.parse(doc_services(f7, ServicesOptions { as_json: true })?)?
+    assert json_field(json_at(json_field(r7, "services")?, 0)?, "networks")?.len() == 2
+
+    // Fixture 8: healthcheck explicitly disabled
+    let f8: [u8] = "services:\n  job:\n    image: alpine\n    healthcheck:\n      disable: true\n"
+    let r8 = std.json.Value.parse(doc_services(f8, ServicesOptions { as_json: true })?)?
+    assert json_field(json_at(json_field(r8, "services")?, 0)?, "has_healthcheck")?.as_bool() == .Some(false)
+
+    // Fixture 9: YAML anchor and merge key override precedence
+    let f9: [u8] = "x-base: &base\n  restart: always\n  ports: [\"7000:7000\"]\nservices:\n  s1:\n    <<: *base\n    image: svc:1\n  s2:\n    <<: *base\n    image: svc:2\n    restart: \"no\"\n"
+    let r9 = std.json.Value.parse(doc_services(f9, ServicesOptions { as_json: true })?)?
+    assert json_field(json_at(json_field(r9, "services")?, 0)?, "restart")?.as_str() == .Some("always")
+    assert json_field(json_at(json_field(r9, "services")?, 1)?, "restart")?.as_str() == .Some("no")
+
+    // Fixture 10: sequence merge <<: [*a, *b] precedence
+    let f10: [u8] = "x-a: &a\n  restart: on-failure\nx-b: &b\n  restart: always\n  image: fallback:1\nservices:\n  s:\n    <<: [*a, *b]\n"
+    let r10 = std.json.Value.parse(doc_services(f10, ServicesOptions { as_json: true })?)?
+    let s10 = json_at(json_field(r10, "services")?, 0)?
+    assert json_field(s10, "restart")?.as_str() == .Some("on-failure")
+    assert json_field(s10, "image")?.as_str() == .Some("fallback:1")
+
+    // Fixture 11: multi-document YAML stream
+    let f11: [u8] = "---\nservices:\n  alpha:\n    image: alpha:1\n---\nservices:\n  beta:\n    image: beta:2\n    ports: [\"5000:5000\"]\n"
+    let r11 = std.json.Value.parse(doc_services(f11, ServicesOptions { as_json: true })?)?
+    assert json_field(r11, "documents")?.as_u64() == .Some(2)
+    assert json_field(r11, "total_services")?.as_u64() == .Some(2)
+
+    // Fixture 12: unresolved ${VAR} interpolation in image and ports -> complete: false
+    let f12: [u8] = "services:\n  app:\n    image: \"myorg/app:$${TAG:-latest}\"\n    ports:\n      - \"$${HOST_PORT:-8080}:80\"\n"
+    let r12 = std.json.Value.parse(doc_services(f12, ServicesOptions { as_json: true, port_filter: .Some("80") })?)?
+    assert json_field(r12, "complete")?.as_bool() == .Some(false)
+    assert json_field(r12, "matched_services")?.as_u64() == .Some(1)
+    let u12 = json_field(r12, "unsupported_features")?
+    assert json_at(u12, 0)?.as_str() == .Some("interpolation")
+    assert json_field(r12, "warnings")?.len() >= 1
+
+    // Fixture 13: escaped $$ is NOT flagged as unresolved interpolation
+    let f13: [u8] = "services:\n  app:\n    image: \"myorg/app:$$$$LITERAL\"\n    restart: \"$$$${ESCAPED}\"\n"
+    let r13 = std.json.Value.parse(doc_services(f13, ServicesOptions { as_json: true })?)?
+    assert json_field(r13, "complete")?.as_bool() == .Some(true)
+    assert json_field(r13, "unsupported_features")?.len() == 0
+
+    // Fixture 14: service-level extends -> complete: false
+    let f14: [u8] = "services:\n  web:\n    extends:\n      file: common.yml\n      service: base\n    image: nginx:1\n"
+    let r14 = std.json.Value.parse(doc_services(f14, ServicesOptions { as_json: true })?)?
+    assert json_field(r14, "complete")?.as_bool() == .Some(false)
+    assert json_at(json_field(r14, "unsupported_features")?, 0)?.as_str() == .Some("extends")
+
+    // Fixture 15: top-level include -> complete: false
+    let f15: [u8] = "include:\n  - path: ./infra.yml\nservices:\n  web:\n    image: nginx:1\n"
+    let r15 = std.json.Value.parse(doc_services(f15, ServicesOptions { as_json: true })?)?
+    assert json_field(r15, "complete")?.as_bool() == .Some(false)
+    assert json_at(json_field(r15, "unsupported_features")?, 0)?.as_str() == .Some("include")
+
+    // Fixture 16: combined include + extends + interpolation -> all 3 deduplicated
+    let f16: [u8] = "include: [a.yml]\nservices:\n  s1:\n    extends: base\n    image: \"img:$${VER}\"\n  s2:\n    extends: base\n    image: \"img2:$${VER}\"\n"
+    let r16 = std.json.Value.parse(doc_services(f16, ServicesOptions { as_json: true })?)?
+    assert json_field(r16, "complete")?.as_bool() == .Some(false)
+    assert json_field(r16, "unsupported_features")?.len() == 3
+
+    // Fixture 17: empty services map
+    let f17: [u8] = "services: {}\n"
+    let r17 = std.json.Value.parse(doc_services(f17, ServicesOptions { as_json: true })?)?
+    assert json_field(r17, "complete")?.as_bool() == .Some(true)
+    assert json_field(r17, "total_services")?.as_u64() == .Some(0)
+
+    // Fixture 18: no services key at all -> warning, 0 services
+    let f18: [u8] = "version: \"3.9\"\nvolumes:\n  data: {}\n"
+    let r18 = std.json.Value.parse(doc_services(f18, ServicesOptions { as_json: true })?)?
+    assert json_field(r18, "total_services")?.as_u64() == .Some(0)
+    assert json_field(r18, "warnings")?.len() == 1
+
+    // Fixture 19: invalid non-map services -> complete: false + warning
+    let f19: [u8] = "services: [a, b]\n"
+    let r19 = std.json.Value.parse(doc_services(f19, ServicesOptions { as_json: true })?)?
+    assert json_field(r19, "complete")?.as_bool() == .Some(false)
+    assert json_field(r19, "warnings")?.len() == 1
+
+    // Fixture 20: profiles + null service + duplicate service name (last wins)
+    let f20: [u8] = "services:\n  dbg:\n    image: busybox:1\n    profiles: [debug]\n  dbg:\n    image: busybox:2\n    profiles: [debug, ops]\n  empty_svc:\n"
+    let r20 = std.json.Value.parse(doc_services(f20, ServicesOptions { as_json: true })?)?
+    assert json_field(r20, "total_services")?.as_u64() == .Some(2)
+    let d20 = json_at(json_field(r20, "services")?, 0)?
+    assert json_field(d20, "image")?.as_str() == .Some("busybox:2")
+    assert json_field(d20, "profiles")?.len() == 2
+
+    // Fixture 21: merge-bomb DAG inside services fails fast with QueryError
+    let bomb = std.bytes.Bytes.new()
+    bomb.push_str("m0: &m0\n  restart: always\n")
+    for i in 1..26 {
+        let prev = i - 1
+        bomb.push_str("m${i}: &m${i}\n  <<: [*m${prev}, *m${prev}]\n")
+    }
+    bomb.push_str("services:\n  web:\n    <<: *m25\n")
+    let bomb_rejected = try {
+        let _ = doc_services(bomb.view_of(), ServicesOptions { as_json: true })?
+        false
+    } catch {
+        QueryError { .. } => true,
+        _ => ?,
+    }
+    assert bomb_rejected
+
+    // Fixture 22: top-level merge-bomb DAG without services key also fails fast
+    let top_bomb = std.bytes.Bytes.new()
+    top_bomb.push_str("m0: &m0\n  x: 1\n")
+    for i in 1..26 {
+        let prev = i - 1
+        top_bomb.push_str("m${i}: &m${i}\n  <<: [*m${prev}, *m${prev}]\n")
+    }
+    top_bomb.push_str("root:\n  <<: *m25\n")
+    let top_bomb_rejected = try {
+        let _ = doc_services(top_bomb.view_of(), ServicesOptions { as_json: true })?
+        false
+    } catch {
+        QueryError { .. } => true,
+        _ => ?,
+    }
+    assert top_bomb_rejected
+
+    // Fixture 23: cyclic alias fails fast
+    let cyc: [u8] = "a: &loop\n  - *loop\nservices:\n  web:\n    image: nginx\n"
+    let cyc_rejected = try {
+        let _ = doc_services(cyc, ServicesOptions { as_json: true })?
+        false
+    } catch {
+        QueryError { .. } => true,
+        _ => ?,
+    }
+    assert cyc_rejected
+
+    // CLI contract: --port, --depends-on, --json=true|false, --, FailingRandom, bad flags rc=2
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.write_text("/-compose.yml", "services:\n  web:\n    image: nginx:1\n    ports: [\"8080:80\"]\n    depends_on: [db]\n  db:\n    image: postgres:17\n")?
+        assert run_cli(["services", "--port", "8080", "--depends-on=db", "--json=true", "--", "/-compose.yml"]) == 0u8
+        let cli_out = std.sys.Stdio.Capture.stdout_text()?
+        let cli_val = std.json.Value.parse(cli_out)?
+        assert json_field(cli_val, "matched_services")?.as_u64() == .Some(1)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["services", "--json=false", "--", "/-compose.yml"]) == 0u8
+        assert !std.sys.Stdio.Capture.stdout_text()?.starts_with("{")
+        assert run_cli(["services", "--port"]) == 2u8
+        assert run_cli(["services", "--depends-on"]) == 2u8
+        assert run_cli(["services", "--json=bad", "/-compose.yml"]) == 2u8
+        assert run_cli(["json", "--port", "80", "/-compose.yml"]) == 2u8
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, btest.FailingRandom } {
+        std.sys.write_text("/c.yml", "services:\n  web:\n    image: nginx\n")?
+        assert run_cli(["services", "/c.yml"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("randomness")
+    }
+
+    // P2 #14 regression: unbraced Compose $VAR detected as unresolved interpolation, while $$VAR stays escaped
+    let unbraced: [u8] = "services:\n  app:\n    image: \"myorg/app:$$TAG\"\n"
+    // Note: in Blood string literals `$$` produces a single literal `$`!
+    let r_unb = std.json.Value.parse(doc_services(unbraced, ServicesOptions { as_json: true })?)?
+    assert json_field(r_unb, "complete")?.as_bool() == .Some(false)
+    assert json_at(json_field(r_unb, "unsupported_features")?, 0)?.as_str() == .Some("interpolation")
+    assert json_field(r_unb, "warnings")?.len() >= 1
+
+    let escaped_unb: [u8] = "services:\n  app:\n    image: \"myorg/app:$$$$TAG\"\n"
+    let r_esc = std.json.Value.parse(doc_services(escaped_unb, ServicesOptions { as_json: true })?)?
+    assert json_field(r_esc, "complete")?.as_bool() == .Some(true)
+    assert json_field(r_esc, "unsupported_features")?.len() == 0
+}

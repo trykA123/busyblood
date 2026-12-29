@@ -1,0 +1,414 @@
+/// Tests for `bdiff`: identical, edits, stat/json, context 0, empty files, UTF-8, binary, errors, `--`, broken pipe.
+namespace bdiff
+
+priv fn run_with_memfs(files: Vec<(str, Vec<u8>)>, args: Vec<str>) -> (u8, str, str) fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        for pair in files {
+            let (p, data) = pair
+            std.sys.Fs.write(p, data)?
+        }
+        let code = run(args)
+        let out_s = std.sys.Stdio.Capture.stdout_text()?
+        let err_s = std.sys.Stdio.Capture.stderr_text()?
+        (code, out_s, err_s)
+    }
+}
+
+test "identical files: check returns 0, diff is empty, stat json reports identical" {
+    let data = std.bytes.of_str("alpha\nbeta\ngamma\n")
+    let files: Vec<(str, Vec<u8>)> = [("a.txt", data.clone()), ("b.txt", data)]
+
+    let (c1, o1, e1) = run_with_memfs(files, ["check", "a.txt", "b.txt"])?
+    assert c1 == 0u8
+    assert o1 == ""
+    assert e1 == ""
+
+    let (c2, o2, e2) = run_with_memfs(files, ["diff", "a.txt", "b.txt", "--no-color"])?
+    assert c2 == 0u8
+    assert o2 == ""
+    assert e2 == ""
+
+    let (c3, o3, e3) = run_with_memfs(files, ["stat", "a.txt", "b.txt", "--json"])?
+    assert c3 == 0u8
+    assert e3 == ""
+    assert o3.contains("\"identical\":true")
+    assert o3.contains("\"added\":0")
+    assert o3.contains("\"removed\":0")
+    assert o3.contains("\"hunk_count\":0")
+}
+
+test "insertions, deletions, and modifications: unified diff, shorthand, stat json, diff json" {
+    let old_s = "line1\nline2\nline3\nline4\n"
+    let new_s = "line1\nline2_mod\nline3\nline4\nline5\n"
+    let files: Vec<(str, Vec<u8>)> = [
+        ("old.txt", std.bytes.of_str(old_s)),
+        ("new.txt", std.bytes.of_str(new_s)),
+    ]
+
+    // Shorthand: `bdiff <old> <new>`
+    let (c1, o1, e1) = run_with_memfs(files, ["old.txt", "new.txt", "--no-color"])?
+    assert c1 == 0u8
+    assert e1 == ""
+    assert o1.contains("--- old.txt\n+++ new.txt\n")
+    assert o1.contains("-line2\n")
+    assert o1.contains("+line2_mod\n")
+    assert o1.contains("+line5\n")
+
+    // Check exits 1 when different
+    let (c2, _, _) = run_with_memfs(files, ["check", "old.txt", "new.txt"])?
+    assert c2 == 1u8
+
+    // --stat --json
+    let (c3, o3, _) = run_with_memfs(files, ["diff", "old.txt", "new.txt", "--stat", "--json"])?
+    assert c3 == 0u8
+    assert o3.contains("\"identical\":false")
+    assert o3.contains("\"added\":2")
+    assert o3.contains("\"removed\":1")
+    assert o3.contains("\"hunk_count\":1")
+
+    // Full diff --json parses as valid JSON with expected fields
+    let (c4, o4, _) = run_with_memfs(files, ["diff", "old.txt", "new.txt", "--json"])?
+    assert c4 == 0u8
+    let raw_j: [u8] = o4
+    let cur = std.json.Cursor.new(raw_j)
+    assert (cur.field("added")?.as_u64()?) == 2
+    assert (cur.field("removed")?.as_u64()?) == 1
+    assert (cur.field("hunk_count")?.as_u64()?) == 1
+    assert o4.contains("\"op\":\"delete\"")
+    assert o4.contains("\"op\":\"insert\"")
+    assert o4.contains("\"text\":\"line2_mod\"")
+}
+
+test "context 0 splits adjacent changes into separate hunks" {
+    let old_s = "a\nb\nc\nd\ne\n"
+    let new_s = "A\nb\nc\nd\nE\n"
+    let files: Vec<(str, Vec<u8>)> = [
+        ("a.txt", std.bytes.of_str(old_s)),
+        ("b.txt", std.bytes.of_str(new_s)),
+    ]
+
+    let (c1, o1, _) = run_with_memfs(files, ["diff", "a.txt", "b.txt", "--context", "0", "--no-color"])?
+    assert c1 == 0u8
+    assert o1.contains("@@ -1 +1 @@\n")
+    assert o1.contains("@@ -5 +5 @@\n")
+    assert !o1.contains(" b\n")
+
+    let (c2, o2, _) = run_with_memfs(files, ["stat", "a.txt", "b.txt", "--context=0", "--json"])?
+    assert c2 == 0u8
+    assert o2.contains("\"hunk_count\":2")
+    assert o2.contains("\"added\":2")
+    assert o2.contains("\"removed\":2")
+}
+
+test "empty 0-byte files: empty vs empty, empty vs nonempty, nonempty vs empty" {
+    let empty: Vec<u8> = []
+    let one = std.bytes.of_str("hello\n")
+
+    let (c1, o1, _) = run_with_memfs([("a", empty.clone()), ("b", empty.clone())], ["check", "a", "b"])?
+    assert c1 == 0u8
+    assert o1 == ""
+
+    let (c2, o2, _) = run_with_memfs([("a", empty.clone()), ("b", one.clone())], ["diff", "a", "b", "--json"])?
+    assert c2 == 0u8
+    assert o2.contains("\"added\":1")
+    assert o2.contains("\"removed\":0")
+    assert o2.contains("\"old_bytes\":0")
+    assert o2.contains("\"new_bytes\":6")
+
+    let (c3, o3, _) = run_with_memfs([("a", one), ("b", empty)], ["stat", "a", "b", "--json"])?
+    assert c3 == 0u8
+    assert o3.contains("\"added\":0")
+    assert o3.contains("\"removed\":1")
+}
+
+test "multi-byte UTF-8 lines preserved cleanly in text and JSON" {
+    let old_s = "salut lume\npreț: 10€\n日本語\n"
+    let new_s = "salut lume\npreț: 20€\n日本語 🚀\n"
+    let files: Vec<(str, Vec<u8>)> = [
+        ("u1.txt", std.bytes.of_str(old_s)),
+        ("u2.txt", std.bytes.of_str(new_s)),
+    ]
+
+    let (c1, o1, _) = run_with_memfs(files, ["diff", "u1.txt", "u2.txt", "--no-color"])?
+    assert c1 == 0u8
+    assert o1.contains("-preț: 10€\n")
+    assert o1.contains("+preț: 20€\n")
+    assert o1.contains("+日本語 🚀\n")
+
+    let (c2, o2, _) = run_with_memfs(files, ["diff", "u1.txt", "u2.txt", "--json"])?
+    assert c2 == 0u8
+    assert o2.contains("preț: 20€")
+    assert o2.contains("日本語 🚀")
+    let raw_j: [u8] = o2
+    let cur = std.json.Cursor.new(raw_j)
+    assert (cur.field("added")?.as_u64()?) == 2
+}
+
+test "binary file detection" {
+    let bin_a: Vec<u8> = [0x7fu8, 0x45u8, 0x4cu8, 0x46u8, 0x00u8, 0x01u8]
+    let bin_b: Vec<u8> = [0x7fu8, 0x45u8, 0x4cu8, 0x46u8, 0x00u8, 0x02u8]
+    let files: Vec<(str, Vec<u8>)> = [("a.bin", bin_a.clone()), ("b.bin", bin_b)]
+
+    let (c1, o1, _) = run_with_memfs(files, ["diff", "a.bin", "b.bin", "--no-color"])?
+    assert c1 == 0u8
+    assert o1.contains("Binary files a.bin and b.bin differ")
+
+    let (c2, o2, _) = run_with_memfs(files, ["diff", "a.bin", "b.bin", "--json"])?
+    assert c2 == 0u8
+    assert o2.contains("\"binary\":true")
+    assert o2.contains("\"identical\":false")
+
+    let (c3, _, _) = run_with_memfs(files, ["check", "a.bin", "b.bin"])?
+    assert c3 == 1u8
+
+    let (c4, _, _) = run_with_memfs([("a.bin", bin_a.clone()), ("b.bin", bin_a)], ["check", "a.bin", "b.bin"])?
+    assert c4 == 0u8
+}
+
+test "missing file errors and exit codes" {
+    let files: Vec<(str, Vec<u8>)> = [("exists.txt", std.bytes.of_str("hi\n"))]
+
+    let (c1, _, e1) = run_with_memfs(files, ["diff", "exists.txt", "missing.txt"])?
+    assert c1 == 1u8
+    assert e1.contains("missing.txt")
+
+    // check returns exit 2 on IO error as specified
+    let (c2, _, e2) = run_with_memfs(files, ["check", "exists.txt", "missing.txt"])?
+    assert c2 == 2u8
+    assert e2.contains("missing.txt")
+
+    // Usage error returns 2
+    let (c3, _, e3) = run_with_memfs([], ["diff", "only_one.txt"])?
+    assert c3 == 2u8
+    assert e3.contains("bdiff:")
+}
+
+test "double-dash separator allows leading-dash filenames" {
+    let files: Vec<(str, Vec<u8>)> = [
+        ("-old.txt", std.bytes.of_str("x\n")),
+        ("-new.txt", std.bytes.of_str("y\n")),
+    ]
+    let (c1, o1, e1) = run_with_memfs(files, ["diff", "--json", "--", "-old.txt", "-new.txt"])?
+    assert c1 == 0u8
+    assert e1 == ""
+    assert o1.contains("\"-old.txt\"")
+    assert o1.contains("\"-new.txt\"")
+    assert o1.contains("\"added\":1")
+
+    // Also works with shorthand after `--` even when filename is named "diff"
+    let files2: Vec<(str, Vec<u8>)> = [
+        ("diff", std.bytes.of_str("1\n")),
+        ("stat", std.bytes.of_str("2\n")),
+    ]
+    let (c2, o2, e2) = run_with_memfs(files2, ["--no-color", "--", "diff", "stat"])?
+    assert c2 == 0u8
+    assert e2 == ""
+    assert o2.contains("--- diff\n+++ stat\n")
+}
+
+test "broken pipe exits cleanly with 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+        std.sys.write_text("a.txt", "one\n")?
+        std.sys.write_text("b.txt", "two\n")?
+        assert run(["diff", "a.txt", "b.txt", "--no-color"]) == 0u8
+        assert run(["stat", "a.txt", "b.txt", "--json"]) == 0u8
+        assert run(["diff", "a.txt", "b.txt", "--json"]) == 0u8
+    }
+}
+
+test "color output emits ANSI escape sequences when forced" {
+    let files: Vec<(str, Vec<u8>)> = [
+        ("a.txt", std.bytes.of_str("old\n")),
+        ("b.txt", std.bytes.of_str("new\n")),
+    ]
+    let (c, o, e) = run_with_memfs(files, ["diff", "a.txt", "b.txt", "--color"])?
+    assert c == 0u8
+    assert e == ""
+    assert o.contains("\x1b[31m-old\x1b[0m")
+    assert o.contains("\x1b[32m+new\x1b[0m")
+}
+
+test "help flag outputs usage and exits 0" {
+    let (c, o, e) = run_with_memfs([], ["--help"])?
+    assert c == 0u8
+    assert e == ""
+    assert o.contains("bdiff")
+    assert o.contains("--context")
+    assert o.contains("check")
+}
+
+test "bounded non-regular stream reading prevents OOM on /dev/zero and succeeds on /dev/null" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        // 1. open_file_map_with_limit fails cleanly with explicit size-limit message on /dev/zero
+        let mapped = open_file_map_with_limit("/dev/zero", 4096)
+        match mapped {
+            .Ok(m) => {
+                bcore.close_read_map_quiet(move m)
+                assert false
+            },
+            .Err(msg) => {
+                assert msg.contains("exceeds maximum allowed size")
+            },
+        }
+
+        // 2. run_check_with_limit on /dev/zero /dev/zero returns exit 2 with clear stderr (never traps)
+        provide { std.sys.Stdio.Capture } {
+            let rc = run_check_with_limit("/dev/zero", "/dev/zero", 4096)
+            let err_s = std.sys.Stdio.Capture.stderr_text()?
+            assert rc == 2u8
+            assert err_s.contains("exceeds maximum allowed size")
+        }
+
+        // 3. run_check_with_limit on /dev/null vs empty regular file succeeds with exit 0
+        let tmp = std.r#test.TempDir.with_prefix("bdiff-stream-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let empty_file = tmp.join("empty.txt")?
+        std.sys.write_text(empty_file, "")?
+        provide { std.sys.Stdio.Capture } {
+            let rc = run_check_with_limit("/dev/null", empty_file, 4096)
+            let err_s = std.sys.Stdio.Capture.stderr_text()?
+            assert rc == 0u8
+            assert err_s == ""
+        }
+    }
+}
+
+test "zero-size readable pseudo-files (/proc/version vs /proc/uptime) are read and compared" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        if std.sys.Fs.exists("/proc/version")? && std.sys.Fs.exists("/proc/uptime")? {
+            provide { std.sys.Stdio.Capture } {
+                let rc = run(["check", "/proc/version", "/proc/uptime"])
+                let err_s = std.sys.Stdio.Capture.stderr_text()?
+                assert rc == 1u8
+                assert err_s == ""
+            }
+
+            provide { std.sys.Stdio.Capture } {
+                let rc = run(["stat", "/proc/version", "/proc/uptime", "--json"])
+                let out_s = std.sys.Stdio.Capture.stdout_text()?
+                let err_s = std.sys.Stdio.Capture.stderr_text()?
+                assert rc == 0u8
+                assert err_s == ""
+                let cur = std.json.Cursor.new(out_s)
+                assert !(cur.field("identical")?.as_bool()?)
+                assert (cur.field("old_bytes")?.as_u64()?) > 0
+                assert (cur.field("new_bytes")?.as_u64()?) > 0
+            }
+
+            // Copy /proc/version into a regular file and verify check returns 0 (identical)
+            let tmp = std.r#test.TempDir.with_prefix("bdiff-proc-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let ver_copy = tmp.join("version.txt")?
+            let m = bfile.open_ro_map_or_stream("/proc/version", MAX_STREAM_BYTES)?
+            defer bcore.close_read_map_quiet(move m)
+            let copy_bytes: Vec<u8> = Vec.with_capacity(m.view_of().len())
+            copy_bytes.push_bytes(m.view_of())
+            std.sys.Fs.write(ver_copy, copy_bytes)?
+
+            provide { std.sys.Stdio.Capture } {
+                let rc = run(["check", "/proc/version", ver_copy])
+                assert rc == 0u8
+            }
+        }
+    }
+}
+
+/// Counts `(hunk_headers, plus_lines, minus_lines)` in plain unified diff text.
+priv fn count_unified_lines(unified: str) -> (u64, u64, u64) {
+    let hunks: u64 = 0
+    let adds: u64 = 0
+    let dels: u64 = 0
+    let in_hunk = false
+    for line in unified.lines() {
+        if line.starts_with("@@ ") {
+            hunks += 1
+            in_hunk = true
+        } else if in_hunk {
+            if line.starts_with("+") {
+                adds += 1
+            } else if line.starts_with("-") {
+                dels += 1
+            }
+        }
+    }
+    (hunks, adds, dels)
+}
+
+test "stat and diff agree on Astra minimal counterexample (2 hunks at context 0)" {
+    let old_s = "b\nc\nb\nc\na\nc\na\n"
+    let new_s = "a\nb\nb\nc\nb\nc\na\nc\n"
+    let a: [u8] = old_s
+    let b: [u8] = new_s
+
+    for ctx in [0u64, 1u64, 3u64] {
+        let summary = compute_summary(a, b, ctx)
+        let json_bytes = format_diff_json(a, b, "old", "new", ctx)
+        let json_s = json_bytes.to_str()?
+        let cur = std.json.Cursor.new(json_s)
+        let json_hunks = cur.field("hunk_count")?.as_u64()?
+        let json_added = cur.field("added")?.as_u64()?
+        let json_removed = cur.field("removed")?.as_u64()?
+
+        let unified = format_diff_text(a, b, "old", "new", ctx, false).to_str()?
+        let (emitted_hunks, emitted_adds, emitted_dels) = count_unified_lines(unified)
+
+        assert summary.hunk_count == json_hunks
+        assert summary.hunk_count == emitted_hunks
+        assert summary.added == json_added
+        assert summary.added == emitted_adds
+        assert summary.removed == json_removed
+        assert summary.removed == emitted_dels
+
+        if ctx == 0 {
+            assert summary.hunk_count == 2
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn next_lcg(mut state: u64) -> u64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    state
+}
+
+priv fn gen_lines_doc(mut rng: u64, n_lines: u64, alpha: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(n_lines * 3)
+    for _ in 0..n_lines {
+        let v = (next_lcg(mut rng) >> 33) % alpha
+        let ch: u8 = 'a' + v.to_u8()
+        out.push_byte(ch)
+        out.push_byte('\n')
+    }
+    out
+}
+
+test "deterministic property test: stat hunks and line counts match diff and unified headers across 120 pairs" {
+    let rng: u64 = 0x5eed_cafe_1234_5678u64
+    for i in 0u64..120u64 {
+        let alpha: u64 = 2 + (i % 5)
+        let len_a: u64 = (next_lcg(mut rng) >> 33) % 24
+        let len_b: u64 = (next_lcg(mut rng) >> 33) % 24
+        let a_buf = gen_lines_doc(mut rng, len_a, alpha)
+        let b_buf = gen_lines_doc(mut rng, len_b, alpha)
+        let a = a_buf.view_of()
+        let b = b_buf.view_of()
+        let ctx: u64 = i % 4
+
+        let summary = compute_summary(a, b, ctx)
+        let json_s = format_diff_json(a, b, "old", "new", ctx).to_str()?
+        let cur = std.json.Cursor.new(json_s)
+        let json_hunks = cur.field("hunk_count")?.as_u64()?
+        let json_added = cur.field("added")?.as_u64()?
+        let json_removed = cur.field("removed")?.as_u64()?
+
+        let unified = format_diff_text(a, b, "old", "new", ctx, false).to_str()?
+        let (emitted_hunks, emitted_adds, emitted_dels) = count_unified_lines(unified)
+
+        assert summary.hunk_count == json_hunks
+        assert summary.hunk_count == emitted_hunks
+        assert summary.added == json_added
+        assert summary.added == emitted_adds
+        assert summary.removed == json_removed
+        assert summary.removed == emitted_dels
+    }
+}

@@ -1,0 +1,1324 @@
+/// Comprehensive unit, multi-format synthetic, policy, compare, CLI contract, and adversarial
+/// tests for `bbin`. Zero external fixtures, zero hardcoded host paths.
+namespace bbin
+
+// ---------------------------------------------------------------------------
+// Synthetic Binary Builders (ELF64, PE32/PE32+, Mach-O 64 / FAT, AR / thin-AR)
+// ---------------------------------------------------------------------------
+
+priv struct ElfSpec {
+    e_type: u16,
+    e_machine: u16,
+    interp: Option<str>,
+    soname: Option<str>,
+    needed: Vec<str>,
+    has_dt_relr: bool,
+    has_sht_relr: bool,
+    glibc_versions: Vec<str>,
+    isa_note_bits: Option<u32>,
+    include_symtab: bool,
+    text_code: Vec<u8>,
+    rodata: Vec<u8>,
+}
+
+priv fn default_elf_spec() -> ElfSpec {
+    ElfSpec {
+        e_type: binfmt.ET_DYN,
+        e_machine: binfmt.EM_X86_64,
+        interp: .Some("/lib64/ld-linux-x86-64.so.2"),
+        soname: .None,
+        needed: ["libc.so.6"],
+        has_dt_relr: false,
+        has_sht_relr: false,
+        glibc_versions: ["GLIBC_2.2.5", "GLIBC_2.34"],
+        isa_note_bits: .None,
+        include_symtab: false,
+        text_code: [0xC3u8], // ret (baseline x86-64)
+        rodata: std.bytes.of_str("clean_rodata_payload\0"),
+    }
+}
+
+priv fn pad_align(mut buf: Vec<u8>, align: u64) -> u64 {
+    let rem = buf.len() % align
+    if rem != 0 {
+        binfmt.push_zeros(mut buf, align - rem)
+    }
+    buf.len()
+}
+
+priv fn push_cstr_table(mut tbl: Vec<u8>, s: str) -> u32 {
+    let off = tbl.len().to_u32()
+    tbl.push_bytes(s)
+    tbl.push(0u8)
+    off
+}
+
+priv fn push_phdr(
+    mut buf: Vec<u8>,
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+) {
+    buf.push_u32_le(p_type)
+    buf.push_u32_le(p_flags)
+    buf.push_u64_le(p_offset)
+    buf.push_u64_le(p_vaddr)
+    buf.push_u64_le(p_vaddr)
+    buf.push_u64_le(p_filesz)
+    buf.push_u64_le(p_memsz)
+    buf.push_u64_le(p_align)
+}
+
+priv fn push_shdr(
+    mut buf: Vec<u8>,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+) {
+    buf.push_u32_le(sh_name)
+    buf.push_u32_le(sh_type)
+    buf.push_u64_le(sh_flags)
+    buf.push_u64_le(sh_addr)
+    buf.push_u64_le(sh_offset)
+    buf.push_u64_le(sh_size)
+    buf.push_u32_le(sh_link)
+    buf.push_u32_le(sh_info)
+    buf.push_u64_le(sh_addralign)
+    buf.push_u64_le(sh_entsize)
+}
+
+priv fn build_synthetic_elf64(spec: ElfSpec) -> Vec<u8> {
+    let vbase: u64 = 0x400000
+    let buf: Vec<u8> = []
+    binfmt.push_zeros(mut buf, 64)
+
+    let has_dyn = !spec.needed.is_empty() || spec.soname is .Some(_) || spec.has_dt_relr
+    let has_interp = spec.interp is .Some(_)
+    let has_note = spec.isa_note_bits is .Some(_)
+    let has_verneed = !spec.glibc_versions.is_empty()
+    let is_rel = spec.e_type == binfmt.ET_REL
+
+    let phnum: u16 = if is_rel {
+        0
+    } else {
+        let c: u16 = 1
+        if has_interp { c += 1 }
+        if has_dyn { c += 1 }
+        if has_note { c += 1 }
+        c
+    }
+    let phoff: u64 = if phnum > 0 { 64 } else { 0 }
+    binfmt.push_zeros(mut buf, phnum.to_u64() * 56)
+
+    let shstrtab: Vec<u8> = [0u8]
+    let shdrs: Vec<binfmt.Shdr> = [
+        binfmt.Shdr {
+            sh_name: 0, sh_type: 0, sh_flags: 0, sh_addr: 0, sh_offset: 0,
+            sh_size: 0, sh_link: 0, sh_info: 0, sh_addralign: 0, sh_entsize: 0,
+        },
+    ]
+
+    // 1. .interp
+    let interp_off: u64 = 0
+    let interp_sz: u64 = 0
+    if spec.interp is .Some(ip) {
+        interp_off = pad_align(mut buf, 8)
+        buf.push_bytes(ip)
+        buf.push(0u8)
+        interp_sz = buf.len() - interp_off
+        let nm = push_cstr_table(mut shstrtab, ".interp")
+        shdrs.push(binfmt.Shdr {
+            sh_name: nm, sh_type: 1, sh_flags: 2, sh_addr: vbase + interp_off,
+            sh_offset: interp_off, sh_size: interp_sz, sh_link: 0, sh_info: 0,
+            sh_addralign: 1, sh_entsize: 0,
+        })
+    }
+
+    // 2. .dynstr (needed for PT_DYNAMIC and .gnu.version_r)
+    let dynstr: Vec<u8> = [0u8]
+    let needed_offs: Vec<u64> = []
+    for n in spec.needed.view_of() {
+        needed_offs.push(push_cstr_table(mut dynstr, n).to_u64())
+    }
+    let soname_off: Option<u64> = match spec.soname {
+        .Some(so) => .Some(push_cstr_table(mut dynstr, so).to_u64()),
+        .None => .None,
+    }
+    let lib_file_off = push_cstr_table(mut dynstr, "libc.so.6")
+    let ver_offs: Vec<u32> = []
+    for gv in spec.glibc_versions.view_of() {
+        ver_offs.push(push_cstr_table(mut dynstr, gv))
+    }
+
+    let dynstr_off: u64 = 0
+    let dynstr_sz: u64 = 0
+    let dynstr_shidx: u32 = 0
+    if has_dyn || has_verneed {
+        dynstr_off = pad_align(mut buf, 8)
+        buf.push_bytes(dynstr.view_of())
+        dynstr_sz = dynstr.len()
+        dynstr_shidx = shdrs.len().to_u32()
+        let nm = push_cstr_table(mut shstrtab, ".dynstr")
+        shdrs.push(binfmt.Shdr {
+            sh_name: nm, sh_type: 3, sh_flags: 2, sh_addr: vbase + dynstr_off,
+            sh_offset: dynstr_off, sh_size: dynstr_sz, sh_link: 0, sh_info: 0,
+            sh_addralign: 1, sh_entsize: 0,
+        })
+    }
+
+    // 3. .dynamic
+    let dyn_off: u64 = 0
+    let dyn_sz: u64 = 0
+    if has_dyn {
+        dyn_off = pad_align(mut buf, 8)
+        for off in needed_offs {
+            buf.push_u64_le(binfmt.DT_NEEDED.to_u64())
+            buf.push_u64_le(off)
+        }
+        if soname_off is .Some(so) {
+            buf.push_u64_le(binfmt.DT_SONAME.to_u64())
+            buf.push_u64_le(so)
+        }
+        buf.push_u64_le(binfmt.DT_STRTAB.to_u64())
+        buf.push_u64_le(vbase + dynstr_off)
+        buf.push_u64_le(binfmt.DT_STRSZ.to_u64())
+        buf.push_u64_le(dynstr_sz)
+        if spec.has_dt_relr {
+            buf.push_u64_le(binfmt.DT_RELR.to_u64())
+            buf.push_u64_le(vbase + dyn_off)
+            buf.push_u64_le(binfmt.DT_RELRSZ.to_u64())
+            buf.push_u64_le(16)
+        }
+        buf.push_u64_le(0)
+        buf.push_u64_le(0)
+        dyn_sz = buf.len() - dyn_off
+        let nm = push_cstr_table(mut shstrtab, ".dynamic")
+        shdrs.push(binfmt.Shdr {
+            sh_name: nm, sh_type: 6, sh_flags: 3, sh_addr: vbase + dyn_off,
+            sh_offset: dyn_off, sh_size: dyn_sz, sh_link: dynstr_shidx, sh_info: 0,
+            sh_addralign: 8, sh_entsize: 16,
+        })
+    }
+
+    // 4. .gnu.version_r
+    if has_verneed {
+        let vn_off = pad_align(mut buf, 8)
+        // Elf64_Verneed (16 bytes)
+        buf.push_u16_le(1) // vn_version
+        buf.push_u16_le(ver_offs.len().to_u16()) // vn_cnt
+        buf.push_u32_le(lib_file_off) // vn_file
+        buf.push_u32_le(16) // vn_aux
+        buf.push_u32_le(0) // vn_next
+        for k in 0u64..ver_offs.len() {
+            buf.push_u32_le(0) // vna_hash
+            buf.push_u16_le(0) // vna_flags
+            buf.push_u16_le((k + 2).to_u16()) // vna_other
+            buf.push_u32_le(ver_offs[k]) // vna_name
+            buf.push_u32_le(if k + 1 < ver_offs.len() { 16 } else { 0 }) // vna_next
+        }
+        let vn_sz = buf.len() - vn_off
+        let nm = push_cstr_table(mut shstrtab, ".gnu.version_r")
+        shdrs.push(binfmt.Shdr {
+            sh_name: nm, sh_type: binfmt.SHT_GNU_VERNEED, sh_flags: 2,
+            sh_addr: vbase + vn_off, sh_offset: vn_off, sh_size: vn_sz,
+            sh_link: dynstr_shidx, sh_info: 1, sh_addralign: 8, sh_entsize: 0,
+        })
+    }
+
+    // 5. .note.gnu.property
+    let note_off: u64 = 0
+    let note_sz: u64 = 0
+    if spec.isa_note_bits is .Some(bits) {
+        note_off = pad_align(mut buf, 8)
+        buf.push_u32_le(4) // namesz ("GNU\0")
+        buf.push_u32_le(16) // descsz (1 property + pad to 8)
+        buf.push_u32_le(binfmt.NT_GNU_PROPERTY_TYPE_0)
+        buf.push_bytes("GNU")
+        buf.push(0u8)
+        buf.push_u32_le(binfmt.GNU_PROPERTY_X86_ISA_1_NEEDED)
+        buf.push_u32_le(4)
+        buf.push_u32_le(bits)
+        buf.push_u32_le(0)
+        note_sz = buf.len() - note_off
+        let nm = push_cstr_table(mut shstrtab, ".note.gnu.property")
+        shdrs.push(binfmt.Shdr {
+            sh_name: nm, sh_type: binfmt.SHT_NOTE, sh_flags: 2,
+            sh_addr: vbase + note_off, sh_offset: note_off, sh_size: note_sz,
+            sh_link: 0, sh_info: 0, sh_addralign: 8, sh_entsize: 0,
+        })
+    }
+
+    // 6. Optional SHT_RELR section
+    if spec.has_sht_relr {
+        let relr_off = pad_align(mut buf, 8)
+        buf.push_u64_le(0)
+        let nm = push_cstr_table(mut shstrtab, ".relr.dyn")
+        shdrs.push(binfmt.Shdr {
+            sh_name: nm, sh_type: 19, sh_flags: 2, sh_addr: vbase + relr_off,
+            sh_offset: relr_off, sh_size: 8, sh_link: 0, sh_info: 0,
+            sh_addralign: 8, sh_entsize: 8,
+        })
+    }
+
+    // 7. .text
+    if !spec.text_code.is_empty() {
+        let text_off = pad_align(mut buf, 16)
+        buf.push_bytes(spec.text_code.view_of())
+        let nm = push_cstr_table(mut shstrtab, ".text")
+        shdrs.push(binfmt.Shdr {
+            sh_name: nm, sh_type: 1, sh_flags: 6, // SHF_ALLOC | SHF_EXECINSTR
+            sh_addr: vbase + text_off, sh_offset: text_off, sh_size: spec.text_code.len(),
+            sh_link: 0, sh_info: 0, sh_addralign: 16, sh_entsize: 0,
+        })
+    }
+
+    // 8. .rodata
+    if !spec.rodata.is_empty() {
+        let ro_off = pad_align(mut buf, 8)
+        buf.push_bytes(spec.rodata.view_of())
+        let nm = push_cstr_table(mut shstrtab, ".rodata")
+        shdrs.push(binfmt.Shdr {
+            sh_name: nm, sh_type: 1, sh_flags: 2,
+            sh_addr: vbase + ro_off, sh_offset: ro_off, sh_size: spec.rodata.len(),
+            sh_link: 0, sh_info: 0, sh_addralign: 8, sh_entsize: 0,
+        })
+    }
+
+    // 9. Optional .symtab
+    if spec.include_symtab {
+        let sym_off = pad_align(mut buf, 8)
+        binfmt.push_zeros(mut buf, 24)
+        let nm = push_cstr_table(mut shstrtab, ".symtab")
+        shdrs.push(binfmt.Shdr {
+            sh_name: nm, sh_type: 2, sh_flags: 0, sh_addr: 0,
+            sh_offset: sym_off, sh_size: 24, sh_link: 0, sh_info: 1,
+            sh_addralign: 8, sh_entsize: 24,
+        })
+    }
+
+    // 10. .shstrtab
+    let shstr_nm = push_cstr_table(mut shstrtab, ".shstrtab")
+    let shstr_off = pad_align(mut buf, 8)
+    buf.push_bytes(shstrtab.view_of())
+    let shstr_idx = shdrs.len().to_u16()
+    shdrs.push(binfmt.Shdr {
+        sh_name: shstr_nm, sh_type: 3, sh_flags: 0, sh_addr: 0,
+        sh_offset: shstr_off, sh_size: shstrtab.len(), sh_link: 0, sh_info: 0,
+        sh_addralign: 1, sh_entsize: 0,
+    })
+
+    // 11. Section header table
+    let shoff = pad_align(mut buf, 8)
+    for sh in shdrs.view_of() {
+        push_shdr(
+            mut buf, sh.sh_name, sh.sh_type, sh.sh_flags, sh.sh_addr,
+            sh.sh_offset, sh.sh_size, sh.sh_link, sh.sh_info, sh.sh_addralign, sh.sh_entsize,
+        )
+    }
+
+    let total_len = buf.len()
+
+    // Patch ELF64 header
+    let _ = binfmt.patch_u32_le(mut buf, 0, binfmt.ELF_MAGIC)
+    let _ = binfmt.patch_u8(mut buf, 4, binfmt.ELF_CLASS64)
+    let _ = binfmt.patch_u8(mut buf, 5, binfmt.ELF_DATA_2LSB)
+    let _ = binfmt.patch_u8(mut buf, 6, binfmt.ELF_VERSION_CURRENT)
+    let _ = binfmt.patch_u16_le(mut buf, 16, spec.e_type)
+    let _ = binfmt.patch_u16_le(mut buf, 18, spec.e_machine)
+    let _ = binfmt.patch_u32_le(mut buf, 20, 1)
+    let _ = binfmt.patch_u64_le(mut buf, 24, vbase)
+    let _ = binfmt.patch_u64_le(mut buf, 32, phoff)
+    let _ = binfmt.patch_u64_le(mut buf, 40, shoff)
+    let _ = binfmt.patch_u16_le(mut buf, 52, 64)
+    let _ = binfmt.patch_u16_le(mut buf, 54, if phnum > 0 { 56 } else { 0 })
+    let _ = binfmt.patch_u16_le(mut buf, 56, phnum)
+    let _ = binfmt.patch_u16_le(mut buf, 58, 64)
+    let _ = binfmt.patch_u16_le(mut buf, 60, shdrs.len().to_u16())
+    let _ = binfmt.patch_u16_le(mut buf, 62, shstr_idx)
+
+    // Patch Program Headers
+    if phnum > 0 {
+        let ph_bytes: Vec<u8> = []
+        push_phdr(mut ph_bytes, binfmt.PT_LOAD, 5, 0, vbase, total_len, total_len, 0x1000)
+        if has_interp {
+            push_phdr(mut ph_bytes, binfmt.PT_INTERP, 4, interp_off, vbase + interp_off, interp_sz, interp_sz, 1)
+        }
+        if has_dyn {
+            push_phdr(mut ph_bytes, binfmt.PT_DYNAMIC, 6, dyn_off, vbase + dyn_off, dyn_sz, dyn_sz, 8)
+        }
+        if has_note {
+            push_phdr(mut ph_bytes, binfmt.PT_GNU_PROPERTY, 4, note_off, vbase + note_off, note_sz, note_sz, 8)
+        }
+        let _ = binfmt.patch_bytes(mut buf, 64, ph_bytes.view_of())
+    }
+
+    buf
+}
+
+priv fn build_synthetic_pe(
+    pe32_plus: bool,
+    machine: u16,
+    characteristics: u16,
+    dlls: Vec<str>,
+    text_code: Vec<u8>,
+    extra_rdata: Vec<u8>,
+    num_symbols: u32,
+) -> Vec<u8> {
+    let pe_off: u64 = 0x80
+    let opt_sz: u16 = if pe32_plus { 240 } else { 224 }
+    let text_raw: u64 = 0x400
+    let text_va: u32 = 0x1000
+    let text_raw_sz: u32 = 0x200
+    let rdata_raw: u64 = 0x600
+    let rdata_va: u32 = 0x2000
+
+    // Build .rdata with eager import descriptors + DLL names + extra_rdata
+    let rdata: Vec<u8> = []
+    let import_rva: u32 = 0
+    let import_sz: u32 = 0
+    if !dlls.is_empty() {
+        import_rva = rdata_va
+        let desc_bytes = (dlls.len() + 1) * 20
+        import_sz = desc_bytes.to_u32()
+        binfmt.push_zeros(mut rdata, desc_bytes)
+        for i in 0u64..dlls.len() {
+            let name_rva = rdata_va + rdata.len().to_u32()
+            rdata.push_bytes(dlls[i])
+            rdata.push(0u8)
+            let _ = binfmt.patch_u32_le(mut rdata, i * 20 + 12, name_rva)
+        }
+    }
+    rdata.push_bytes(extra_rdata.view_of())
+    let _ = pad_align(mut rdata, 0x200)
+    let rdata_raw_sz = if rdata.is_empty() { 0x200u32 } else { rdata.len().to_u32() }
+
+    let total_sz = rdata_raw + rdata_raw_sz.to_u64()
+    let buf: Vec<u8> = []
+    binfmt.push_zeros(mut buf, total_sz)
+
+    // DOS header
+    let _ = binfmt.patch_u16_le(mut buf, 0, binfmt.PE_DOS_MAGIC)
+    let _ = binfmt.patch_u32_le(mut buf, 0x3C, pe_off.to_u32())
+
+    // PE signature + COFF header
+    let _ = binfmt.patch_u32_le(mut buf, pe_off, binfmt.PE_SIGNATURE)
+    let coff = pe_off + 4
+    let _ = binfmt.patch_u16_le(mut buf, coff, machine)
+    let _ = binfmt.patch_u16_le(mut buf, coff + 2, 2) // 2 sections
+    let _ = binfmt.patch_u32_le(mut buf, coff + 8, if num_symbols > 0 { 0x100 } else { 0 })
+    let _ = binfmt.patch_u32_le(mut buf, coff + 12, num_symbols)
+    let _ = binfmt.patch_u16_le(mut buf, coff + 16, opt_sz)
+    let _ = binfmt.patch_u16_le(mut buf, coff + 18, characteristics)
+
+    // Optional header
+    let opt = pe_off + 24
+    let _ = binfmt.patch_u16_le(mut buf, opt, if pe32_plus { binfmt.PE32_PLUS_MAGIC } else { binfmt.PE32_MAGIC })
+    let _ = binfmt.patch_u32_le(mut buf, opt + 32, 0x1000) // SectionAlignment
+    let _ = binfmt.patch_u32_le(mut buf, opt + 36, 0x200) // FileAlignment
+    let _ = binfmt.patch_u32_le(mut buf, opt + 56, 0x4000) // SizeOfImage
+    let _ = binfmt.patch_u32_le(mut buf, opt + 60, 0x400) // SizeOfHeaders
+    let fixed_min: u64 = if pe32_plus { 112 } else { 96 }
+    let _ = binfmt.patch_u32_le(mut buf, opt + fixed_min - 4, 16) // NumberOfRvaAndSizes
+    let dirs = opt + fixed_min
+    let _ = binfmt.patch_u32_le(mut buf, dirs + 8, import_rva)
+    let _ = binfmt.patch_u32_le(mut buf, dirs + 12, import_sz)
+
+    // Section table
+    let sec0 = opt + opt_sz.to_u64()
+    let _ = binfmt.patch_bytes(mut buf, sec0, ".text")
+    let _ = binfmt.patch_u32_le(mut buf, sec0 + 8, text_code.len().to_u32())
+    let _ = binfmt.patch_u32_le(mut buf, sec0 + 12, text_va)
+    let _ = binfmt.patch_u32_le(mut buf, sec0 + 16, text_raw_sz)
+    let _ = binfmt.patch_u32_le(mut buf, sec0 + 20, text_raw.to_u32())
+    let _ = binfmt.patch_u32_le(mut buf, sec0 + 36, binfmt.PE_SCN_MEM_EXECUTE | binfmt.PE_SCN_MEM_READ)
+
+    let sec1 = sec0 + 40
+    let _ = binfmt.patch_bytes(mut buf, sec1, ".rdata")
+    let _ = binfmt.patch_u32_le(mut buf, sec1 + 8, rdata_raw_sz)
+    let _ = binfmt.patch_u32_le(mut buf, sec1 + 12, rdata_va)
+    let _ = binfmt.patch_u32_le(mut buf, sec1 + 16, rdata_raw_sz)
+    let _ = binfmt.patch_u32_le(mut buf, sec1 + 20, rdata_raw.to_u32())
+    let _ = binfmt.patch_u32_le(mut buf, sec1 + 36, binfmt.PE_SCN_MEM_READ)
+
+    // Section payloads
+    let _ = binfmt.patch_bytes(mut buf, text_raw, text_code.view_of())
+    let _ = binfmt.patch_bytes(mut buf, rdata_raw, rdata.view_of())
+    buf
+}
+
+priv fn push_fixed16(mut buf: Vec<u8>, name: str) {
+    let f = binfmt.fixed16(name)
+    buf.push_bytes(f)
+}
+
+priv fn build_synthetic_macho64(
+    cputype: u32,
+    filetype: u32,
+    dylibs: Vec<str>,
+    install_nm: Option<str>,
+    text_code: Vec<u8>,
+    cstring_data: Vec<u8>,
+    include_local_syms: bool,
+) -> Vec<u8> {
+    let cmds: Vec<u8> = []
+    let ncmds: u32 = 0
+
+    // Reserve LC_SEGMENT_64 for __TEXT (72 + 80 = 152 bytes)
+    let seg_text_cmd_off = cmds.len()
+    cmds.push_u32_le(binfmt.LC_SEGMENT_64)
+    cmds.push_u32_le(152)
+    push_fixed16(mut cmds, "__TEXT")
+    cmds.push_u64_le(0x100000000) // vmaddr
+    cmds.push_u64_le(0x4000) // vmsize
+    cmds.push_u64_le(0) // fileoff
+    cmds.push_u64_le(0) // filesize (patched)
+    cmds.push_u32_le(5) // maxprot
+    cmds.push_u32_le(5) // initprot
+    cmds.push_u32_le(1) // nsects
+    cmds.push_u32_le(0) // flags
+    // section __text (80 bytes)
+    push_fixed16(mut cmds, "__text")
+    push_fixed16(mut cmds, "__TEXT")
+    cmds.push_u64_le(0x100000400) // addr
+    cmds.push_u64_le(text_code.len()) // size
+    let text_sec_off_patch = cmds.len()
+    cmds.push_u32_le(0) // offset (patched)
+    cmds.push_u32_le(4) // align
+    cmds.push_u32_le(0) // reloff
+    cmds.push_u32_le(0) // nreloc
+    cmds.push_u32_le(0x8000_0400) // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    cmds.push_u32_le(0) // reserved1
+    cmds.push_u32_le(0) // reserved2
+    cmds.push_u32_le(0) // reserved3
+    ncmds += 1
+
+    // Optional __DATA,__cstring segment
+    let cstr_sec_off_patch: Option<u64> = .None
+    if !cstring_data.is_empty() {
+        cmds.push_u32_le(binfmt.LC_SEGMENT_64)
+        cmds.push_u32_le(152)
+        push_fixed16(mut cmds, "__DATA")
+        cmds.push_u64_le(0x100004000)
+        cmds.push_u64_le(0x4000)
+        cmds.push_u64_le(0)
+        cmds.push_u64_le(0)
+        cmds.push_u32_le(3)
+        cmds.push_u32_le(3)
+        cmds.push_u32_le(1)
+        cmds.push_u32_le(0)
+        push_fixed16(mut cmds, "__cstring")
+        push_fixed16(mut cmds, "__DATA")
+        cmds.push_u64_le(0x100004000)
+        cmds.push_u64_le(cstring_data.len())
+        cstr_sec_off_patch = .Some(cmds.len())
+        cmds.push_u32_le(0) // offset (patched)
+        cmds.push_u32_le(0)
+        cmds.push_u32_le(0)
+        cmds.push_u32_le(0)
+        cmds.push_u32_le(0) // non-executable
+        cmds.push_u32_le(0)
+        cmds.push_u32_le(0)
+        cmds.push_u32_le(0)
+        ncmds += 1
+    }
+
+    // Optional LC_ID_DYLIB
+    if install_nm is .Some(id) {
+        let raw_len = 24 + id.len() + 1
+        let cmdsize = binfmt.align8(raw_len)
+        cmds.push_u32_le(binfmt.LC_ID_DYLIB)
+        cmds.push_u32_le(cmdsize.to_u32())
+        cmds.push_u32_le(24) // name offset
+        cmds.push_u32_le(0) // timestamp
+        cmds.push_u32_le(0x0001_0000) // current version 1.0.0
+        cmds.push_u32_le(0x0001_0000) // compat version 1.0.0
+        cmds.push_bytes(id)
+        cmds.push(0u8)
+        binfmt.push_zeros(mut cmds, cmdsize - raw_len)
+        ncmds += 1
+    }
+
+    // LC_LOAD_DYLIB entries
+    for dl in dylibs.view_of() {
+        let raw_len = 24 + dl.len() + 1
+        let cmdsize = binfmt.align8(raw_len)
+        cmds.push_u32_le(binfmt.LC_LOAD_DYLIB)
+        cmds.push_u32_le(cmdsize.to_u32())
+        cmds.push_u32_le(24)
+        cmds.push_u32_le(0)
+        cmds.push_u32_le(0x0001_0000)
+        cmds.push_u32_le(0x0001_0000)
+        cmds.push_bytes(dl)
+        cmds.push(0u8)
+        binfmt.push_zeros(mut cmds, cmdsize - raw_len)
+        ncmds += 1
+    }
+
+    // LC_SYMTAB + LC_DYSYMTAB
+    cmds.push_u32_le(binfmt.LC_SYMTAB)
+    cmds.push_u32_le(24)
+    cmds.push_u32_le(0)
+    cmds.push_u32_le(if include_local_syms { 4 } else { 1 })
+    cmds.push_u32_le(0)
+    cmds.push_u32_le(0)
+    ncmds += 1
+
+    cmds.push_u32_le(binfmt.LC_DYSYMTAB)
+    cmds.push_u32_le(80)
+    cmds.push_u32_le(0) // ilocalsym
+    cmds.push_u32_le(if include_local_syms { 3 } else { 0 }) // nlocalsym
+    binfmt.push_zeros(mut cmds, 64)
+    ncmds += 1
+
+    let buf: Vec<u8> = []
+    buf.push_u32_le(binfmt.MH_MAGIC_64)
+    buf.push_u32_le(cputype)
+    buf.push_u32_le(0) // cpusubtype
+    buf.push_u32_le(filetype)
+    buf.push_u32_le(ncmds)
+    buf.push_u32_le(cmds.len().to_u32())
+    buf.push_u32_le(0)
+    buf.push_u32_le(0)
+    let cmds_start = buf.len()
+    buf.push_bytes(cmds.view_of())
+
+    let text_off = pad_align(mut buf, 16)
+    buf.push_bytes(text_code.view_of())
+    let _ = binfmt.patch_u32_le(mut buf, cmds_start + text_sec_off_patch, text_off.to_u32())
+    if cstr_sec_off_patch is .Some(poff) {
+        let cstr_off = pad_align(mut buf, 8)
+        buf.push_bytes(cstring_data.view_of())
+        let _ = binfmt.patch_u32_le(mut buf, cmds_start + poff, cstr_off.to_u32())
+    }
+    let _ = binfmt.patch_u64_le(mut buf, cmds_start + seg_text_cmd_off + binfmt.SEGMENT64_FILESIZE_OFF, buf.len())
+    buf
+}
+
+priv fn build_universal_macho(slice0: [u8], cpu0: u32, slice1: [u8], cpu1: u32) -> Vec<u8> {
+    let off0: u64 = 0x1000
+    let off1 = off0 + binfmt.align8(slice0.len())
+    let total = off1 + slice1.len()
+    let buf: Vec<u8> = []
+    binfmt.push_zeros(mut buf, total)
+    let _ = binfmt.patch_u32_be(mut buf, 0, binfmt.FAT_MAGIC)
+    let _ = binfmt.patch_u32_be(mut buf, 4, 2)
+    // Entry 0
+    let _ = binfmt.patch_u32_be(mut buf, 8, cpu0)
+    let _ = binfmt.patch_u32_be(mut buf, 12, 0)
+    let _ = binfmt.patch_u32_be(mut buf, 16, off0.to_u32())
+    let _ = binfmt.patch_u32_be(mut buf, 20, slice0.len().to_u32())
+    let _ = binfmt.patch_u32_be(mut buf, 24, 12)
+    // Entry 1
+    let _ = binfmt.patch_u32_be(mut buf, 28, cpu1)
+    let _ = binfmt.patch_u32_be(mut buf, 32, 0)
+    let _ = binfmt.patch_u32_be(mut buf, 36, off1.to_u32())
+    let _ = binfmt.patch_u32_be(mut buf, 40, slice1.len().to_u32())
+    let _ = binfmt.patch_u32_be(mut buf, 44, 12)
+    let _ = binfmt.patch_bytes(mut buf, off0, slice0)
+    let _ = binfmt.patch_bytes(mut buf, off1, slice1)
+    buf
+}
+
+priv fn push_ar_field(mut buf: Vec<u8>, s: str, width: u64) {
+    buf.push_bytes(s)
+    if s.len() < width {
+        let i: u64 = s.len()
+        while i < width {
+            buf.push(' ')
+            i += 1
+        }
+    }
+}
+
+priv fn push_ar_member(mut buf: Vec<u8>, name: str, payload: [u8], thin_no_body: bool, reported_size: u64) {
+    push_ar_field(mut buf, name, 16)
+    push_ar_field(mut buf, "0", 12)
+    push_ar_field(mut buf, "0", 6)
+    push_ar_field(mut buf, "0", 6)
+    push_ar_field(mut buf, "100644", 8)
+    push_ar_field(mut buf, "$reported_size", 10)
+    buf.push(96u8) // '`'
+    buf.push(10u8) // '\n'
+    if !thin_no_body {
+        buf.push_bytes(payload)
+        if (payload.len & 1) == 1 {
+            buf.push(10u8)
+        }
+    }
+}
+
+priv fn build_synthetic_ar(member_name: str, payload: [u8], thin: bool) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    if thin {
+        buf.push_bytes("!<thin>\n")
+        push_ar_member(mut buf, "$member_name/", [], true, payload.len)
+    } else {
+        buf.push_bytes("!<arch>\n")
+        push_ar_member(mut buf, "$member_name/", payload, false, payload.len)
+    }
+    buf
+}
+
+priv fn make_utf16le(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() * 2 + 2)
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+        out.push(0u8)
+    }
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+priv fn run_memfs(files: Vec<(str, Vec<u8>)>, args: Vec<str>) -> (u8, str, str) fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        for pair in files {
+            let (p, data) = pair
+            std.sys.Fs.write(p, data)?
+        }
+        let code = run(args)
+        let out_s = std.sys.Stdio.Capture.stdout_text()?
+        let err_s = std.sys.Stdio.Capture.stderr_text()?
+        (code, out_s, err_s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Multi-format Inspection Tests
+// ---------------------------------------------------------------------------
+
+test "inspect elf64 dynamic with relr glibc 2.38 and absent isa note" {
+    let spec = default_elf_spec()
+    spec.needed = ["libm.so.6", "libc.so.6"]
+    spec.has_dt_relr = true
+    spec.glibc_versions = ["GLIBC_2.38", "GLIBC_2.2.5", "GLIBC_2.34", "GLIBC_2.2.5", "GLIBC_ABI_DT_RELR"]
+    // VEX vaddpd ymm0, ymm1, ymm2 (C5 F5 58 C2) + ret (C3) -> x86-64-v3
+    spec.text_code = [0xC5u8, 0xF5u8, 0x58u8, 0xC2u8, 0xC3u8]
+    let bytes = build_synthetic_elf64(spec)
+
+    let info = inspect_bytes("bsql_like", bytes.view_of(), false)?
+    assert info.format == "ELF64"
+    assert info.arch == "x86_64"
+    assert info.endianness == "little"
+    assert info.kind == "DYN"
+    assert info.interpreter == .Some("/lib64/ld-linux-x86-64.so.2")
+    assert info.needed == ["libm.so.6", "libc.so.6"]
+    assert info.max_glibc == .Some("GLIBC_2.38")
+    assert info.glibc_versions == ["2.2.5", "2.34", "2.38", "ABI_DT_RELR"]
+    assert info.has_relr
+    assert info.declared_isa == "Unknown"
+    assert info.scanned_isa is .None
+    assert info.stripped
+    assert info.size_bytes == bytes.len()
+
+    let scanned = inspect_bytes("bsql_like", bytes.view_of(), true)?
+    assert scanned.scanned_isa == .Some("x86-64-v3")
+    assert scanned.scanned_instructions == .Some(2)
+    assert scanned.scanned_undecodable == .Some(0)
+}
+
+test "inspect elf64 declared isa v3 no-relr and unstripped" {
+    let spec = default_elf_spec()
+    spec.isa_note_bits = .Some(1u32 | binfmt.X86_ISA_1_V2 | binfmt.X86_ISA_1_V3)
+    spec.include_symtab = true
+    spec.soname = .Some("libfast.so.1")
+    let bytes = build_synthetic_elf64(spec)
+
+    let info = inspect_bytes("bxml_like", bytes.view_of(), true)?
+    assert info.max_glibc == .Some("GLIBC_2.34")
+    assert !info.has_relr
+    assert info.declared_isa == "x86-64-v3"
+    assert info.scanned_isa == .Some("x86-64")
+    assert !info.stripped
+    assert info.soname == .Some("libfast.so.1")
+}
+
+test "inspect elf64 static aarch64 and relocatable object" {
+    // Static aarch64 EXEC
+    let s1 = default_elf_spec()
+    s1.e_type = binfmt.ET_EXEC
+    s1.e_machine = binfmt.EM_AARCH64
+    s1.interp = .None
+    s1.needed = []
+    s1.glibc_versions = []
+    let b1 = build_synthetic_elf64(s1)
+    let i1 = inspect_bytes("static_arm64", b1.view_of(), true)?
+    assert i1.format == "ELF64"
+    assert i1.arch == "aarch64"
+    assert i1.kind == "EXEC"
+    assert i1.interpreter is .None
+    assert i1.needed.is_empty()
+    assert i1.max_glibc is .None
+    assert !i1.has_relr
+    assert i1.declared_isa == "Unknown"
+    assert i1.scanned_isa == .Some("Unknown")
+
+    // Relocatable x86_64 object (.o)
+    let s2 = default_elf_spec()
+    s2.e_type = binfmt.ET_REL
+    s2.interp = .None
+    s2.needed = []
+    s2.glibc_versions = []
+    s2.include_symtab = true
+    let b2 = build_synthetic_elf64(s2)
+    let i2 = inspect_bytes("unit.o", b2.view_of(), true)?
+    assert i2.kind == "REL"
+    assert !i2.stripped
+    assert i2.declared_isa == "Unknown"
+    assert i2.scanned_isa == .Some("x86-64")
+}
+
+test "inspect pe32 and pe32+ exe and dll with imports and isa scan" {
+    // PE32+ x86_64 EXEC with VEX instruction
+    let vex_code: Vec<u8> = [0xC5u8, 0xF5u8, 0x58u8, 0xC2u8, 0xC3u8]
+    let pe64 = build_synthetic_pe(true, binfmt.PE_MACHINE_AMD64, 0x0002, ["kernel32.dll", "ucrtbase.dll"], vex_code, [], 0)
+    let i64 = inspect_bytes("app.exe", pe64.view_of(), true)?
+    assert i64.format == "PE32+"
+    assert i64.arch == "x86_64"
+    assert i64.endianness == "little"
+    assert i64.kind == "EXEC"
+    assert i64.needed == ["kernel32.dll", "ucrtbase.dll"]
+    assert i64.declared_isa == "Unknown"
+    assert i64.scanned_isa == .Some("x86-64-v3")
+    assert i64.stripped
+    assert !i64.has_relr
+    assert i64.max_glibc is .None
+
+    // PE32+ ARM64 DLL unstripped (COFF symbols present)
+    let pe_dll = build_synthetic_pe(true, binfmt.PE_MACHINE_ARM64, 0x2002, ["ntdll.dll"], [0x00u8, 0x00u8, 0x00u8, 0x00u8], [], 5)
+    let idll = inspect_bytes("mod.dll", pe_dll.view_of(), true)?
+    assert idll.format == "PE32+"
+    assert idll.arch == "aarch64"
+    assert idll.kind == "DLL"
+    assert idll.needed == ["ntdll.dll"]
+    assert idll.scanned_isa == .Some("Unknown")
+    assert !idll.stripped
+
+    // PE32 (32-bit) x86 EXEC
+    let pe32 = build_synthetic_pe(false, 0x014C, 0x0002, ["kernel32.dll"], [0xC3u8], [], 0)
+    let i32 = inspect_bytes("legacy32.exe", pe32.view_of(), false)?
+    assert i32.format == "PE32"
+    assert i32.arch == "x86"
+    assert i32.kind == "EXEC"
+    assert i32.needed == ["kernel32.dll"]
+}
+
+test "inspect macho64 thin dylib object and universal fat" {
+    let m_exec = build_synthetic_macho64(
+        binfmt.CPU_TYPE_ARM64, binfmt.MH_EXECUTE,
+        ["/usr/lib/libSystem.B.dylib"], .None,
+        [0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8], [], false,
+    )
+    let ie = inspect_bytes("tool_mac", m_exec.view_of(), true)?
+    assert ie.format == "MachO64"
+    assert ie.arch == "aarch64"
+    assert ie.endianness == "little"
+    assert ie.kind == "EXEC"
+    assert ie.needed == ["/usr/lib/libSystem.B.dylib"]
+    assert ie.stripped
+    assert ie.declared_isa == "Unknown"
+    assert ie.scanned_isa == .Some("Unknown")
+
+    // x86_64 DYLIB with POPCNT (F3 0F B8 C0 -> x86-64-v2) + local symbols
+    let m_dylib = build_synthetic_macho64(
+        binfmt.CPU_TYPE_X86_64, binfmt.MH_DYLIB,
+        ["/usr/lib/libSystem.B.dylib", "/opt/local/lib/libfoo.dylib"],
+        .Some("@rpath/libdemo.dylib"),
+        [0xF3u8, 0x0Fu8, 0xB8u8, 0xC0u8, 0xC3u8], [], true,
+    )
+    let id = inspect_bytes("libdemo.dylib", m_dylib.view_of(), true)?
+    assert id.format == "MachO64"
+    assert id.arch == "x86_64"
+    assert id.kind == "DYLIB"
+    assert id.soname == .Some("@rpath/libdemo.dylib")
+    assert id.needed == ["/usr/lib/libSystem.B.dylib", "/opt/local/lib/libfoo.dylib"]
+    assert !id.stripped
+    assert id.scanned_isa == .Some("x86-64-v2")
+
+    // Universal FAT binary wrapping ARM64 + x86_64
+    let fat = build_universal_macho(m_exec.view_of(), binfmt.CPU_TYPE_ARM64, m_dylib.view_of(), binfmt.CPU_TYPE_X86_64)
+    let ifat = inspect_bytes("universal_mac", fat.view_of(), false)?
+    assert ifat.format == "MachO64"
+    assert ifat.arch == "aarch64"
+    assert ifat.kind == "EXEC"
+}
+
+test "inspect ar standard and thin archives" {
+    let s = default_elf_spec()
+    s.e_type = binfmt.ET_REL
+    s.interp = .None
+    s.needed = []
+    s.glibc_versions = []
+    let obj = build_synthetic_elf64(s)
+
+    let ar_std = build_synthetic_ar("unit.o", obj.view_of(), false)
+    let ia = inspect_bytes("libdemo.a", ar_std.view_of(), false)?
+    assert ia.format == "AR"
+    assert ia.kind == "ARCHIVE"
+    assert ia.arch == "x86_64"
+    assert ia.endianness == "little"
+    assert ia.ar_members == .Some(1)
+    assert ia.declared_isa == "Unknown"
+
+    let ar_thin = build_synthetic_ar("unit.o", obj.view_of(), true)
+    let it = inspect_bytes("libdemo_thin.a", ar_thin.view_of(), true)?
+    assert it.format == "AR"
+    assert it.kind == "THIN_ARCHIVE"
+    assert it.ar_members == .Some(1)
+    assert it.scanned_isa == .Some("Unknown")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Policy Check Tests (--max-glibc, --no-relr, --max-isa, --no-home-paths)
+// ---------------------------------------------------------------------------
+
+test "check max-glibc relr and non-numeric glibc versions fail closed" {
+    let s_bad = default_elf_spec()
+    s_bad.has_dt_relr = true
+    s_bad.glibc_versions = ["GLIBC_2.34", "GLIBC_2.38", "GLIBC_ABI_DT_RELR"]
+    let b_bad = build_synthetic_elf64(s_bad)
+
+    let pol = CheckPolicy {
+        max_glibc: .Some("2.34"),
+        no_relr: true,
+        max_isa: .None,
+        no_home_paths: false,
+        scan_isa: false,
+    }
+    let res = check_bytes("bad.bin", b_bad.view_of(), pol)?
+    assert !res.compliant
+    assert res.findings.len() == 2
+    assert res.findings[0].rule == "no-relr"
+    assert res.findings[1].rule == "max-glibc"
+
+    // GLIBC_PRIVATE fails closed against --max-glibc
+    let s_priv = default_elf_spec()
+    s_priv.glibc_versions = ["GLIBC_2.2.5", "GLIBC_PRIVATE"]
+    let b_priv = build_synthetic_elf64(s_priv)
+    let r_priv = check_bytes("priv.bin", b_priv.view_of(), CheckPolicy {
+        max_glibc: .Some("2.34"), no_relr: false, max_isa: .None, no_home_paths: false, scan_isa: false,
+    })?
+    assert !r_priv.compliant
+    assert r_priv.findings[0].rule == "max-glibc"
+
+    // Dynamic ELF linking libc with missing .gnu.version_r fails closed
+    let s_nover = default_elf_spec()
+    s_nover.glibc_versions = []
+    let b_nover = build_synthetic_elf64(s_nover)
+    let r_nover = check_bytes("nover.bin", b_nover.view_of(), CheckPolicy {
+        max_glibc: .Some("2.34"), no_relr: false, max_isa: .None, no_home_paths: false, scan_isa: false,
+    })?
+    assert !r_nover.compliant
+    assert r_nover.findings[0].rule == "max-glibc"
+
+    // SHT_RELR alone triggers --no-relr
+    let s_sht = default_elf_spec()
+    s_sht.has_sht_relr = true
+    let b_sht = build_synthetic_elf64(s_sht)
+    let r_sht = check_bytes("sht_relr.bin", b_sht.view_of(), CheckPolicy {
+        max_glibc: .Some("2.34"), no_relr: true, max_isa: .None, no_home_paths: false, scan_isa: false,
+    })?
+    assert !r_sht.compliant
+    assert r_sht.findings.len() == 1
+    assert r_sht.findings[0].rule == "no-relr"
+}
+
+test "check max-isa enforces declared scanned v1..v4 and undecodable fail closed" {
+    // EVEX vpaddd zmm0, zmm1, zmm2: 62 F1 75 48 FE C2 + ret (C3) -> x86-64-v4
+    let s_v4 = default_elf_spec()
+    s_v4.text_code = [0x62u8, 0xF1u8, 0x75u8, 0x48u8, 0xFEu8, 0xC2u8, 0xC3u8]
+    let b_v4 = build_synthetic_elf64(s_v4)
+
+    let r_fail = check_bytes("v4.bin", b_v4.view_of(), CheckPolicy {
+        max_glibc: .None, no_relr: false, max_isa: .Some(.V3), no_home_paths: false, scan_isa: false,
+    })?
+    assert !r_fail.compliant
+    assert r_fail.info.scanned_isa == .Some("x86-64-v4")
+    assert r_fail.findings[0].rule == "max-isa"
+
+    let r_pass = check_bytes("v4.bin", b_v4.view_of(), CheckPolicy {
+        max_glibc: .None, no_relr: false, max_isa: .Some(.V4), no_home_paths: false, scan_isa: false,
+    })?
+    assert r_pass.compliant
+
+    // Declared ISA v3 fails --max-isa v2 even if .text is baseline
+    let s_decl = default_elf_spec()
+    s_decl.isa_note_bits = .Some(1u32 | binfmt.X86_ISA_1_V2 | binfmt.X86_ISA_1_V3)
+    s_decl.text_code = [0xC3u8]
+    let b_decl = build_synthetic_elf64(s_decl)
+    let r_decl = check_bytes("decl_v3.bin", b_decl.view_of(), CheckPolicy {
+        max_glibc: .None, no_relr: false, max_isa: .Some(.V2), no_home_paths: false, scan_isa: false,
+    })?
+    assert !r_decl.compliant
+    assert r_decl.findings.len() == 1
+    assert r_decl.findings[0].detail.contains("declared ISA x86-64-v3")
+
+    // Invalid 64-bit opcode 0x06 (PUSH ES) -> undecodable == 1 -> fails closed!
+    let s_undec = default_elf_spec()
+    s_undec.text_code = [0x06u8, 0xC3u8]
+    let b_undec = build_synthetic_elf64(s_undec)
+    let r_undec = check_bytes("undec.bin", b_undec.view_of(), CheckPolicy {
+        max_glibc: .None, no_relr: false, max_isa: .Some(.V4), no_home_paths: false, scan_isa: false,
+    })?
+    assert !r_undec.compliant
+    assert r_undec.findings[0].detail.contains("undecodable")
+}
+
+test "check no-home-paths catches ascii utf16 and long runs while exempting relative and linuxbrew" {
+    let brew_path = std.text.join(["", "home", "linuxbrew", ".linuxbrew", "bin", "tool"], "/")
+    let linux_leak = std.text.join(["", "home", "testuser", "work", "app.c"], "/")
+    let macos_leak = std.text.join(["", "Users", "devbox", "proj", "main.c"], "/")
+    let win_leak = std.text.join(["C:", "Users", "winuser", "repo", "src.c"], "\\")
+
+    // 1. Clean relative path + linuxbrew root -> PASS
+    let rel_path = std.text.join(["pkg", "foo", "home", "mod.blood"], "/")
+    let clean_ro: Vec<u8> = []
+    clean_ro.push_bytes(rel_path)
+    clean_ro.push(0u8)
+    clean_ro.push_bytes(brew_path)
+    clean_ro.push(0u8)
+    clean_ro.push_bytes("/home/")
+    clean_ro.push(0u8)
+    let s_ok = default_elf_spec()
+    s_ok.rodata = move clean_ro
+    let b_ok = build_synthetic_elf64(s_ok)
+    let r_ok = check_bytes("clean.bin", b_ok.view_of(), CheckPolicy {
+        max_glibc: .None, no_relr: false, max_isa: .None, no_home_paths: true, scan_isa: false,
+    })?
+    assert r_ok.compliant
+
+    // 2. Long printable run (> 700 bytes before synthetic Linux and macOS leaks) -> FAIL
+    let long_pad: Vec<u8> = []
+    for _ in 0u64..700 {
+        long_pad.push('A')
+    }
+    long_pad.push(' ')
+    long_pad.push_bytes(linux_leak)
+    long_pad.push(0u8)
+    long_pad.push_bytes("path=")
+    long_pad.push_bytes(macos_leak)
+    long_pad.push(0u8)
+    let s_leak = default_elf_spec()
+    s_leak.rodata = move long_pad
+    let b_leak = build_synthetic_elf64(s_leak)
+    let r_leak = check_bytes("leak.bin", b_leak.view_of(), CheckPolicy {
+        max_glibc: .None, no_relr: false, max_isa: .None, no_home_paths: true, scan_isa: false,
+    })?
+    assert !r_leak.compliant
+    assert r_leak.findings.len() == 2
+    assert r_leak.findings[0].rule == "no-home-paths"
+    assert r_leak.findings[0].detail.contains(linux_leak)
+    assert r_leak.findings[1].detail.contains(macos_leak)
+
+    // 3. UTF-16LE leaked path in PE .rdata -> FAIL
+    let utf16_leak = make_utf16le(win_leak)
+    let pe_leak = build_synthetic_pe(true, binfmt.PE_MACHINE_AMD64, 0x0002, ["kernel32.dll"], [0xC3u8], utf16_leak, 0)
+    let r_pe = check_bytes("leak.exe", pe_leak.view_of(), CheckPolicy {
+        max_glibc: .None, no_relr: false, max_isa: .None, no_home_paths: true, scan_isa: false,
+    })?
+    assert !r_pe.compliant
+    assert r_pe.findings[0].rule == "no-home-paths"
+    assert r_pe.findings[0].detail.contains("utf16")
+}
+
+// ---------------------------------------------------------------------------
+// 3. Compare Tests
+// ---------------------------------------------------------------------------
+
+test "compare computes abi needed glibc relr isa and size deltas" {
+    let sa = default_elf_spec()
+    sa.has_dt_relr = true
+    sa.glibc_versions = ["GLIBC_2.2.5", "GLIBC_2.34", "GLIBC_ABI_DT_RELR"]
+    let ba = build_synthetic_elf64(sa)
+
+    let sb = default_elf_spec()
+    sb.needed = ["libm.so.6", "libc.so.6"]
+    sb.has_dt_relr = false
+    sb.glibc_versions = ["GLIBC_2.2.5", "GLIBC_2.34", "GLIBC_2.38"]
+    sb.isa_note_bits = .Some(1u32 | binfmt.X86_ISA_1_V2 | binfmt.X86_ISA_1_V3)
+    let bb = build_synthetic_elf64(sb)
+
+    let ia = inspect_bytes("a.bin", ba.view_of(), false)?
+    let ib = inspect_bytes("b.bin", bb.view_of(), false)?
+
+    let same = compare_infos(ia, ia)
+    assert !same.abi_changed
+    assert same.size_delta_bytes == 0
+    assert same.field_diffs.is_empty()
+
+    let diff = compare_infos(ia, ib)
+    assert diff.abi_changed
+    assert diff.needed_added == ["libm.so.6"]
+    assert diff.needed_removed.is_empty()
+    assert diff.glibc_added == ["2.38"]
+    assert diff.glibc_removed == ["ABI_DT_RELR"]
+
+    let j = format_compare_json(diff)
+    let cur = std.json.Cursor.new(j)
+    assert cur.field("abi_changed")?.as_bool()? == true
+    assert cur.field("needed_added")?.index(0)?.as_str()? == "libm.so.6"
+    assert cur.field("glibc_added")?.index(0)?.as_str()? == "2.38"
+    assert cur.field("glibc_removed")?.index(0)?.as_str()? == "ABI_DT_RELR"
+}
+
+// ---------------------------------------------------------------------------
+// 4. Adversarial Malformed, Truncated & Unsupported Input Tests
+// ---------------------------------------------------------------------------
+
+priv fn assert_inspect_fails(label: str, bytes: [u8]) {
+    let failed = try {
+        let _ = inspect_bytes(label, bytes, true)?
+        false
+    } catch {
+        BinError.Malformed { .. } => true,
+        BinError.Unsupported { .. } => true,
+        BinError.Usage { .. } => false,
+        BinError.Io { .. } => false,
+    }
+    assert failed
+}
+
+test "adversarial empty random truncated and corrupt binaries fail closed" {
+    // 0-byte, short, ASCII, random-looking garbage
+    assert_inspect_fails("empty", [])
+    assert_inspect_fails("three", [0x7Fu8, 'E', 'L'])
+    assert_inspect_fails("text", std.bytes.of_str("not a binary file\n"))
+    assert_inspect_fails("garbage", [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8])
+
+    // ELF32 (unsupported class 1) and ELF64 big-endian (unsupported endianness 2)
+    let elf32 = build_synthetic_elf64(default_elf_spec())
+    elf32[4] = 1u8
+    assert_inspect_fails("elf32", elf32.view_of())
+
+    let elf_be = build_synthetic_elf64(default_elf_spec())
+    elf_be[5] = 2u8
+    assert_inspect_fails("elf64_be", elf_be.view_of())
+
+    // Truncated ELF64 at 16 bytes, 64 bytes (missing phdrs), and half-file
+    let valid_elf = build_synthetic_elf64(default_elf_spec())
+    assert_inspect_fails("trunc16", valid_elf.view_of()[0..16])
+    assert_inspect_fails("trunc64", valid_elf.view_of()[0..64])
+    assert_inspect_fails("trunchalf", valid_elf.view_of()[0..valid_elf.len() / 2])
+
+    // Corrupt PE (MZ only, bad e_lfanew, corrupt import dir RVA)
+    assert_inspect_fails("mz_only", ['M', 'Z'])
+    assert_inspect_fails("pe_trunc", ['M', 'Z', 0u8, 0u8, 0u8, 0u8])
+    let bad_pe = build_synthetic_pe(true, binfmt.PE_MACHINE_AMD64, 0x0002, ["kernel32.dll"], [0xC3u8], [], 0)
+    // Corrupt import_rva in optional header data dir 1 (pe_off=0x80, opt=0x98, dirs=0x98+112=0x108, dir1=+8=0x110)
+    let _ = binfmt.patch_u32_le(mut bad_pe, 0x110, 0x0099_0000)
+    assert_inspect_fails("pe_bad_imports", bad_pe.view_of())
+
+    // Unsupported 32-bit Mach-O and truncated Mach-O 64 / FAT
+    assert_inspect_fails("macho32", [0xCEu8, 0xFAu8, 0xEDu8, 0xFEu8, 0u8, 0u8, 0u8, 0u8])
+    assert_inspect_fails("macho64_trunc", [0xCFu8, 0xFAu8, 0xEDu8, 0xFEu8, 0u8, 0u8, 0u8, 0u8])
+    assert_inspect_fails("fat_trunc", [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0u8, 0u8, 0u8, 1u8])
+
+    // Truncated AR archive
+    assert_inspect_fails("ar_trunc", std.bytes.of_str("!<arch>\nshort_header"))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Strict CLI Contract & End-to-End MemFs Exit Code Tests
+// ---------------------------------------------------------------------------
+
+priv fn assert_parse_fails(args: Vec<str>) {
+    let failed = try {
+        let _ = parse_args(args)?
+        false
+    } catch {
+        BinError.Usage { .. } => true,
+        BinError.Io { .. } => false,
+        BinError.Malformed { .. } => false,
+        BinError.Unsupported { .. } => false,
+    }
+    assert failed
+}
+
+test "strict cli contract -- termination bool flags and invalid rejections" {
+    // -- terminates options: `bbin -- --help` treats `--help` as a file operand!
+    let c1 = parse_args(["--", "--help"])?
+    assert c1 == Command.Inspect { files: ["--help"], scan_isa: false, json: false }
+
+    let c2 = parse_args(["inspect", "--", "--help"])?
+    assert c2 == Command.Inspect { files: ["--help"], scan_isa: false, json: false }
+
+    let c3 = parse_args(["check", "--no-relr", "--", "--help"])?
+    assert c3 == Command.Check {
+        files: ["--help"],
+        policy: CheckPolicy { max_glibc: .None, no_relr: true, max_isa: .None, no_home_paths: false, scan_isa: false },
+        json: false,
+    }
+
+    let c4 = parse_args(["compare", "--", "--help", "--json"])?
+    assert c4 == Command.Compare { file_a: "--help", file_b: "--json", scan_isa: false, json: false }
+
+    // Explicit help forms work before --
+    assert parse_args(["--help"])? is .Help
+    assert parse_args(["-h"])? is .Help
+    assert parse_args(["help"])? is .Help
+    assert parse_args(["inspect", "--help"])? is .Help
+
+    // Uniform --flag=true|false boolean flags
+    let c5 = parse_args(["inspect", "a.bin", "--json=true", "--scan-isa=true"])?
+    assert c5 == Command.Inspect { files: ["a.bin"], scan_isa: true, json: true }
+
+    let c6 = parse_args(["inspect", "a.bin", "--json=true", "--json=false", "--scan-isa=false"])?
+    assert c6 == Command.Inspect { files: ["a.bin"], scan_isa: false, json: false }
+
+    let c7 = parse_args(["check", "a.bin", "--max-glibc=GLIBC_2.34", "--no-relr=false", "--max-isa=v3", "--no-home-paths=true"])?
+    assert c7 == Command.Check {
+        files: ["a.bin"],
+        policy: CheckPolicy { max_glibc: .Some("2.34"), no_relr: false, max_isa: .Some(.V3), no_home_paths: true, scan_isa: false },
+        json: false,
+    }
+
+    // Invalid flags & values must fail with Usage (rc=2)
+    assert_parse_fails([])
+    assert_parse_fails(["inspect"])
+    assert_parse_fails(["check", "--no-relr"])
+    assert_parse_fails(["compare", "only_one"])
+    assert_parse_fails(["compare", "a", "b", "c"])
+    assert_parse_fails(["inspect", "a.bin", "--json=yes"])
+    assert_parse_fails(["inspect", "a.bin", "--json="])
+    assert_parse_fails(["inspect", "a.bin", "--scan-isa=1"])
+    assert_parse_fails(["check", "a.bin", "--no-relr=maybe"])
+    assert_parse_fails(["check", "a.bin", "--no-home-paths=0"])
+    assert_parse_fails(["check", "a.bin", "--max-glibc", "2"])
+    assert_parse_fails(["check", "a.bin", "--max-glibc", "2.3.4.5"])
+    assert_parse_fails(["check", "a.bin", "--max-glibc", "abc"])
+    assert_parse_fails(["check", "a.bin", "--max-isa", "v5"])
+    assert_parse_fails(["check", "a.bin", "--max-isa", "avx512"])
+    assert_parse_fails(["inspect", "a.bin", "--max-glibc", "2.34"])
+    assert_parse_fails(["inspect", "a.bin", "--no-relr"])
+    assert_parse_fails(["compare", "a", "b", "--no-home-paths"])
+    assert_parse_fails(["inspect", "a.bin", "--unknown-flag"])
+    assert_parse_fails(["--help=true"])
+    assert_parse_fails(["help", "extra"])
+}
+
+test "end to end run with MemFs returns exact exit codes 0 1 2 and valid json" {
+    let s_ok = default_elf_spec()
+    s_ok.isa_note_bits = .Some(1u32 | binfmt.X86_ISA_1_V2 | binfmt.X86_ISA_1_V3)
+    let b_ok = build_synthetic_elf64(s_ok)
+
+    let s_bad = default_elf_spec()
+    s_bad.has_dt_relr = true
+    s_bad.glibc_versions = ["GLIBC_2.38", "GLIBC_ABI_DT_RELR"]
+    let b_bad = build_synthetic_elf64(s_bad)
+
+    let files: Vec<(str, Vec<u8>)> = [
+        ("ok.elf", b_ok),
+        ("bad.elf", b_bad),
+        ("zero.bin", []),
+        ("junk.bin", std.bytes.of_str("random garbage bytes")),
+    ]
+
+    // inspect --json -> rc=0, valid JSON schema
+    let (rc1, out1, err1) = run_memfs(files, ["inspect", "ok.elf", "bad.elf", "--json"])?
+    assert rc1 == 0
+    assert err1 == ""
+    let cur1 = std.json.Cursor.new(out1)
+    assert cur1.field("files")?.index(0)?.field("declared_isa")?.as_str()? == "x86-64-v3"
+    assert cur1.field("files")?.index(1)?.field("declared_isa")?.as_str()? == "Unknown"
+    assert cur1.field("files")?.index(1)?.field("max_glibc")?.as_str()? == "GLIBC_2.38"
+    assert cur1.field("files")?.index(1)?.field("has_relr")?.as_bool()? == true
+
+    // check compliant -> rc=0
+    let (rc2, out2, _) = run_memfs(files, ["check", "ok.elf", "--max-glibc", "2.34", "--no-relr", "--max-isa", "v3", "--no-home-paths", "--json"])?
+    assert rc2 == 0
+    let cur2 = std.json.Cursor.new(out2)
+    assert cur2.field("compliant")?.as_bool()? == true
+
+    // check violation -> rc=1 with structured findings
+    let (rc3, out3, _) = run_memfs(files, ["check", "bad.elf", "--max-glibc", "2.34", "--no-relr", "--json"])?
+    assert rc3 == 1
+    let cur3 = std.json.Cursor.new(out3)
+    assert cur3.field("compliant")?.as_bool()? == false
+    assert cur3.field("files")?.index(0)?.field("findings")?.index(0)?.field("rule")?.as_str()? == "no-relr"
+
+    // -- --help does NOT print help; returns rc=2 missing file
+    let (rc4, out4, err4) = run_memfs(files, ["--", "--help"])?
+    assert rc4 == 2
+    assert out4 == ""
+    assert err4.contains("--help")
+
+    // 0-byte and random garbage fail cleanly with rc=2
+    let (rc5, _, err5) = run_memfs(files, ["inspect", "zero.bin"])?
+    assert rc5 == 2
+    assert err5.contains("empty")
+
+    let (rc6, _, err6) = run_memfs(files, ["inspect", "junk.bin"])?
+    assert rc6 == 2
+    assert err6.contains("unrecognized")
+
+    // Broken pipe exits cleanly with rc=0
+    let bp_rc = provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+        std.sys.Fs.write("ok.elf", build_synthetic_elf64(default_elf_spec()))?
+        run(["inspect", "ok.elf"])
+    }
+    assert bp_rc == 0
+}
+
+test "regression: standard AR enforces member policies and thin/unverifiable/empty AR fail closed" {
+    // 1. Standard AR containing an ELF with RELR, GLIBC_2.38, and VEX (x86-64-v3)
+    let s_bad = default_elf_spec()
+    s_bad.has_dt_relr = true
+    s_bad.glibc_versions = ["GLIBC_2.34", "GLIBC_2.38"]
+    s_bad.text_code = [0xC5u8, 0xF5u8, 0x58u8, 0xC2u8, 0xC3u8] // vaddpd ymm + ret -> x86-64-v3
+    let bad_elf = build_synthetic_elf64(s_bad)
+    let ar_bad = build_synthetic_ar("bad.o", bad_elf.view_of(), false)
+
+    let info_bad = inspect_bytes("libbad.a", ar_bad.view_of(), true)?
+    assert info_bad.has_relr
+    assert info_bad.max_glibc == .Some("GLIBC_2.38")
+    assert info_bad.scanned_isa == .Some("x86-64-v3")
+
+    let chk_bad = check_bytes("libbad.a", ar_bad.view_of(), CheckPolicy {
+        max_glibc: .Some("2.34"), no_relr: true, max_isa: .Some(.V2), no_home_paths: false, scan_isa: false,
+    })?
+    assert !chk_bad.compliant
+    assert chk_bad.complete
+    assert chk_bad.findings.len() == 3
+
+    // 2. Thin AR fails closed (complete: false, compliant: false) when policy requested
+    let ar_thin = build_synthetic_ar("bad.o", bad_elf.view_of(), true)
+    let chk_thin = check_bytes("libthin.a", ar_thin.view_of(), CheckPolicy {
+        max_glibc: .Some("2.34"), no_relr: false, max_isa: .None, no_home_paths: false, scan_isa: false,
+    })?
+    assert !chk_thin.compliant
+    assert !chk_thin.complete
+
+    // 3. Standard AR containing unverifiable non-ELF member fails closed
+    let ar_text = build_synthetic_ar("notes.txt", b"plain text member", false)
+    let chk_text = check_bytes("libtext.a", ar_text.view_of(), CheckPolicy {
+        max_glibc: .None, no_relr: false, max_isa: .Some(.V3), no_home_paths: false, scan_isa: false,
+    })?
+    assert !chk_text.compliant
+    assert !chk_text.complete
+
+    // 4. Empty standard AR fails closed when policy requested
+    let ar_empty: Vec<u8> = std.bytes.of_str("!<arch>\n")
+    let chk_empty = check_bytes("libempty.a", ar_empty.view_of(), CheckPolicy {
+        max_glibc: .None, no_relr: true, max_isa: .None, no_home_paths: false, scan_isa: false,
+    })?
+    assert !chk_empty.compliant
+    assert !chk_empty.complete
+
+    // 5. CLI check --json emits complete:false and rc=1 on thin AR
+    let (rc_thin, out_thin, _) = run_memfs([("libthin.a", ar_thin)], ["check", "libthin.a", "--max-glibc", "2.34", "--json"])?
+    assert rc_thin == 1u8
+    let cur = std.json.Cursor.new(out_thin)
+    assert cur.field("compliant")?.as_bool()? == false
+    assert cur.field("files")?.index(0)?.field("complete")?.as_bool()? == false
+}

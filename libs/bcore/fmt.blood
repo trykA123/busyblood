@@ -1,0 +1,94 @@
+/// Shared pure UTF-8 truncation, fixed-point, human byte-size, duration, and hex formatting helpers.
+namespace bcore
+
+priv const GIB_BYTES: f64 = 1_073_741_824.0
+priv const MIB_BYTES: f64 = 1_048_576.0
+
+/// Caps `s` cleanly to at most `max_bytes` UTF-8 bytes without splitting a scalar value,
+/// appending `"..."` when truncated and `max_bytes > 3`.
+pub fn cap_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    if max_bytes <= 3 {
+        let cut = s.floor_char_boundary(max_bytes)
+        return s[0..cut].clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes - 3)
+    let out = std.text.with_capacity(cut + 3)
+    out.push(s[0..cut])
+    out.push("...")
+    out
+}
+
+/// Formats a finite `f64` with exactly two decimal places, overflow-safe for huge magnitudes.
+pub fn fmt_fixed2(x: f64) -> str {
+    if !x.is_finite() {
+        return std.text.show<f64>(x)
+    }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scaled_f = (ax * 100.0 + 0.5).floor()
+    if !scaled_f.is_finite() || scaled_f >= 9_007_199_254_740_992.0 {
+        return std.text.show<f64>(x)
+    }
+    let scaled = scaled_f.to_u64()
+    if scaled == 0 {
+        return "0.00"
+    }
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let sign = if neg { "-" } else { "" }
+    if frac < 10 {
+        "$sign$whole.0$frac"
+    } else {
+        "$sign$whole.$frac"
+    }
+}
+
+/// Formats a byte count with human-readable binary units (`KiB`, `MiB`, `GiB`) and exact byte count.
+pub fn fmt_bytes_human(n: u64) -> str {
+    if n >= 1_073_741_824 {
+        let gib = fmt_fixed2(n.to_f64() / GIB_BYTES)
+        "$gib GiB ($n B)"
+    } else if n >= 1_048_576 {
+        let mib = fmt_fixed2(n.to_f64() / MIB_BYTES)
+        "$mib MiB ($n B)"
+    } else if n >= 1_024 {
+        let kib = fmt_fixed2(n.to_f64() / 1024.0)
+        "$kib KiB ($n B)"
+    } else {
+        "$n B"
+    }
+}
+
+/// Formats a non-negative duration in milliseconds cleanly (`ms`, `s`, or `m s`).
+pub fn fmt_duration_ms(ms: f64) -> str {
+    if !ms.is_finite() || ms < 0.0 {
+        return "${fmt_fixed2(ms)} ms"
+    }
+    if ms < 1_000.0 {
+        return "${fmt_fixed2(ms)} ms"
+    }
+    if ms < 60_000.0 {
+        return "${fmt_fixed2(ms / 1_000.0)} s"
+    }
+    let total_secs = ms / 1_000.0
+    let mins = (total_secs / 60.0).floor().to_u64()
+    let rem_secs = total_secs - (mins.to_f64() * 60.0)
+    "${mins}m ${fmt_fixed2(rem_secs)}s"
+}
+
+/// Appends lowercase hexadecimal representation of `bytes` directly to `out`.
+pub fn push_hex(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 0x0fu8).to_u64()))
+    }
+}
+
+/// Encodes `bytes` as a lowercase hexadecimal string via `std.enc.hex_str`.
+pub fn hex_encode(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}

@@ -1,0 +1,824 @@
+/// Fast literal byte scanner and scope-aware enclosing-declaration grouper for `bmap --focus`.
+namespace bmap
+
+/// Default cap on total matching lines emitted by `bmap --focus`.
+pub const DEFAULT_MAX_MATCHES: u64 = 200
+
+/// Maximum UTF-8 bytes retained for a trimmed matching line snippet.
+priv const MAX_FOCUS_SNIPPET_BYTES: u64 = 200
+
+/// Label emitted when a matching line has no enclosing declaration.
+pub const TOP_LEVEL_SYMBOL: str = "<top-level>"
+
+/// One matching source line inside an enclosing declaration group.
+@derive(Eq, Show)
+pub struct FocusLine {
+    pub line: u64
+    pub text: str
+}
+
+/// Matching lines grouped under one enclosing symbol/declaration (or `"<top-level>"`).
+@derive(Eq, Show)
+pub struct FocusGroup {
+    pub symbol: str
+    pub symbol_line: u64
+    pub matches: u64
+    pub lines: Vec<FocusLine>
+}
+
+/// All grouped matches within one source file.
+@derive(Eq, Show)
+pub struct FocusFile {
+    pub path: str
+    pub lang: str
+    pub matches: u64
+    pub groups: Vec<FocusGroup>
+}
+
+/// Raw literal match position on one 1-indexed line.
+@derive(Copy)
+priv struct RawMatchLine {
+    priv line: u64
+    priv start: u64
+    priv end: u64
+}
+
+/// Scope frame for brace-scoped languages.
+priv struct BraceScope {
+    priv sig: str
+    priv decl_line: u64
+    priv open_depth: u64
+    priv pending: bool
+    priv is_pub: bool
+}
+
+/// Scope frame for indentation-scoped Python.
+priv struct PyScope {
+    priv sig: str
+    priv decl_line: u64
+    priv indent: u64
+    priv is_pub: bool
+}
+
+/// Fast SIMD literal byte scan returning all matching 1-indexed lines in `text` (at most one entry per line).
+/// Returns an empty vector with zero allocations when `needle` does not occur in `text`.
+priv fn find_literal_lines(text: str, needle: str) -> Vec<RawMatchLine> {
+    let bytes: [u8] = text
+    let nb: [u8] = needle
+    let n = bytes.len()
+    let m = nb.len()
+    if m == 0 || m > n {
+        return []
+    }
+    let hit = std.bytes.find(bytes, 0, n, nb)
+    if hit >= n {
+        return []
+    }
+
+    let out: Vec<RawMatchLine> = []
+    let cur_line: u64 = 1
+    let cur_line_start: u64 = 0
+    let scan: u64 = 0
+
+    while hit < n {
+        while scan < hit {
+            let nl = std.bytes.find_byte(bytes, scan, hit, '\n')
+            if nl >= hit {
+                break
+            }
+            cur_line += 1
+            cur_line_start = nl + 1
+            scan = cur_line_start
+        }
+        // Always record the starting line of the match (`hit`), and count ALL intervening
+        // newlines across multiline needles so subsequent line numbers never drift.
+        let first_nl = std.bytes.find_byte(bytes, hit, n, '\n')
+        let line_end = if first_nl > cur_line_start && bytes[first_nl - 1] == '\r' {
+            first_nl - 1
+        } else {
+            first_nl
+        }
+        out.push(RawMatchLine { line: cur_line, start: cur_line_start, end: line_end })
+
+        // Resume at the line after the match's STARTING line so overlapping multiline matches
+        // beginning on the previous match's final line are never skipped.
+        if first_nl >= n {
+            break
+        }
+        cur_line += 1
+        cur_line_start = first_nl + 1
+        scan = cur_line_start
+        hit = std.bytes.find(bytes, scan, n, nb)
+    }
+    out
+}
+
+/// Fast SIMD literal matching-line counter (zero allocations, no symbol extraction).
+priv fn count_literal_lines(text: str, needle: str) -> u64 {
+    let bytes: [u8] = text
+    let nb: [u8] = needle
+    let n = bytes.len()
+    let m = nb.len()
+    if m == 0 || m > n {
+        return 0
+    }
+    let hit = std.bytes.find(bytes, 0, n, nb)
+    let count: u64 = 0
+    while hit < n {
+        count += 1
+        let line_nl = std.bytes.find_byte(bytes, hit, n, '\n')
+        if line_nl >= n {
+            break
+        }
+        hit = std.bytes.find(bytes, line_nl + 1, n, nb)
+    }
+    count
+}
+
+/// Returns true if `sym.kind` in `lang` can introduce a multi-line braced header before `{`.
+priv fn can_start_pending_brace_scope(lang: Lang, sym: Symbol, code: str) -> bool {
+    if sym.kind == "const" || sym.kind == "type" || sym.kind == "table" || sym.kind == "heading" {
+        return false
+    }
+    if sym.kind == "mod" && (lang is .Blood) {
+        return false
+    }
+    let trimmed: view str = std.text.trim_view(code)
+    let tb: [u8] = trimmed
+    let tn = tb.len()
+    if tn == 0 {
+        return false
+    }
+    if tb[tn - 1] == ';' {
+        return false
+    }
+    // Single-line expression arrows (`=> expr` with no body brace) in TS/JS/Dart do not open a brace scope.
+    if (lang is .Ts || lang is .Js || lang is .Dart) && !trimmed.ends_with("=>") {
+        if std.bytes.find(tb, 0, tn, "=>") < tn {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if an unindented (`indent == 0`) line can continue a pending multi-line declaration header.
+priv fn is_header_continuation_line(lang: Lang, code: str) -> bool {
+    let b: [u8] = code
+    let n = b.len()
+    if n == 0 {
+        return false
+    }
+    let c0 = b[0]
+    if c0 == '{' || c0 == ')' || c0 == ',' || c0 == ':' || c0 == '>' {
+        return true
+    }
+    if c0 == '-' && n >= 2 && b[1] == '>' {
+        return true
+    }
+    let (w0, _) = next_ident(code, 0)
+    if w0 == "where" || w0 == "const" || w0 == "override" || w0 == "noexcept" || w0 == "final" {
+        return true
+    }
+    if lang is .Blood {
+        return w0 == "needs" || w0 == "fails" || w0 == "from" || w0 == "requires" || w0 == "ensures"
+    }
+    if lang is .Ts || lang is .Js || lang is .Kotlin || lang is .Dart {
+        return w0 == "extends" || w0 == "implements" || w0 == "with"
+    }
+    false
+}
+
+/// Pops the top frame from a brace scope stack without silent try discard.
+priv fn pop_brace_scope(mut stack: Vec<BraceScope>) {
+    let _ = stack.pop() catch { NotFound { .. } => return }
+}
+
+/// Pops the top frame from a Python scope stack without silent try discard.
+priv fn pop_py_scope(mut stack: Vec<PyScope>) {
+    let _ = stack.pop() catch { NotFound { .. } => return }
+}
+
+/// Update `brace_depth` over code bytes on `line` (ignoring comments and strings).
+/// Returns `(saw_open_brace, ended_with_semi_at_start_depth)`.
+priv fn advance_brace_depth(
+    line: str,
+    spans: [syntax.Span],
+    use_plain_code: bool,
+    mut depth: u64,
+) -> (bool, bool) {
+    let start_depth = depth
+    let saw_open = false
+    let saw_semi_at_start = false
+    let last_non_ws: u8 = 0
+    let lb: [u8] = line
+
+    if use_plain_code {
+        let i: u64 = 0
+        let n = lb.len()
+        while i < n {
+            let c = lb[i]
+            // Guard Go/C rune/char literals like `'{'` or `'\''` when using plain-code fast path.
+            if c == '\'' {
+                i += 1
+                while i < n {
+                    if lb[i] == '\\' && i + 1 < n {
+                        i += 2
+                    } else if lb[i] == '\'' {
+                        i += 1
+                        break
+                    } else {
+                        i += 1
+                    }
+                }
+                continue
+            }
+            if c == '{' {
+                depth += 1
+                saw_open = true
+                last_non_ws = '{'
+            } else if c == '}' {
+                if depth > 0 { depth -= 1 }
+                last_non_ws = '}'
+            } else if c == ';' {
+                if depth == start_depth { saw_semi_at_start = true }
+                last_non_ws = ';'
+            } else if !is_ws(c) {
+                last_non_ws = c
+            }
+            i += 1
+        }
+    } else {
+        for si in 0..spans.len() {
+            let sp = spans[si]
+            if sp.tone is .Comment || sp.tone is .StringLit || sp.tone is .Space {
+                continue
+            }
+            let hi = if sp.end <= lb.len() { sp.end } else { lb.len() }
+            let lo = if sp.start <= hi { sp.start } else { hi }
+            for i in lo..hi {
+                let c = lb[i]
+                if c == '{' {
+                    depth += 1
+                    saw_open = true
+                    last_non_ws = '{'
+                } else if c == '}' {
+                    if depth > 0 { depth -= 1 }
+                    last_non_ws = '}'
+                } else if c == ';' {
+                    if depth == start_depth { saw_semi_at_start = true }
+                    last_non_ws = ';'
+                } else if !is_ws(c) {
+                    last_non_ws = c
+                }
+            }
+        }
+    }
+    (saw_open, saw_semi_at_start || last_non_ws == ';')
+}
+
+/// Checks if a Blood line opened a real body `{` (not merely a `needs/fails/from/requires/ensures { ... }` clause).
+priv fn blood_line_has_body_open_brace(code: str) -> bool {
+    let trimmed: view str = trim_before_body_brace(code, true)
+    trimmed.len() < std.text.trim_view(code).len()
+}
+
+/// Append a matched line to `groups`, merging into an existing `(symbol, symbol_line)` group or creating a new one.
+priv fn append_focus_match(
+    mut groups: Vec<FocusGroup>,
+    sym: str,
+    sym_line: u64,
+    line_no: u64,
+    move snippet: str,
+) {
+    let n = groups.len()
+    let gmut = groups.items.slice_mut(0, n)
+    for i in 0..n {
+        if gmut[i].symbol_line == sym_line && gmut[i].symbol == sym {
+            gmut[i].matches += 1
+            gmut[i].lines.push(FocusLine { line: line_no, text: move snippet })
+            return
+        }
+    }
+    let lines: Vec<FocusLine> = [FocusLine { line: line_no, text: move snippet }]
+    groups.push(FocusGroup {
+        symbol: sym.clone(),
+        symbol_line: sym_line,
+        matches: 1,
+        lines: move lines,
+    })
+}
+
+/// Trim and UTF-8 cap one matched line snippet.
+priv fn make_focus_snippet(text: str, start: u64, end: u64) -> str {
+    let trimmed: view str = std.text.trim_view(text[start..end])
+    bcore.cap_utf8(trimmed.to_owned(), MAX_FOCUS_SNIPPET_BYTES)
+}
+
+/// Resolve enclosing Markdown heading for each match in `raw_matches`.
+priv fn focus_markdown_file(
+    move path: str,
+    text: str,
+    raw_matches: Vec<RawMatchLine>,
+    limit: u64,
+) -> (FocusFile, u64) {
+    let total_in_file = raw_matches.len()
+    let take_n = if total_in_file < limit { total_in_file } else { limit }
+    if take_n == 0 {
+        return (FocusFile { path: move path, lang: Lang.Markdown.name(), matches: 0, groups: [] }, total_in_file)
+    }
+    let last_target_line = raw_matches[take_n - 1].line
+    let groups: Vec<FocusGroup> = []
+    let cur_sym: str = TOP_LEVEL_SYMBOL
+    let cur_sym_line: u64 = 0
+    let md_fence_char: u8 = 0
+    let md_fence_len: u64 = 0
+
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let pos: u64 = 0
+    let line_count: u64 = 0
+    let mi: u64 = 0
+
+    while pos < n && line_count < last_target_line {
+        let nl = std.bytes.find_byte(bytes, pos, n, '\n')
+        let end = if nl > pos && bytes[nl - 1] == '\r' { nl - 1 } else { nl }
+        line_count += 1
+        let line: view str = text[pos..end]
+        pos = if nl < n { nl + 1 } else { n }
+
+        if line.len() > 0 {
+            if markdown_fence_info(line) is .Some((fc, fl)) {
+                if md_fence_char == 0 {
+                    md_fence_char = fc
+                    md_fence_len = fl
+                } else if fc == md_fence_char && fl >= md_fence_len {
+                    let lb: [u8] = line
+                    let ln = lb.len()
+                    let rest_ok = true
+                    let k: u64 = 0
+                    while k < ln && lb[k] == ' ' { k += 1 }
+                    while k < ln && lb[k] == fc { k += 1 }
+                    while k < ln {
+                        if !is_ws(lb[k]) { rest_ok = false; break }
+                        k += 1
+                    }
+                    if rest_ok {
+                        md_fence_char = 0
+                        md_fence_len = 0
+                    }
+                }
+            } else if md_fence_char == 0 {
+                if extract_markdown(line, line_count) is .Some(sym) {
+                    cur_sym = move sym.sig
+                    cur_sym_line = sym.line
+                }
+            }
+        }
+
+        if mi < take_n && raw_matches[mi].line == line_count {
+            let rm = raw_matches[mi]
+            let snip = make_focus_snippet(text, rm.start, rm.end)
+            append_focus_match(mut groups, cur_sym, cur_sym_line, rm.line, move snip)
+            mi += 1
+        }
+    }
+
+    (FocusFile { path: move path, lang: Lang.Markdown.name(), matches: take_n, groups: move groups }, total_in_file)
+}
+
+/// Resolve enclosing declarations for literal matches in one source file, reusing `spans`.
+/// Returns `(FocusFile, total_matches_in_file)` where `FocusFile.matches <= limit`.
+pub fn focus_source_reuse(
+    move path: str,
+    lang: Lang,
+    text: str,
+    needle: str,
+    pub_only: bool,
+    limit: u64,
+    mut spans: Vec<syntax.Span>,
+) -> (FocusFile, u64) {
+    let raw_matches = find_literal_lines(text, needle)
+    let total_in_file = raw_matches.len()
+    if total_in_file == 0 || (limit == 0 && !pub_only) {
+        return (FocusFile { path: move path, lang: lang.name(), matches: 0, groups: [] }, total_in_file)
+    }
+    if lang is .Markdown {
+        return focus_markdown_file(move path, text, raw_matches, limit)
+    }
+
+    let take_n = if total_in_file < limit { total_in_file } else { limit }
+    let last_target_line = if take_n > 0 { raw_matches[take_n - 1].line } else { 0 }
+
+    let lexer: syntax.Lexer = syntax.start(syntax_name_for(path, lang))
+    let go_in_raw = false
+    let go_in_block = false
+    let dart_tsq: u8 = 0
+    let is_go = lang is .Go
+    let is_dart = lang is .Dart
+    let is_sql = lang is .Sql
+    let is_py = lang is .Python
+    let is_blood = lang is .Blood
+
+    let brace_stack: Vec<BraceScope> = []
+    let py_stack: Vec<PyScope> = []
+    let brace_depth: u64 = 0
+    let sql_sym: str = TOP_LEVEL_SYMBOL
+    let sql_sym_line: u64 = 0
+    let sql_sym_pub: bool = true
+
+    let groups: Vec<FocusGroup> = []
+    let kept_matches: u64 = 0
+    let total_kept_in_file: u64 = 0
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let pos: u64 = 0
+    let line_count: u64 = 0
+    let mi: u64 = 0
+    let scan_end_line = if pub_only { raw_matches[total_in_file - 1].line } else { last_target_line }
+
+    while pos < n && line_count < scan_end_line {
+        let nl = std.bytes.find_byte(bytes, pos, n, '\n')
+        let end = if nl > pos && bytes[nl - 1] == '\r' { nl - 1 } else { nl }
+        line_count += 1
+        let line: view str = text[pos..end]
+        pos = if nl < n { nl + 1 } else { n }
+
+        let entry_state: syntax.State = lexer.state()
+        let is_normal = entry_state is .Normal
+        let (indent, first_non_ws) = leading_indent_and_start(line)
+        let is_blank = first_non_ws == line.len()
+
+        let in_ml_non_code = is_in_multiline_non_code(entry_state)
+        let used_plain_code = false
+        let is_comment_line = false
+        let extracted_sym: Option<Symbol> = .None
+        let code_view: view str = line[0..0]
+
+        if is_normal && !go_in_raw && !go_in_block && dart_tsq == 0u8 {
+            if is_blank {
+                // Blank line: no lexer transition, no symbol, no brace change.
+            } else {
+                let lb: [u8] = line
+                if is_pure_line_comment(lang, lb, first_non_ws) {
+                    is_comment_line = true
+                } else if is_plain_code_line(lang, lb, first_non_ws) {
+                    used_plain_code = true
+                    code_view = std.text.trim_end_view(line[first_non_ws..line.len()])
+                    let try_extract = if is_go {
+                        indent == 0
+                    } else if is_sql {
+                        true
+                    } else {
+                        indent <= 4
+                    }
+                    if try_extract {
+                        if dispatch_extract(lang, code_view, indent, line_count) is .Some(sym) {
+                            extracted_sym = .Some(move sym)
+                        }
+                    }
+                }
+            }
+        }
+
+        let lexed_line = false
+        let was_go_raw = go_in_raw
+        let was_dart_tsq = dart_tsq != 0u8
+        if !is_blank && !is_comment_line && !used_plain_code {
+            if is_go {
+                let (next_raw, next_block) = advance_go_raw_string(line, go_in_raw, go_in_block)
+                go_in_raw = next_raw
+                go_in_block = next_block
+            }
+            let lex_slice: view str = line
+            if is_dart && !in_ml_non_code {
+                let (next_tsq, open_at) = advance_dart_triple_single(line, dart_tsq)
+                dart_tsq = next_tsq
+                if !was_dart_tsq {
+                    if open_at is .Some(cut) {
+                        lex_slice = line[0..cut]
+                    }
+                }
+            }
+            syntax.lex_line(mut lexer, lex_slice, mut spans)
+            lexed_line = true
+
+            if !was_go_raw && !was_dart_tsq && !in_ml_non_code {
+                if code_slice_from_spans(lex_slice, spans.view_of()) is .Some(cv) {
+                    code_view = cv
+                    let try_extract = if is_go {
+                        indent == 0
+                    } else if is_sql {
+                        true
+                    } else {
+                        indent <= 4
+                    }
+                    if try_extract {
+                        if dispatch_extract(lang, cv, indent, line_count) is .Some(sym) {
+                            extracted_sym = .Some(move sym)
+                        }
+                    }
+                } else {
+                    is_comment_line = true
+                }
+            }
+        }
+
+        // Determine enclosing symbol for `line_count` and advance scope state.
+        let line_enclosing_sym: str = TOP_LEVEL_SYMBOL
+        let line_enclosing_line: u64 = 0
+        let line_enclosing_is_pub: bool = true
+
+        if is_py {
+            // Indentation-scoped Python tracking
+            if !is_blank && !in_ml_non_code {
+                while py_stack.len() > 0 {
+                    let top = py_stack[py_stack.len() - 1]
+                    if top.indent >= indent {
+                        pop_py_scope(mut py_stack)
+                    } else {
+                        break
+                    }
+                }
+            }
+            if extracted_sym is .Some(sym) {
+                let clean_sig = sym.sig.trim()
+                line_enclosing_sym = clean_sig.clone()
+                line_enclosing_line = sym.line
+                line_enclosing_is_pub = sym.is_pub
+                py_stack.push(PyScope { sig: move clean_sig, decl_line: sym.line, indent, is_pub: sym.is_pub })
+            } else if py_stack.len() > 0 {
+                let top = py_stack[py_stack.len() - 1]
+                line_enclosing_sym = top.sig.clone()
+                line_enclosing_line = top.decl_line
+                line_enclosing_is_pub = top.is_pub
+            }
+        } else if is_sql {
+            if extracted_sym is .Some(sym) {
+                sql_sym = sym.sig.clone()
+                sql_sym_line = sym.line
+                sql_sym_pub = sym.is_pub
+            }
+            line_enclosing_sym = sql_sym.clone()
+            line_enclosing_line = sql_sym_line
+            line_enclosing_is_pub = sql_sym_pub
+            if !is_blank && !is_comment_line && !in_ml_non_code {
+                let dummy_depth: u64 = 0
+                let (_, ends_semi) = advance_brace_depth(line, spans.view_of(), used_plain_code, mut dummy_depth)
+                if ends_semi {
+                    sql_sym = TOP_LEVEL_SYMBOL
+                    sql_sym_line = 0
+                    sql_sym_pub = true
+                }
+            }
+        } else {
+            // Brace-scoped language tracking
+            let depth_before = brace_depth
+            let saw_open = false
+            let ended_semi = false
+            if !is_blank && !is_comment_line && !in_ml_non_code && !was_go_raw && !was_dart_tsq {
+                if used_plain_code || lexed_line {
+                    let (so, es) = advance_brace_depth(line, spans.view_of(), used_plain_code, mut brace_depth)
+                    saw_open = so
+                    ended_semi = es
+                }
+            }
+            let depth_after = brace_depth
+
+            // Clear stale pending header if a new symbol starts OR an unindented non-continuation line appears.
+            while brace_stack.len() > 0 {
+                let top = brace_stack[brace_stack.len() - 1]
+                if !top.pending {
+                    break
+                }
+                if extracted_sym.is_some() {
+                    pop_brace_scope(mut brace_stack)
+                    continue
+                }
+                if !is_blank && !is_comment_line && !in_ml_non_code && indent == 0 && !is_header_continuation_line(lang, code_view) {
+                    pop_brace_scope(mut brace_stack)
+                    continue
+                }
+                break
+            }
+
+            if extracted_sym is .Some(sym) {
+                line_enclosing_sym = sym.sig.clone()
+                line_enclosing_line = sym.line
+                line_enclosing_is_pub = sym.is_pub
+                if depth_after > depth_before {
+                    brace_stack.push(BraceScope {
+                        sig: move sym.sig,
+                        decl_line: sym.line,
+                        open_depth: depth_before,
+                        pending: false,
+                        is_pub: sym.is_pub,
+                    })
+                } else if !saw_open && !ended_semi && can_start_pending_brace_scope(lang, sym, code_view) {
+                    brace_stack.push(BraceScope {
+                        sig: move sym.sig,
+                        decl_line: sym.line,
+                        open_depth: depth_before,
+                        pending: true,
+                        is_pub: sym.is_pub,
+                    })
+                } else if is_blood && saw_open && !ended_semi && !blood_line_has_body_open_brace(code_view)
+                    && can_start_pending_brace_scope(lang, sym, code_view)
+                {
+                    // Blood multi-line header with `needs { ... }` / `fails { ... }` on line 1 before body `{`.
+                    brace_stack.push(BraceScope {
+                        sig: move sym.sig,
+                        decl_line: sym.line,
+                        open_depth: depth_before,
+                        pending: true,
+                        is_pub: sym.is_pub,
+                    })
+                }
+            } else if brace_stack.len() > 0 {
+                let top = brace_stack[brace_stack.len() - 1]
+                line_enclosing_sym = top.sig.clone()
+                line_enclosing_line = top.decl_line
+                line_enclosing_is_pub = top.is_pub
+
+                // Transition pending multi-line header once its body opens or terminates.
+                if top.pending {
+                    let idx = brace_stack.len() - 1
+                    if depth_after > top.open_depth {
+                        let bmut = brace_stack.items.slice_mut(0, brace_stack.len())
+                        bmut[idx].pending = false
+                    } else if ended_semi {
+                        pop_brace_scope(mut brace_stack)
+                    } else if saw_open && depth_after <= top.open_depth {
+                        // Closed `{ ... }` on continuation line: pop UNLESS it was a Blood clause (`needs { ... }`).
+                        if !is_blood || blood_line_has_body_open_brace(code_view) {
+                            pop_brace_scope(mut brace_stack)
+                        }
+                    }
+                }
+            }
+
+            // Emit match BEFORE popping scopes that close on this line (so closing `}` belongs to its symbol).
+            if mi < raw_matches.len() && raw_matches[mi].line == line_count {
+                let rm = raw_matches[mi]
+                mi += 1
+                if !pub_only || line_enclosing_is_pub {
+                    total_kept_in_file += 1
+                    if kept_matches < limit {
+                        let snip = make_focus_snippet(text, rm.start, rm.end)
+                        append_focus_match(
+                            mut groups,
+                            line_enclosing_sym,
+                            line_enclosing_line,
+                            rm.line,
+                            move snip,
+                        )
+                        kept_matches += 1
+                    }
+                }
+            }
+
+            // Pop any active (non-pending) scopes closed by `}` on this line.
+            while brace_stack.len() > 0 {
+                let top = brace_stack[brace_stack.len() - 1]
+                if !top.pending && depth_after <= top.open_depth {
+                    pop_brace_scope(mut brace_stack)
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+
+        // Emit match for Python / SQL
+        if mi < raw_matches.len() && raw_matches[mi].line == line_count {
+            let rm = raw_matches[mi]
+            mi += 1
+            if !pub_only || line_enclosing_is_pub {
+                total_kept_in_file += 1
+                if kept_matches < limit {
+                    let snip = make_focus_snippet(text, rm.start, rm.end)
+                    append_focus_match(
+                        mut groups,
+                        line_enclosing_sym,
+                        line_enclosing_line,
+                        rm.line,
+                        move snip,
+                    )
+                    kept_matches += 1
+                }
+            }
+        }
+    }
+
+    let final_total = if pub_only { total_kept_in_file } else { total_in_file }
+    (FocusFile { path: move path, lang: lang.name(), matches: kept_matches, groups: move groups }, final_total)
+}
+
+/// Formats compact agent-friendly text output for `bmap --focus`.
+pub fn format_focus_text(
+    needle: str,
+    files: Vec<FocusFile>,
+    status: bcore.ScanStatus,
+    searched_files: u64,
+    skipped_files: u64,
+    total_matches: u64,
+    shown_matches: u64,
+) -> str {
+    let out = std.text.Builder.with_capacity(256 + shown_matches * 80)
+    for f in files {
+        out.push_str(f.path)
+        out.push_str(" (")
+        out.push_str(f.lang)
+        out.push_str(", ")
+        out.push_u64(f.matches)
+        out.push_str(if f.matches == 1 { " match)\n" } else { " matches)\n" })
+        for g in f.groups {
+            out.push_str("  [")
+            out.push_str(g.symbol)
+            out.push_str("] (")
+            out.push_u64(g.matches)
+            out.push_str(")\n")
+            for ln in g.lines {
+                out.push_str("    L")
+                out.push_u64(ln.line)
+                out.push_str(": ")
+                out.push_str(ln.text)
+                out.push_byte('\n')
+            }
+        }
+    }
+    out.push_str("summary: focus=\"")
+    out.push_str(needle)
+    out.push_str("\" files=")
+    out.push_u64(files.len())
+    out.push_byte('/')
+    out.push_u64(searched_files)
+    out.push_str(" matches=")
+    out.push_u64(shown_matches)
+    out.push_byte('/')
+    out.push_u64(total_matches)
+    out.push_str(" complete=")
+    out.push_str(if status.is_complete() { "true" } else { "false" })
+    if status.is_truncated() {
+        out.push_str(" truncated=true")
+    }
+    if skipped_files > 0 {
+        out.push_str(" skipped=")
+        out.push_u64(skipped_files)
+    }
+    out.push_byte('\n')
+    out.finish()
+}
+
+/// Formats structured JSON output for `bmap --focus --json` via `std.json.Writer`.
+pub fn format_focus_json(
+    needle: str,
+    files: Vec<FocusFile>,
+    status: bcore.ScanStatus,
+    searched_files: u64,
+    skipped_files: u64,
+    total_matches: u64,
+    shown_matches: u64,
+) -> str {
+    let w = std.json.Writer.with_capacity(512 + shown_matches * 96)
+    w.begin_object()
+    w.field_str("focus", needle)
+    w.field_bool("complete", status.is_complete())
+    w.field_bool("truncated", status.is_truncated())
+    w.field_u64("searched_files", searched_files)
+    w.field_u64("skipped_files", skipped_files)
+    w.field_u64("matched_files", files.len())
+    w.field_u64("total_matches", total_matches)
+    w.field_u64("shown_matches", shown_matches)
+    w.key("files")
+    w.begin_array()
+    for f in files {
+        w.begin_object()
+        w.field_str("path", f.path)
+        w.field_str("lang", f.lang)
+        w.field_u64("matches", f.matches)
+        w.key("groups")
+        w.begin_array()
+        for g in f.groups {
+            w.begin_object()
+            w.field_str("symbol", g.symbol)
+            w.field_u64("symbol_line", g.symbol_line)
+            w.field_u64("matches", g.matches)
+            w.key("lines")
+            w.begin_array()
+            for ln in g.lines {
+                w.begin_object()
+                w.field_u64("line", ln.line)
+                w.field_str("text", ln.text)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    w.finish()
+}

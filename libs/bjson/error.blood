@@ -1,0 +1,47 @@
+/// Unified structured JSON error emitter for tools emitting `{"ok":false,"error":...}` responses.
+namespace bjson
+
+/// Structured JSON error payload with optional 1-based source coordinates.
+@derive(Eq, Show)
+pub struct ErrorJson {
+    pub message: str,
+    pub line: Option<u32>,
+    pub col: Option<u32>,
+}
+
+/// Constructs an `ErrorJson` without source coordinates.
+pub fn ErrorJson.new(message: str) -> ErrorJson {
+    ErrorJson { message: message.clone(), line: .None, col: .None }
+}
+
+/// Constructs an `ErrorJson` with optional `line` and `col` coordinates.
+pub fn ErrorJson.with_location(message: str, line: Option<u32>, col: Option<u32>) -> ErrorJson {
+    ErrorJson { message: message.clone(), line, col }
+}
+
+/// Encodes `e` as a compact single-line JSON object terminated with `\n`.
+pub fn ErrorJson.encode(e: ErrorJson) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", e.message)
+    if e.line is .Some(ln) {
+        w.field_u64("line", ln.to_u64())
+    }
+    if e.col is .Some(c) {
+        w.field_u64("col", c.to_u64())
+    }
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Encodes a simple `{"ok":false,"error":"..."}\n` JSON line.
+pub fn encode_error(message: str) -> str {
+    ErrorJson.encode(ErrorJson.new(message))
+}
+
+/// Encodes a structured JSON error line with optional `line` and `col` coordinates.
+pub fn encode_error_at(message: str, line: Option<u32>, col: Option<u32>) -> str {
+    ErrorJson.encode(ErrorJson.with_location(message, line, col))
+}

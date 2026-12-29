@@ -1,0 +1,69 @@
+/// Pure shared CLI, usage, stream-limit, and read-map teardown helpers.
+namespace bcore
+
+/// Error returned when a CLI invocation violates usage or argument constraints.
+@derive(Eq, Show)
+pub struct UsageError {
+    pub msg: str,
+}
+
+/// Returns the human-readable message for `UsageError`.
+pub fn UsageError.message(e: UsageError) -> str {
+    e.msg.clone()
+}
+
+/// Error returned when a CLI flag is malformed or missing its required value.
+@derive(Eq, Show)
+pub struct FlagError {
+    pub msg: str,
+}
+
+/// Returns the human-readable message for `FlagError`.
+pub fn FlagError.message(e: FlagError) -> str {
+    e.msg.clone()
+}
+
+/// Unified typed CLI error separating usage errors (exit 2) from runtime/I/O failures (exit 1).
+@derive(Eq, Show)
+pub enum CliError {
+    Usage { msg: str },
+    Io { msg: str },
+    Limit { max_bytes: u64 },
+    TtyInput,
+}
+
+/// Returns the standard process exit code for `CliError` (`2` for usage/TTY, `1` for runtime I/O/limit).
+pub fn CliError.exit_code(e: CliError) -> u8 {
+    match e {
+        .Usage { .. } | .TtyInput => 2u8,
+        .Io { .. } | .Limit { .. } => 1u8,
+    }
+}
+
+/// Formats `CliError` as a human-readable diagnostic message.
+pub fn CliError.message(e: CliError) -> str {
+    match e {
+        .Usage { msg } => msg.clone(),
+        .Io { msg } => msg.clone(),
+        .Limit { max_bytes } => "stream exceeds maximum allowed size (${max_bytes} bytes)",
+        .TtyInput => "no input file and stdin is a TTY (pass a file, '-', or pipe stdin; use --help)",
+    }
+}
+
+/// Returned when no input file was given and stdin is attached to an interactive TTY.
+@derive(Copy, Eq, Show)
+pub struct TtyInputError {}
+
+/// Returned when a bounded stream or pseudo-file exceeds its byte cap.
+@derive(Copy, Eq, Show)
+pub struct StreamLimitError {
+    pub max_bytes: u64,
+}
+
+/// Default cap (128 MiB) when probing zero-size regular pseudo-files in `bfile.open_ro_map`.
+pub const DEFAULT_PSEUDO_FILE_CAP: u64 = 134_217_728
+
+/// Closes a `std.ReadMap`, ignoring teardown `Errno` failures.
+pub fn close_read_map_quiet(move m: std.ReadMap) {
+    m.close() catch { e => { let _ = e } }
+}

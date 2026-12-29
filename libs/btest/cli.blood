@@ -1,0 +1,34 @@
+/// Test-only CLI mock layers and contract assertion helpers.
+namespace btest
+
+/// Mock `std.sys.Stdio` layer reporting fd 0 as an interactive terminal (TTY).
+pub layer TtyStdio: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(fd: i32) -> bool { fd == 0 }
+}
+
+/// Captured CLI invocation outcome for contract tests.
+@derive(Eq, Show)
+pub struct CliOutcome {
+    pub code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Checks whether a captured CLI invocation succeeded with exit code 0 and non-empty help text on stdout.
+pub fn is_help_ok(out: CliOutcome, tool: str) -> bool {
+    out.code == 0u8 && out.stderr.is_empty() && out.stdout.contains(tool)
+}
+
+/// Checks whether a captured CLI invocation failed with exit code 2 (usage error) and expected stderr substring.
+pub fn is_usage_error(out: CliOutcome, needle: str) -> bool {
+    out.code == 2u8 && out.stderr.contains(needle)
+}
+
+/// Checks whether a captured CLI invocation failed with exit code 1 (runtime error) and expected stderr substring.
+pub fn is_runtime_error(out: CliOutcome, needle: str) -> bool {
+    out.code == 1u8 && out.stderr.contains(needle)
+}

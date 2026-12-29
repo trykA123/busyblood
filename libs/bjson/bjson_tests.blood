@@ -1,0 +1,155 @@
+/// Exhaustive unit tests for `libs/bjson` (`PrettyJson`, `quote_bytes_lossy`, `ErrorJson`).
+namespace bjson
+
+test "PrettyJson formats compact and 2-space pretty JSON identically to spec" {
+    let w_compact = PrettyJson.new(false)
+    w_compact.begin_object()
+    w_compact.key("a", true)
+    w_compact.str_val("hi\"there")
+    w_compact.key("nums", false)
+    w_compact.begin_array()
+    w_compact.sep(true)
+    w_compact.u64_val(1)
+    w_compact.sep(false)
+    w_compact.i64_val(-2)
+    w_compact.sep(false)
+    w_compact.bool_val(true)
+    w_compact.sep(false)
+    w_compact.null_val()
+    w_compact.end_array()
+    w_compact.key("empty_obj", false)
+    w_compact.empty_object()
+    w_compact.key("empty_arr", false)
+    w_compact.empty_array()
+    w_compact.end_object()
+    assert PrettyJson.into_str(move w_compact) == "{\"a\":\"hi\\\"there\",\"nums\":[1,-2,true,null],\"empty_obj\":{},\"empty_arr\":[]}"
+
+    let w_pretty = PrettyJson.with_capacity(64, true)
+    w_pretty.begin_object()
+    w_pretty.key("k", true)
+    w_pretty.begin_array()
+    w_pretty.sep(true)
+    w_pretty.str_val("v")
+    w_pretty.end_array()
+    w_pretty.end_object()
+    assert PrettyJson.into_str(move w_pretty) == "{\n  \"k\": [\n    \"v\"\n  ]\n}"
+}
+
+test "ErrorJson emits compact JSON with and without source coordinates" {
+    assert encode_error("bad input") == "{\"ok\":false,\"error\":\"bad input\"}\n"
+    assert encode_error_at("syntax error", .Some(12u32), .Some(4u32)) == "{\"ok\":false,\"error\":\"syntax error\",\"line\":12,\"col\":4}\n"
+    let e = ErrorJson.with_location("quoted \"msg\"\nline2", .Some(1u32), .None)
+    let enc = e.encode()
+    let cur = std.json.Cursor.new(enc)
+    assert !(cur.field("ok")?.as_bool()?)
+    assert cur.field("error")?.as_str()? == "quoted \"msg\"\nline2"
+    assert cur.field("line")?.as_u64()? == 1
+}
+
+test "quote_bytes_lossy handles all 256 1-byte inputs as valid JSON" {
+    let buf: [u8; 1] = [0u8]
+    for v in 0..256u64 {
+        buf[0] = v.to_u8()
+        let out = std.bytes.Bytes.with_capacity(16)
+        push_json_bytes_lossy(mut out, buf)
+        let s = std.text.from_utf8_slice(out.view_of())?
+        let cur = std.json.Cursor.new(s)
+        let decoded = cur.as_str()?
+        if v < 0x80u64 {
+            assert decoded.len() == 1 && decoded.byte(0) == v.to_u8()
+        } else {
+            assert s == "\"\\ufffd\""
+            assert decoded == "\u{FFFD}"
+        }
+    }
+}
+
+test "quote_bytes_lossy handles all 65,536 2-byte inputs as valid UTF-8 JSON" {
+    let buf: [u8; 2] = [0u8, 0u8]
+    let out = std.bytes.Bytes.with_capacity(32)
+    let valid_2b: u64 = 0
+    for b0 in 0..256u64 {
+        buf[0] = b0.to_u8()
+        for b1 in 0..256u64 {
+            buf[1] = b1.to_u8()
+            out.clear()
+            push_json_bytes_lossy(mut out, buf)
+            let s = std.text.from_utf8_slice(out.view_of())?
+            assert s.starts_with("\"") && s.ends_with("\"")
+            // Valid 2-byte UTF-8 iff b0 in 0xc2..=0xdf and b1 in 0x80..=0xbf
+            if b0 >= 0xc2u64 && b0 <= 0xdfu64 && b1 >= 0x80u64 && b1 <= 0xbfu64 {
+                valid_2b += 1
+                assert out.len() == 4
+                let cur = std.json.Cursor.new(s)
+                let decoded = cur.as_str()?
+                let dec_b: [u8] = decoded
+                assert dec_b.len() == 2 && dec_b[0] == buf[0] && dec_b[1] == buf[1]
+            } else if b0 >= 0x80u64 && b1 >= 0x80u64 {
+                assert s == "\"\\ufffd\\ufffd\""
+            } else if b0 >= 0x80u64 {
+                assert s.starts_with("\"\\ufffd")
+            } else if b1 >= 0x80u64 {
+                assert s.ends_with("\\ufffd\"")
+            }
+        }
+    }
+    assert valid_2b == 30u64 * 64u64
+}
+
+@overflow(wrap)
+priv fn next_lcg(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "quote_bytes_lossy handles edge UTF-8 sequences and seeded multi-byte inputs" {
+    // Valid 3-byte (U+20AC euro) and 4-byte (U+1F680 rocket) pass through verbatim
+    let euro: [u8; 3] = [0xe2u8, 0x82u8, 0xacu8]
+    assert quote_bytes_lossy(euro) == "\"\u{20AC}\""
+    let rocket: [u8; 4] = [0xf0u8, 0x9fu8, 0x9au8, 0x80u8]
+    assert quote_bytes_lossy(rocket) == "\"\u{1F680}\""
+
+    // Overlong 3-byte (E0 80 80), UTF-16 surrogate (ED A0 80), >U+10FFFF (F4 90 80 80) -> \ufffd per byte
+    let overlong3: [u8; 3] = [0xe0u8, 0x80u8, 0x80u8]
+    assert quote_bytes_lossy(overlong3) == "\"\\ufffd\\ufffd\\ufffd\""
+    let surrogate: [u8; 3] = [0xedu8, 0xa0u8, 0x80u8]
+    assert quote_bytes_lossy(surrogate) == "\"\\ufffd\\ufffd\\ufffd\""
+    let above_max: [u8; 4] = [0xf4u8, 0x90u8, 0x80u8, 0x80u8]
+    assert quote_bytes_lossy(above_max) == "\"\\ufffd\\ufffd\\ufffd\\ufffd\""
+
+    // Truncated multi-byte at EOF
+    let trunc3: [u8; 2] = [0xe2u8, 0x82u8]
+    assert quote_bytes_lossy(trunc3) == "\"\\ufffd\\ufffd\""
+
+    // Seeded multi-byte fuzz (2,000 varied-length buffers mixing valid UTF-8, controls, and arbitrary bytes)
+    let rng: u64 = 0x5eed_cafe_1234_5678u64
+    let sample: Vec<u8> = Vec.with_capacity(64)
+    let out = std.bytes.Bytes.with_capacity(256)
+    for trial in 0..2000u64 {
+        rng = next_lcg(rng)
+        let len = (rng % 48) + 1
+        sample.clear()
+        for _ in 0..len {
+            rng = next_lcg(rng)
+            let mode = rng & 7u64
+            if mode == 0 {
+                // Inject valid 3-byte or 4-byte UTF-8 occasionally
+                sample.push(0xe2u8)
+                sample.push(0x82u8)
+                sample.push(0xacu8)
+            } else if mode == 1 {
+                sample.push(0xf0u8)
+                sample.push(0x9fu8)
+                sample.push(0x9au8)
+                sample.push(0x80u8)
+            } else {
+                sample.push(((rng >> 16) & 0xffu64).to_u8())
+            }
+        }
+        out.clear()
+        push_json_bytes_lossy(mut out, sample.view_of())
+        let s = std.text.from_utf8_slice(out.view_of())?
+        let cur = std.json.Cursor.new(s)
+        let _ = cur.as_str()?
+        let _ = trial
+    }
+}

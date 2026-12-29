@@ -1,0 +1,533 @@
+/// Unit and integration tests for `bgguf` using pure-Blood synthetic GGUF v3 buffers.
+namespace bgguf
+
+priv fn push_str(mut w: Vec<u8>, s: str) {
+    w.push_u64_le(s.len())
+    w.push_bytes(s)
+}
+
+priv fn push_header(mut w: Vec<u8>, version: u32, tensors: u64, kvs: u64) {
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(version)
+    w.push_u64_le(tensors)
+    w.push_u64_le(kvs)
+}
+
+priv fn push_kv_head(mut w: Vec<u8>, key: str, ty: gguf.ValueType) {
+    push_str(mut w, key)
+    w.push_u32_le(ty.to_u32())
+}
+
+priv fn align_up_u64(off: u64, align: u64) -> u64 {
+    let rem = off % align
+    if rem == 0 { off } else { off + (align - rem) }
+}
+
+/// Builds a valid synthetic GGUF v3 header for a Llama-3-8B-like model with:
+/// - 32 layers, 32 heads, 8 kv heads, 4096 embedding dim, 128 key/value dim, 8192 ctx
+/// - 3 tensors: 2 Q4_K weight matrices + 1 F16 output norm vector (strict-aligned offsets)
+/// Returns `(header_bytes, total_virtual_file_size)`.
+priv fn build_synthetic_llama_gguf() -> (Vec<u8>, u64) {
+    let w: Vec<u8> = []
+    push_header(mut w, 3, 3, 13)
+
+    // 0: general.architecture = "llama"
+    push_kv_head(mut w, "general.architecture", .String)
+    push_str(mut w, "llama")
+    // 1: general.name = "Llama-3-8B-Instruct-Synth"
+    push_kv_head(mut w, "general.name", .String)
+    push_str(mut w, "Llama-3-8B-Instruct-Synth")
+    // 2: general.file_type = 15 (MOSTLY_Q4_K_M)
+    push_kv_head(mut w, "general.file_type", .Uint32)
+    w.push_u32_le(15)
+    // 3: general.alignment = 32
+    push_kv_head(mut w, "general.alignment", .Uint32)
+    w.push_u32_le(32)
+    // 4: llama.block_count = 32
+    push_kv_head(mut w, "llama.block_count", .Uint32)
+    w.push_u32_le(32)
+    // 5: llama.context_length = 8192
+    push_kv_head(mut w, "llama.context_length", .Uint32)
+    w.push_u32_le(8_192)
+    // 6: llama.embedding_length = 4096
+    push_kv_head(mut w, "llama.embedding_length", .Uint32)
+    w.push_u32_le(4_096)
+    // 7: llama.attention.head_count = 32
+    push_kv_head(mut w, "llama.attention.head_count", .Uint32)
+    w.push_u32_le(32)
+    // 8: llama.attention.head_count_kv = 8
+    push_kv_head(mut w, "llama.attention.head_count_kv", .Uint32)
+    w.push_u32_le(8)
+    // 9: llama.attention.key_length = 128
+    push_kv_head(mut w, "llama.attention.key_length", .Uint32)
+    w.push_u32_le(128)
+    // 10: llama.attention.value_length = 128
+    push_kv_head(mut w, "llama.attention.value_length", .Uint32)
+    w.push_u32_le(128)
+    // 11: llama.rope.freq_base = 500000.0f32
+    push_kv_head(mut w, "llama.rope.freq_base", .Float32)
+    w.push_u32_le(std.f32.to_bits(500_000.0))
+    // 12: tokenizer.ggml.tokens = ["<s>", "hello", "world"]
+    push_kv_head(mut w, "tokenizer.ggml.tokens", .Array)
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    w.push_u64_le(3)
+    push_str(mut w, "<s>")
+    push_str(mut w, "hello")
+    push_str(mut w, "world")
+
+    // Tensor 0: blk.0.ffn_gate.weight, [4096, 14336], Q4_K (type 12: 256 elems -> 144 B)
+    // blocks = (4096 * 14336) / 256 = 229_376; bytes = 229_376 * 144 = 33_030_144 B (31.5 MiB)
+    let t0_bytes: u64 = ((4_096 * 14_336) / 256) * 144
+    let t0_off: u64 = 0
+    push_str(mut w, "blk.0.ffn_gate.weight")
+    w.push_u32_le(2)
+    w.push_u64_le(4_096)
+    w.push_u64_le(14_336)
+    w.push_u32_le(12) // Q4_K
+    w.push_u64_le(t0_off)
+
+    // Tensor 1: blk.0.attn_q.weight, [4096, 4096], Q4_K (type 12)
+    // blocks = (4096 * 4096) / 256 = 65_536; bytes = 65_536 * 144 = 9_437_184 B (9.0 MiB)
+    let t1_bytes: u64 = ((4_096 * 4_096) / 256) * 144
+    let t1_off = align_up_u64(t0_off + t0_bytes, 32)
+    push_str(mut w, "blk.0.attn_q.weight")
+    w.push_u32_le(2)
+    w.push_u64_le(4_096)
+    w.push_u64_le(4_096)
+    w.push_u32_le(12) // Q4_K
+    w.push_u64_le(t1_off)
+
+    // Tensor 2: output_norm.weight, [4096], F16 (type 1: 1 elem -> 2 B) -> 8192 B
+    let t2_bytes: u64 = 4_096 * 2
+    let t2_off = align_up_u64(t1_off + t1_bytes, 32)
+    push_str(mut w, "output_norm.weight")
+    w.push_u32_le(1)
+    w.push_u64_le(4_096)
+    w.push_u32_le(1) // F16
+    w.push_u64_le(t2_off)
+
+    let data_off = align_up_u64(w.len(), 32)
+    let total_file_size = data_off + align_up_u64(t2_off + t2_bytes, 32)
+    (move w, total_file_size)
+}
+
+test "bgguf inspect info, quant breakdown, and arch params on synthetic llama GGUF v3" {
+    let (hdr, file_size) = build_synthetic_llama_gguf()
+    let info = gguf.inspect_strict(hdr.view_of(), file_size)
+    assert info.is_ok()
+
+    let report = analyze_info(
+        "synthetic.gguf",
+        hdr.view_of(),
+        file_size,
+        hdr.len(),
+        info,
+        true,
+        12.0,
+        8_192,
+        16,
+    )
+    assert report.version == 3
+    assert report.strict
+    assert report.name == .Some("Llama-3-8B-Instruct-Synth")
+    assert report.architecture == .Some("llama")
+    assert report.file_type == .Some(15)
+    assert report.file_type_name == .Some("MOSTLY_Q4_K_M")
+    assert report.tensor_count == 3
+    assert report.kv_count == 13
+    assert report.alignment == 32
+
+    // Exact weights: 33_030_144 + 9_437_184 + 8_192 = 42_475_520 bytes
+    assert report.weights_bytes == 42_475_520
+    assert report.quant_breakdown.len() == 2
+    // Sorted by bytes descending: Q4_K first, F16 second
+    assert report.quant_breakdown[0].type_name == "Q4_K"
+    assert report.quant_breakdown[0].tensor_count == 2
+    assert report.quant_breakdown[0].bytes == 42_467_328
+    assert report.quant_breakdown[1].type_name == "F16"
+    assert report.quant_breakdown[1].tensor_count == 1
+    assert report.quant_breakdown[1].bytes == 8_192
+
+    // Architecture parameters
+    assert report.arch.block_count == .Some(32)
+    assert report.arch.context_length == .Some(8_192)
+    assert report.arch.embedding_length == .Some(4_096)
+    assert report.arch.head_count == .Some(32)
+    assert report.arch.head_count_kv == .Some(8)
+    assert report.arch.key_length == .Some(128)
+    assert report.arch.value_length == .Some(128)
+
+    // KV cache math for Llama-3 8B geometry at ctx=8192, kv_bits=16:
+    // 32 layers * 8 kv heads * (128 + 128) * 2 bytes = 131_072 B/tok = 128 KiB/tok
+    // 8192 * 131_072 = 1_073_741_824 B = exactly 1.0 GiB!
+    assert report.vram.kv_cache_available
+    assert report.vram.kv_bytes_per_token == 131_072
+    assert (report.vram.kv_cache_gib - 1.0).abs() < 0.000001
+    assert report.vram.fits
+
+    // JSON serialization round-trip check
+    let encoded = std.json.encode(report)
+    let cur = std.json.Cursor.new(encoded)
+    assert cur.field("version")?.as_u64()? == 3
+    assert cur.field("architecture")?.as_str()? == "llama"
+    assert cur.field("vram")?.field("fits")?.as_bool()?
+}
+
+test "bgguf exact VRAM and KV-cache fit math across 16/8/4-bit and OOM boundary" {
+    let arch = ArchParams {
+        block_count: .Some(32),
+        context_length: .Some(8_192),
+        embedding_length: .Some(4_096),
+        head_count: .Some(32),
+        head_count_kv: .Some(8),
+        key_length: .None,   // derived as 4096 / 32 = 128
+        value_length: .None, // derived as 128
+    }
+    // 4.5 GiB weights = 4_831_838_208 bytes
+    let weights_4_5_gib: u64 = 4_831_838_208
+
+    // 16-bit KV at 8192 ctx on 12.0 GiB VRAM:
+    // weights=4.5, kv=1.0, overhead=0.5 => total=6.0 GiB, headroom=6.0 GiB, fits=true
+    // avail_for_kv = 12.0 - 4.5 - 0.5 = 7.0 GiB => max_ctx_fit = 7 * 8192 = 57344
+    let v16 = compute_vram_estimate(weights_4_5_gib, arch, 12.0, 8_192, 16)
+    assert v16.kv_cache_available
+    assert v16.kv_bytes_per_token == 131_072
+    assert (v16.weights_gib - 4.5).abs() < 0.000001
+    assert (v16.kv_cache_gib - 1.0).abs() < 0.000001
+    assert (v16.total_vram_gib - 6.0).abs() < 0.000001
+    assert (v16.headroom_gib - 6.0).abs() < 0.000001
+    assert v16.fits
+    assert v16.max_ctx_fit == .Some(57_344)
+
+    // 8-bit KV halves KV cache to 0.5 GiB and doubles max_ctx_fit to 114_688
+    let v8 = compute_vram_estimate(weights_4_5_gib, arch, 12.0, 8_192, 8)
+    assert v8.kv_bytes_per_token == 65_536
+    assert (v8.kv_cache_gib - 0.5).abs() < 0.000001
+    assert (v8.total_vram_gib - 5.5).abs() < 0.000001
+    assert v8.max_ctx_fit == .Some(114_688)
+
+    // 4-bit KV quarters KV cache to 0.25 GiB and quadruples max_ctx_fit to 229_376
+    let v4 = compute_vram_estimate(weights_4_5_gib, arch, 12.0, 8_192, 4)
+    assert v4.kv_bytes_per_token == 32_768
+    assert (v4.kv_cache_gib - 0.25).abs() < 0.000001
+    assert (v4.total_vram_gib - 5.25).abs() < 0.000001
+    assert v4.max_ctx_fit == .Some(229_376)
+
+    // Too large for 4.0 GiB VRAM -> does not fit, max_ctx_fit = 0
+    let oom = compute_vram_estimate(weights_4_5_gib, arch, 4.0, 8_192, 16)
+    assert !oom.fits
+    assert (oom.headroom_gib - (-2.0)).abs() < 0.000001
+    assert oom.max_ctx_fit == .Some(0)
+}
+
+test "bgguf kv listing supports prefix filter, max limit, and array summaries" {
+    let (hdr, file_size) = build_synthetic_llama_gguf()
+    let info = gguf.inspect(hdr.view_of(), file_size)
+    assert info.is_ok()
+
+    let all = collect_kvs("synthetic.gguf", hdr.view_of(), info, .None, .None, false)
+    assert all.kv_count == 13
+    assert all.matched == 13
+    assert all.shown == 13
+    assert all.entries[0].key == "general.architecture"
+    assert all.entries[0].value == "llama"
+    assert all.entries[12].key == "tokenizer.ggml.tokens"
+    assert all.entries[12].value_type == "Array"
+    assert all.entries[12].value == "[String; 3]"
+    assert all.entries[12].array_elem_type == .Some("String")
+    assert all.entries[12].array_len == .Some(3)
+
+    let filtered = collect_kvs("synthetic.gguf", hdr.view_of(), info, .Some("llama.attention."), .Some(2), false)
+    assert filtered.matched == 4
+    assert filtered.shown == 2
+    assert filtered.entries[0].key == "llama.attention.head_count"
+    assert filtered.entries[0].value == "32"
+    assert filtered.entries[1].key == "llama.attention.head_count_kv"
+    assert filtered.entries[1].value == "8"
+}
+
+test "bgguf tensors listing supports substring filter and top-N sorting" {
+    let (hdr, file_size) = build_synthetic_llama_gguf()
+    let info = gguf.inspect(hdr.view_of(), file_size)
+    assert info.is_ok()
+
+    let top2 = collect_tensors("synthetic.gguf", hdr.view_of(), info, .None, .Some(2))
+    assert top2.tensor_count == 3
+    assert top2.matched == 3
+    assert top2.shown == 2
+    assert top2.tensors[0].name == "blk.0.ffn_gate.weight"
+    assert top2.tensors[0].type_name == "Q4_K"
+    assert top2.tensors[0].byte_len == 33_030_144
+    assert top2.tensors[1].name == "blk.0.attn_q.weight"
+    assert top2.tensors[1].byte_len == 9_437_184
+
+    let only_norm = collect_tensors("synthetic.gguf", hdr.view_of(), info, .Some("norm"), .None)
+    assert only_norm.matched == 1
+    assert only_norm.shown == 1
+    assert only_norm.tensors[0].name == "output_norm.weight"
+    assert only_norm.tensors[0].type_name == "F16"
+    assert only_norm.tensors[0].dims.len() == 1
+    assert only_norm.tensors[0].dims[0] == 4_096
+}
+
+test "bgguf bounded prefix loader grows dynamically without reading trailing weights" {
+    // Build a small valid GGUF header + 64 KiB zero tensor payload, then load with tiny initial=64 B bound.
+    let w: Vec<u8> = []
+    push_header(mut w, 3, 1, 2)
+    push_kv_head(mut w, "general.architecture", .String)
+    push_str(mut w, "llama")
+    push_kv_head(mut w, "general.name", .String)
+    push_str(mut w, "Bounded-Test")
+    // 1 tensor: 16384 F32 elements = 65536 bytes payload
+    push_str(mut w, "w0")
+    w.push_u32_le(1)
+    w.push_u64_le(16_384)
+    w.push_u32_le(0) // F32
+    w.push_u64_le(0)
+    let hdr_len = w.len()
+    let data_off = align_up_u64(hdr_len, 32)
+    let pad = data_off - hdr_len
+    for _ in 0..pad {
+        w.push(0)
+    }
+    for _ in 0..65_536 {
+        w.push(0)
+    }
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/model.gguf", w)?
+        // Start with 64 bytes -> NeedMoreBytes -> doubles to 128 -> 256 -> succeeds well before 65 KiB!
+        let (rmap, file_size, bytes_read, info) = open_gguf_mapped_with_bounds("/model.gguf", true, 64, 4_096)?
+        defer bcore.close_read_map_quiet(move rmap)
+        assert info.is_ok()
+        assert file_size == w.len()
+        assert bytes_read < 1_024
+        assert bytes_read < file_size
+    }
+}
+
+test "bgguf CLI argument parser handles defaults, optional subcommand, and errors" {
+    let c1 = parse_args(["model.gguf"])?
+    assert c1 == .Info {
+        file: "model.gguf",
+        vram_gib: 12.0,
+        ctx_tokens: 8_192,
+        kv_bits: 16,
+        strict: false,
+        json: false,
+    }
+
+    let c2 = parse_args(["info", "--vram", "24.5", "--ctx=16384", "--kv-bits", "8", "--strict", "--json", "m.gguf"])?
+    assert c2 == .Info {
+        file: "m.gguf",
+        vram_gib: 24.5,
+        ctx_tokens: 16_384,
+        kv_bits: 8,
+        strict: true,
+        json: true,
+    }
+
+    let c3 = parse_args(["kv", "m.gguf", "--filter", "llama.", "--max", "5", "--json"])?
+    assert c3 == .Kv {
+        file: "m.gguf",
+        filter: .Some("llama."),
+        max_n: .Some(5),
+        strict: false,
+        json: true,
+    }
+
+    let c4 = parse_args(["tensors", "m.gguf", "--filter=attn", "--top=10"])?
+    assert c4 == .Tensors {
+        file: "m.gguf",
+        filter: .Some("attn"),
+        top_n: .Some(10),
+        strict: false,
+        json: false,
+    }
+
+    assert parse_args(["--help"])? == .Help
+
+    let bad_bits: Result<Command, Error> = try { .Ok(parse_args(["m.gguf", "--kv-bits", "5"])?) } catch { e => .Err(e) }
+    assert bad_bits.is_err()
+
+    let no_args: Result<Command, Error> = try { .Ok(parse_args([])?) } catch { e => .Err(e) }
+    assert no_args.is_err()
+}
+
+test "bgguf fmt_fixed2 formats positive, negative, zero, and rounding cleanly" {
+    assert fmt_fixed2(0.0) == "0.00"
+    assert fmt_fixed2(-0.001) == "0.00"
+    assert fmt_fixed2(12.0) == "12.00"
+    assert fmt_fixed2(1.05) == "1.05"
+    assert fmt_fixed2(-2.346) == "-2.35"
+}
+
+test "bgguf handles minimal GGUF without arch params and rejects bad files in strict mode" {
+    // Minimal GGUF v2 with 0 KVs and 0 tensors -> kv_cache_available = false, max_ctx_fit = None
+    let w: Vec<u8> = []
+    push_header(mut w, 2, 0, 0)
+    let info = gguf.inspect(w.view_of(), 32)
+    assert info.is_ok()
+    let rep = analyze_info("min.gguf", w.view_of(), 32, w.len(), info, false, 12.0, 8_192, 16)
+    assert !rep.vram.kv_cache_available
+    assert rep.vram.max_ctx_fit == .None
+    assert rep.vram.fits
+
+    // Duplicate KV key rejected in strict mode
+    let d: Vec<u8> = []
+    push_header(mut d, 3, 0, 2)
+    push_kv_head(mut d, "custom.k", .Uint32)
+    d.push_u32_le(1)
+    push_kv_head(mut d, "custom.k", .Uint32)
+    d.push_u32_le(2)
+    assert gguf.inspect(d.view_of(), 0).is_ok()
+    assert gguf.inspect_strict(d.view_of(), 0).status == .BadType
+
+    // End-to-end run() exit codes via MemFs + Stdio.Null
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert run(["--help"]) == 0
+        assert run([]) == 2
+        assert run(["/missing.gguf"]) == 1
+        std.sys.Fs.write("/dup.gguf", d)?
+        assert run(["/dup.gguf", "--strict"]) == 1
+    }
+}
+
+test "bgguf handles long-string KV truncation, huge --vram, broken pipe, PrefixTooLarge, and elem_type >= 64" {
+    // 1. Long-string KV truncation (>120B text and >1024B JSON, with newlines and UTF-8)
+    let big_str_b = std.bytes.Bytes.with_capacity(4096)
+    big_str_b.push_str("line1\r\nline2\n")
+    for _ in 0..500 {
+        big_str_b.push_str("caf\u{00e9}-abcd") // 10 bytes each -> 5000+ bytes
+    }
+    let big_str = big_str_b.to_str()?
+
+    let w: Vec<u8> = []
+    push_header(mut w, 3, 0, 2)
+    push_kv_head(mut w, "general.architecture", .String)
+    push_str(mut w, "llama")
+    push_kv_head(mut w, "tokenizer.huge", .String)
+    push_str(mut w, big_str)
+    let pad_to = align_up_u64(w.len(), 32)
+    while w.len() < pad_to {
+        w.push(0)
+    }
+    let info = gguf.inspect(w.view_of(), w.len())
+    assert info.is_ok()
+
+    let kv_text = collect_kvs("long.gguf", w.view_of(), info, .Some("tokenizer."), .None, false)
+    assert kv_text.shown == 1
+    assert kv_text.entries[0].value.starts_with("line1\\r\\nline2\\n")
+    assert kv_text.entries[0].value.ends_with("... (${big_str.len()} bytes)")
+    assert kv_text.entries[0].value.len() < 160
+
+    let kv_json = collect_kvs("long.gguf", w.view_of(), info, .Some("tokenizer."), .None, true)
+    assert kv_json.shown == 1
+    assert kv_json.entries[0].value.starts_with("line1\r\nline2\n")
+    assert kv_json.entries[0].value.ends_with("... (${big_str.len()} bytes)")
+    assert kv_json.entries[0].value.len() > 1000 && kv_json.entries[0].value.len() < 1080
+
+    // 2. Huge --vram must not overflow fmt_fixed2 or compute_vram_estimate
+    let huge_fmt = fmt_fixed2(1.0e30)
+    assert !huge_fmt.is_empty()
+    let huge_neg = fmt_fixed2(-1.0e100)
+    assert huge_neg.starts_with("-")
+    let (hdr, file_size) = build_synthetic_llama_gguf()
+    let linfo = gguf.inspect(hdr.view_of(), file_size)
+    let rep_huge = analyze_info("huge.gguf", hdr.view_of(), file_size, hdr.len(), linfo, false, 1.0e30, 8_192, 16)
+    let txt_huge = format_info_text(rep_huge)
+    assert txt_huge.contains("FITS")
+
+    // 3. Broken pipe exits 0 cleanly without error
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+        std.sys.Fs.write("/long.gguf", w)?
+        assert run(["kv", "/long.gguf"]) == 0
+        assert run(["info", "/long.gguf", "--vram", "1e30"]) == 0
+    }
+
+    // 4. PrefixTooLarge error when header exceeds max_bytes on larger file (including reversed bounds)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/long.gguf", w)?
+        let got_prefix_too_large = try {
+            let (rmap, _, _, _) = open_gguf_mapped_with_bounds("/long.gguf", false, 64, 256)?
+            bcore.close_read_map_quiet(move rmap)
+            false
+        } catch {
+            Error.PrefixTooLarge { .. } => true,
+            _ => ?,
+        }
+        assert got_prefix_too_large
+
+        // Reversed bounds (initial_bytes > max_bytes) must clamp target to cap_max and still enforce max_bytes
+        let got_reversed_limit = try {
+            let (rmap, _, _, _) = open_gguf_mapped_with_bounds("/long.gguf", false, 8_192, 256)?
+            bcore.close_read_map_quiet(move rmap)
+            false
+        } catch {
+            Error.PrefixTooLarge { limit_bytes } => limit_bytes == 256,
+            _ => ?,
+        }
+        assert got_reversed_limit
+
+        // Reversed bounds where header fits within max_bytes succeeds with bytes_read <= max_bytes
+        let small: Vec<u8> = []
+        push_header(mut small, 3, 0, 1)
+        push_kv_head(mut small, "general.architecture", .String)
+        push_str(mut small, "llama")
+        let s_pad = align_up_u64(small.len(), 32)
+        while small.len() < s_pad + 4_096 {
+            small.push(0)
+        }
+        std.sys.Fs.write("/small.gguf", small)?
+        let (rmap_s, _, read_s, info_s) = open_gguf_mapped_with_bounds("/small.gguf", true, 8_192, 512)?
+        defer bcore.close_read_map_quiet(move rmap_s)
+        assert info_s.is_ok()
+        assert read_s == 512
+    }
+
+    // 5. Dynamic quant_breakdown for elem_type >= 64 (must not silently drop unknown/custom types)
+    let quant_custom = ggml_type_name(99)
+    assert quant_custom == "TYPE_99"
+    // Build a GGUF header with a tensor of elem_type = 99 if gguf.inspect allows it,
+    // otherwise verify analyze_info handles high elem_types cleanly.
+    let ct: Vec<u8> = []
+    push_header(mut ct, 3, 1, 0)
+    push_str(mut ct, "custom.w")
+    ct.push_u32_le(1)
+    ct.push_u64_le(32)
+    ct.push_u32_le(99)
+    ct.push_u64_le(0)
+    let cinfo = gguf.inspect(ct.view_of(), 4096)
+    if cinfo.is_ok() {
+        let crep = analyze_info("custom.gguf", ct.view_of(), 4096, ct.len(), cinfo, false, 12.0, 8192, 16)
+        assert crep.quant_breakdown.len() == 1
+        assert crep.quant_breakdown[0].type_id == 99
+        assert crep.quant_breakdown[0].type_name == "TYPE_99"
+    }
+}
+
+test "bgguf honors -- option termination and uniform boolean flags" {
+    // -- --help treats --help as FILE operand (not Help!)
+    let cmd_dd = parse_args(["--", "--help"])?
+    match cmd_dd {
+        .Info { file, .. } => assert file == "--help",
+        _ => assert false,
+    }
+    // --json=false disables JSON; --json=true enables; --json=xyz fails; --help=true fails
+    let cmd_jf = parse_args(["--json=false", "m.gguf"])?
+    match cmd_jf {
+        .Info { json, .. } => assert !json,
+        _ => assert false,
+    }
+    let cmd_jt = parse_args(["--json=true", "m.gguf"])?
+    match cmd_jt {
+        .Info { json, .. } => assert json,
+        _ => assert false,
+    }
+    assert (try parse_args(["--json=xyz", "m.gguf"])).is_err()
+    assert (try parse_args(["--help=true"])).is_err()
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run(["--", "--help"]) == 1u8
+    }
+}

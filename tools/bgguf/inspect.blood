@@ -1,0 +1,857 @@
+/// Bounded zero-copy GGUF header loading, metadata/tensor extraction,
+/// and VRAM/KV-cache fit estimation for `bgguf`.
+namespace bgguf
+
+/// Initial bounded header read size (4 MiB).
+pub const INITIAL_PREFIX_BYTES: u64 = 4_194_304
+/// Maximum bounded header read size (64 MiB).
+pub const MAX_PREFIX_BYTES: u64 = 67_108_864
+/// Default GPU VRAM target in GiB (Intel Arc B580 12 GB).
+pub const DEFAULT_VRAM_GIB: f64 = 12.0
+/// Default context window in tokens.
+pub const DEFAULT_CTX_TOKENS: u64 = 8_192
+/// Default KV-cache precision in bits per element (FP16).
+pub const DEFAULT_KV_BITS: u64 = 16
+/// Fixed runtime/compute buffer overhead in GiB.
+pub const DEFAULT_OVERHEAD_GIB: f64 = 0.5
+
+priv const MIB_BYTES: f64 = 1_048_576.0
+priv const GIB_BYTES: f64 = 1_073_741_824.0
+priv const MAX_KV_PREVIEW_TEXT: u64 = 120
+priv const MAX_KV_PREVIEW_JSON: u64 = 1_024
+priv const MAX_CTX_CLAMP: f64 = 1_000_000_000.0
+
+/// Typed failure modes for `bgguf`.
+@derive(Eq, Show)
+pub enum Error {
+    Io { msg: str },
+    InvalidGguf { status: str, detail: str },
+    PrefixTooLarge { limit_bytes: u64 },
+    Usage { msg: str },
+}
+
+/// Human-readable error message without internal enum formatting noise.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Io { msg } => msg.clone(),
+        .InvalidGguf { status, detail } => "invalid GGUF ($status): $detail",
+        .PrefixTooLarge { limit_bytes } => {
+            let mib = limit_bytes / 1_048_576
+            "GGUF header/tensor table exceeds bounded prefix limit ($mib MiB)"
+        },
+        .Usage { msg } => msg.clone(),
+    }
+}
+
+/// Aggregated tensor count and byte footprint per `ggml_type`.
+@derive(std.Json, Eq, Show)
+pub struct QuantBreakdown {
+    pub type_id: u32,
+    pub type_name: str,
+    pub tensor_count: u64,
+    pub bytes: u64,
+    pub mib: f64,
+}
+
+/// Extracted model architecture hyperparameters from `<arch>.*` KV metadata.
+@derive(std.Json, Eq, Show)
+pub struct ArchParams {
+    pub block_count: Option<u64>,
+    pub context_length: Option<u64>,
+    pub embedding_length: Option<u64>,
+    pub head_count: Option<u64>,
+    pub head_count_kv: Option<u64>,
+    pub key_length: Option<u64>,
+    pub value_length: Option<u64>,
+}
+
+/// VRAM fit and KV-cache budget estimate.
+@derive(std.Json, Eq, Show)
+pub struct VramEstimate {
+    pub vram_gib: f64,
+    pub ctx_tokens: u64,
+    pub kv_bits: u64,
+    pub overhead_gib: f64,
+    pub weights_gib: f64,
+    pub kv_cache_available: bool,
+    pub kv_bytes_per_token: u64,
+    pub kv_cache_gib: f64,
+    pub total_vram_gib: f64,
+    pub headroom_gib: f64,
+    pub fits: bool,
+    pub max_ctx_fit: Option<u64>,
+}
+
+/// Full report for `bgguf [info]`.
+@derive(std.Json, Eq, Show)
+pub struct InfoReport {
+    pub file: str,
+    pub version: u32,
+    pub strict: bool,
+    pub name: Option<str>,
+    pub architecture: Option<str>,
+    pub file_type: Option<u32>,
+    pub file_type_name: Option<str>,
+    pub tensor_count: u64,
+    pub kv_count: u64,
+    pub alignment: u64,
+    pub file_size: u64,
+    pub header_bytes: u64,
+    pub data_offset: u64,
+    pub bytes_read: u64,
+    pub weights_bytes: u64,
+    pub weights_gib: f64,
+    pub quant_breakdown: Vec<QuantBreakdown>,
+    pub arch: ArchParams,
+    pub vram: VramEstimate,
+}
+
+/// Single formatted KV entry for `bgguf kv`.
+@derive(std.Json, Eq, Show)
+pub struct KvItem {
+    pub key: str,
+    pub value_type: str,
+    pub value: str,
+    pub array_elem_type: Option<str>,
+    pub array_len: Option<u64>,
+}
+
+/// Report for `bgguf kv`.
+@derive(std.Json, Eq, Show)
+pub struct KvReport {
+    pub file: str,
+    pub kv_count: u64,
+    pub matched: u64,
+    pub shown: u64,
+    pub entries: Vec<KvItem>,
+}
+
+/// Single tensor descriptor for `bgguf tensors`.
+@derive(std.Json, Eq, Show)
+pub struct TensorItem {
+    pub name: str,
+    pub n_dims: u32,
+    pub dims: Vec<u64>,
+    pub elem_type: u32,
+    pub type_name: str,
+    pub offset: u64,
+    pub byte_len: u64,
+    pub mib: f64,
+}
+
+/// Report for `bgguf tensors`.
+@derive(std.Json, Eq, Show)
+pub struct TensorsReport {
+    pub file: str,
+    pub tensor_count: u64,
+    pub matched: u64,
+    pub shown: u64,
+    pub total_bytes: u64,
+    pub tensors: Vec<TensorItem>,
+}
+
+/// Human-readable status tag for `gguf.Status`.
+pub fn status_label(st: gguf.Status) -> str {
+    match st {
+        .Ok => "Ok",
+        .BadMagic => "BadMagic",
+        .BadVersion => "BadVersion",
+        .LimitExceeded => "LimitExceeded",
+        .BadType => "BadType",
+        .BadAlignment => "BadAlignment",
+        .BadTensor => "BadTensor",
+        .TruncatedFile => "TruncatedFile",
+        .NeedMoreBytes => "NeedMoreBytes",
+    }
+}
+
+priv fn status_detail(info: gguf.Info, file_size: u64) -> str {
+    match info.status {
+        .Ok => "ok",
+        .BadMagic => "file does not begin with GGUF magic",
+        .BadVersion => "unsupported GGUF version ${info.version} (expected 2 or 3)",
+        .LimitExceeded => "header count, length, or offset exceeded safety limit",
+        .BadType => "invalid metadata value type, duplicate key, or malformed reserved key (after ${info.kv_parsed} KV entries)",
+        .BadAlignment => "general.alignment is not a valid power of two",
+        .BadTensor => "malformed, misaligned, or duplicate tensor descriptor (at tensor ${info.tensors_checked})",
+        .TruncatedFile => "tensor payload extends past file size ($file_size bytes)",
+        .NeedMoreBytes => "unexpected end of file while reading GGUF header or tensor table",
+    }
+}
+
+/// Human-readable name for a `ggml_type` numeric tag (`0..=43`).
+pub fn ggml_type_name(ty: u32) -> str {
+    match ty {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        9 => "Q8_1",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        15 => "Q8_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        19 => "IQ1_S",
+        20 => "IQ4_NL",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        24 => "I8",
+        25 => "I16",
+        26 => "I32",
+        27 => "I64",
+        28 => "F64",
+        29 => "IQ1_M",
+        30 => "BF16",
+        34 => "TQ1_0",
+        35 => "TQ2_0",
+        39 => "MXFP4",
+        40 => "NVFP4",
+        41 => "Q1_0",
+        42 => "Q2_0",
+        43 => "F8_E4M3",
+        _ => "TYPE_$ty",
+    }
+}
+
+/// Human-readable name for `general.file_type` (`llama_ftype`).
+pub fn file_type_name(ft: u32) -> str {
+    match ft {
+        0 => "ALL_F32",
+        1 => "MOSTLY_F16",
+        2 => "MOSTLY_Q4_0",
+        3 => "MOSTLY_Q4_1",
+        7 => "MOSTLY_Q8_0",
+        8 => "MOSTLY_Q5_0",
+        9 => "MOSTLY_Q5_1",
+        10 => "MOSTLY_Q2_K",
+        11 => "MOSTLY_Q3_K_S",
+        12 => "MOSTLY_Q3_K_M",
+        13 => "MOSTLY_Q3_K_L",
+        14 => "MOSTLY_Q4_K_S",
+        15 => "MOSTLY_Q4_K_M",
+        16 => "MOSTLY_Q5_K_S",
+        17 => "MOSTLY_Q5_K_M",
+        18 => "MOSTLY_Q6_K",
+        19 => "MOSTLY_IQ2_XXS",
+        20 => "MOSTLY_IQ2_XS",
+        21 => "MOSTLY_Q2_K_S",
+        22 => "MOSTLY_IQ3_XS",
+        23 => "MOSTLY_IQ3_XXS",
+        24 => "MOSTLY_IQ1_S",
+        25 => "MOSTLY_IQ4_NL",
+        26 => "MOSTLY_IQ3_S",
+        27 => "MOSTLY_IQ3_M",
+        28 => "MOSTLY_IQ2_S",
+        29 => "MOSTLY_IQ2_M",
+        30 => "MOSTLY_IQ4_XS",
+        31 => "MOSTLY_IQ1_M",
+        32 => "MOSTLY_BF16",
+        36 => "MOSTLY_TQ1_0",
+        37 => "MOSTLY_TQ2_0",
+        38 => "MOSTLY_MXFP4_MOE",
+        _ => "FTYPE_$ft",
+    }
+}
+
+/// Human-readable name for `gguf.ValueType`.
+pub fn value_type_name(vt: gguf.ValueType) -> str {
+    match vt {
+        .Uint8 => "Uint8",
+        .Int8 => "Int8",
+        .Uint16 => "Uint16",
+        .Int16 => "Int16",
+        .Uint32 => "Uint32",
+        .Int32 => "Int32",
+        .Float32 => "Float32",
+        .Bool => "Bool",
+        .String => "String",
+        .Array => "Array",
+        .Uint64 => "Uint64",
+        .Int64 => "Int64",
+        .Float64 => "Float64",
+    }
+}
+
+/// Maps `path` read-only via `bfile.open_ro_map` and validates only the bounded leading
+/// prefix needed to parse the GGUF header, KV metadata, and tensor table (starting at
+/// `initial_bytes`, doubling up to `max_bytes`). Zero heap copies on host filesystems.
+pub fn open_gguf_mapped_with_bounds(
+    path: str,
+    strict: bool,
+    initial_bytes: u64,
+    max_bytes: u64,
+) -> (std.ReadMap, u64, u64, gguf.Info) needs { std.sys.Fs } fails { Error } {
+    let rmap = bfile.open_ro_map(path) catch { e => fail .Io { msg: bcore.format_io_error(e) } }
+    errdefer bcore.close_read_map_quiet(move rmap)
+
+    let file_size = rmap.view_of().len()
+    if file_size == 0 {
+        fail .InvalidGguf { status: "NeedMoreBytes", detail: "file is empty (0 bytes)" }
+    }
+
+    let full_len = file_size
+    let cap_max = if full_len < max_bytes { full_len } else { max_bytes }
+    let target = if cap_max < initial_bytes { cap_max } else { initial_bytes }
+    if target == 0 {
+        target = cap_max
+    }
+
+    loop {
+        let prefix = rmap.view_of()[0..target]
+        let info = if strict {
+            gguf.inspect_strict(prefix, file_size)
+        } else {
+            gguf.inspect(prefix, file_size)
+        }
+        if info.is_ok() {
+            return (move rmap, file_size, target, info)
+        }
+        if info.status == .NeedMoreBytes {
+            if target >= cap_max {
+                if file_size > max_bytes {
+                    fail .PrefixTooLarge { limit_bytes: max_bytes }
+                }
+                fail .InvalidGguf {
+                    status: status_label(info.status),
+                    detail: status_detail(info, file_size),
+                }
+            }
+            let doubled = if target > cap_max / 2 { cap_max } else { target * 2 }
+            target = if doubled <= target { cap_max } else { doubled }
+            continue
+        }
+        fail .InvalidGguf {
+            status: status_label(info.status),
+            detail: status_detail(info, file_size),
+        }
+    }
+}
+
+/// Maps `path` read-only via `std.sys.Fs.mmap_ro_fd` and validates only the bounded leading
+/// prefix needed to parse the GGUF header, KV metadata, and tensor table (4 MiB initial, 64 MiB max).
+pub fn open_gguf_mapped(path: str, strict: bool) -> (std.ReadMap, u64, u64, gguf.Info) needs { std.sys.Fs } fails { Error } {
+    open_gguf_mapped_with_bounds(path, strict, INITIAL_PREFIX_BYTES, MAX_PREFIX_BYTES)?
+}
+
+/// Reads an unsigned integer from a `gguf.KvEntry` regardless of width (u8/u16/u32/u64 or non-negative signed).
+priv fn kv_entry_as_u64(buf: [u8], entry: gguf.KvEntry) -> Option<u64> {
+    match entry.value_type {
+        .Uint64 | .Int64 => entry.as_u64(buf),
+        .Uint32 | .Int32 => entry.as_u32(buf).map { move v => v.to_u64() },
+        .Uint16 | .Int16 => entry.as_u16(buf).map { move v => v.to_u64() },
+        .Uint8 | .Int8 => entry.as_u8(buf).map { move v => v.to_u64() },
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+/// Extracts architecture hyperparameters in a single `gguf.KvIter` pass over `info`.
+pub fn extract_arch_params_from_info(buf: [u8], info: gguf.Info, arch_opt: Option<str>) -> ArchParams {
+    let .Some(arch) = arch_opt else {
+        return ArchParams {
+            block_count: .None,
+            context_length: .None,
+            embedding_length: .None,
+            head_count: .None,
+            head_count_kv: .None,
+            key_length: .None,
+            value_length: .None,
+        }
+    }
+    let arch_bytes: [u8] = arch
+    let arch_len = arch_bytes.len()
+    let block_count: Option<u64> = .None
+    let context_length: Option<u64> = .None
+    let embedding_length: Option<u64> = .None
+    let head_count: Option<u64> = .None
+    let head_count_kv: Option<u64> = .None
+    let key_length: Option<u64> = .None
+    let value_length: Option<u64> = .None
+    let found: u64 = 0
+
+    let it = gguf.KvIter.new(info)
+    while it.next(buf) is .Some(entry) {
+        let .Some(kb) = entry.key.slice(buf) else { continue }
+        if kb.len() <= arch_len + 1 || kb[arch_len] != '.' { continue }
+        if !bytes_eq(kb[0..arch_len], arch_bytes) { continue }
+        let suffix = kb[arch_len + 1..kb.len()]
+        if block_count is .None && bytes_eq(suffix, "block_count") {
+            block_count = kv_entry_as_u64(buf, entry)
+            if block_count.is_some() { found += 1 }
+        } else if context_length is .None && bytes_eq(suffix, "context_length") {
+            context_length = kv_entry_as_u64(buf, entry)
+            if context_length.is_some() { found += 1 }
+        } else if embedding_length is .None && bytes_eq(suffix, "embedding_length") {
+            embedding_length = kv_entry_as_u64(buf, entry)
+            if embedding_length.is_some() { found += 1 }
+        } else if head_count is .None && bytes_eq(suffix, "attention.head_count") {
+            head_count = kv_entry_as_u64(buf, entry)
+            if head_count.is_some() { found += 1 }
+        } else if head_count_kv is .None && bytes_eq(suffix, "attention.head_count_kv") {
+            head_count_kv = kv_entry_as_u64(buf, entry)
+            if head_count_kv.is_some() { found += 1 }
+        } else if key_length is .None && bytes_eq(suffix, "attention.key_length") {
+            key_length = kv_entry_as_u64(buf, entry)
+            if key_length.is_some() { found += 1 }
+        } else if value_length is .None && bytes_eq(suffix, "attention.value_length") {
+            value_length = kv_entry_as_u64(buf, entry)
+            if value_length.is_some() { found += 1 }
+        }
+        if found == 7 { break }
+    }
+
+    ArchParams {
+        block_count,
+        context_length,
+        embedding_length,
+        head_count,
+        head_count_kv,
+        key_length,
+        value_length,
+    }
+}
+
+/// Extracts architecture hyperparameters using `<arch>.*` KV metadata keys in a single pass.
+pub fn extract_arch_params(buf: [u8], arch_opt: Option<str>) -> ArchParams {
+    let info = gguf.inspect(buf, 0)
+    if !info.is_ok() {
+        return ArchParams {
+            block_count: .None,
+            context_length: .None,
+            embedding_length: .None,
+            head_count: .None,
+            head_count_kv: .None,
+            key_length: .None,
+            value_length: .None,
+        }
+    }
+    extract_arch_params_from_info(buf, info, arch_opt)
+}
+
+/// Computes exact KV-cache memory, total VRAM footprint, headroom, fit verdict, and max context fit.
+pub fn compute_vram_estimate(
+    weights_bytes: u64,
+    arch: ArchParams,
+    vram_gib: f64,
+    ctx_tokens: u64,
+    kv_bits: u64,
+) -> VramEstimate {
+    let weights_gib = weights_bytes.to_f64() / GIB_BYTES
+    let overhead_gib = DEFAULT_OVERHEAD_GIB
+
+    // Derive effective KV geometry (MHA falls back to head_count; key/value dim falls back to embd / head_count).
+    let eff_kv_heads: Option<u64> = match arch.head_count_kv {
+        .Some(v) => .Some(v),
+        .None => arch.head_count,
+    }
+    let derived_head_dim: Option<u64> = match (arch.embedding_length, arch.head_count) {
+        (.Some(embd), .Some(hc)) if hc > 0 && embd >= hc => .Some(embd / hc),
+        _ => .None,
+    }
+    let eff_key_len: Option<u64> = match arch.key_length {
+        .Some(v) => .Some(v),
+        .None => derived_head_dim,
+    }
+    let eff_val_len: Option<u64> = match arch.value_length {
+        .Some(v) => .Some(v),
+        .None => eff_key_len,
+    }
+
+    let kv_bpt_f: f64 = match (arch.block_count, eff_kv_heads, eff_key_len, eff_val_len) {
+        (.Some(layers), .Some(kv_heads), .Some(k_dim), .Some(v_dim))
+            if layers > 0 && kv_heads > 0 && (k_dim > 0 || v_dim > 0) =>
+        {
+            let elems_per_tok = layers.to_f64() * kv_heads.to_f64() * (k_dim.to_f64() + v_dim.to_f64())
+            elems_per_tok * (kv_bits.to_f64() / 8.0)
+        },
+        _ => 0.0,
+    }
+
+    let kv_cache_available = kv_bpt_f > 0.0
+    let kv_bytes_per_token: u64 = if kv_cache_available { kv_bpt_f.round().to_u64() } else { 0 }
+    let kv_cache_gib: f64 = if kv_cache_available {
+        (kv_bpt_f * ctx_tokens.to_f64()) / GIB_BYTES
+    } else {
+        0.0
+    }
+    let total_vram_gib = weights_gib + kv_cache_gib + overhead_gib
+    let headroom_gib = vram_gib - total_vram_gib
+    let fits = total_vram_gib <= vram_gib
+
+    let max_ctx_fit: Option<u64> = if !kv_cache_available {
+        .None
+    } else {
+        let avail_for_kv = vram_gib - weights_gib - overhead_gib
+        if avail_for_kv <= 0.0 {
+            .Some(0)
+        } else {
+            let max_tok_f = (avail_for_kv * GIB_BYTES) / kv_bpt_f
+            if !max_tok_f.is_finite() || max_tok_f > MAX_CTX_CLAMP {
+                .Some(MAX_CTX_CLAMP.to_u64())
+            } else {
+                .Some(max_tok_f.floor().to_u64())
+            }
+        }
+    }
+
+    VramEstimate {
+        vram_gib,
+        ctx_tokens,
+        kv_bits,
+        overhead_gib,
+        weights_gib,
+        kv_cache_available,
+        kv_bytes_per_token,
+        kv_cache_gib,
+        total_vram_gib,
+        headroom_gib,
+        fits,
+        max_ctx_fit,
+    }
+}
+
+priv fn cmp_quant_desc(a: QuantBreakdown, b: QuantBreakdown) -> Ordering {
+    if a.bytes > b.bytes { return .Less }
+    if a.bytes < b.bytes { return .Greater }
+    if a.type_id < b.type_id { .Less } else if a.type_id > b.type_id { .Greater } else { .Equal }
+}
+
+/// Analyzes an already-validated GGUF header buffer into a structured `InfoReport`.
+pub fn analyze_info(
+    file: str,
+    buf: [u8],
+    file_size: u64,
+    bytes_read: u64,
+    info: gguf.Info,
+    strict: bool,
+    vram_gib: f64,
+    ctx_tokens: u64,
+    kv_bits: u64,
+) -> InfoReport {
+    let name: Option<str> = match info.name {
+        .Some(sp) => sp.to_str(buf),
+        .None => .None,
+    }
+    let architecture: Option<str> = match info.arch {
+        .Some(sp) => sp.to_str(buf),
+        .None => .None,
+    }
+    let ft_name: Option<str> = match info.file_type {
+        .Some(ft) => .Some(file_type_name(ft)),
+        .None => .None,
+    }
+
+    // Aggregate tensor counts and byte sizes per ggml_type via TensorIter.
+    let counts: [u64; 64] = [0u64; 64]
+    let bytes_per_type: [u64; 64] = [0u64; 64]
+    let extra_types: Vec<u32> = []
+    let extra_counts: Vec<u64> = []
+    let extra_bytes: Vec<u64> = []
+    let weights_bytes: u64 = 0
+    let it = gguf.TensorIter.new(info)
+    while it.next(buf) is .Some(t) {
+        weights_bytes = std.u64.saturating_add(weights_bytes, t.byte_len)
+        let idx = t.elem_type.to_u64()
+        if idx < 64 {
+            counts[idx] += 1
+            bytes_per_type[idx] = std.u64.saturating_add(bytes_per_type[idx], t.byte_len)
+        } else {
+            let pos = for k in 0..extra_types.len() {
+                if extra_types[k] == t.elem_type { break k }
+            } else { extra_types.len() }
+            if pos < extra_types.len() {
+                extra_counts[pos] += 1
+                extra_bytes[pos] = std.u64.saturating_add(extra_bytes[pos], t.byte_len)
+            } else {
+                extra_types.push(t.elem_type)
+                extra_counts.push(1)
+                extra_bytes.push(t.byte_len)
+            }
+        }
+    }
+
+    let quant_breakdown: Vec<QuantBreakdown> = []
+    for i in 0u64..64u64 {
+        if counts[i] > 0 {
+            let tid = i.to_u32()
+            quant_breakdown.push(QuantBreakdown {
+                type_id: tid,
+                type_name: ggml_type_name(tid),
+                tensor_count: counts[i],
+                bytes: bytes_per_type[i],
+                mib: bytes_per_type[i].to_f64() / MIB_BYTES,
+            })
+        }
+    }
+    for k in 0..extra_types.len() {
+        let tid = extra_types[k]
+        quant_breakdown.push(QuantBreakdown {
+            type_id: tid,
+            type_name: ggml_type_name(tid),
+            tensor_count: extra_counts[k],
+            bytes: extra_bytes[k],
+            mib: extra_bytes[k].to_f64() / MIB_BYTES,
+        })
+    }
+    std.slice.sort_by(mut quant_breakdown.view_of_mut(), { a, b => cmp_quant_desc(a, b) })
+
+    let arch = extract_arch_params_from_info(buf, info, architecture)
+    let vram = compute_vram_estimate(weights_bytes, arch, vram_gib, ctx_tokens, kv_bits)
+
+    InfoReport {
+        file: file.clone(),
+        version: info.version,
+        strict,
+        name: move name,
+        architecture: move architecture,
+        file_type: info.file_type,
+        file_type_name: move ft_name,
+        tensor_count: info.tensor_count,
+        kv_count: info.kv_count,
+        alignment: info.alignment,
+        file_size,
+        header_bytes: info.header_end,
+        data_offset: info.data_offset,
+        bytes_read,
+        weights_bytes,
+        weights_gib: weights_bytes.to_f64() / GIB_BYTES,
+        quant_breakdown: move quant_breakdown,
+        arch,
+        vram,
+    }
+}
+
+priv fn sanitize_inline(s: str) -> str {
+    let clean = s.replace("\r", "\\r")
+    clean.replace("\n", "\\n")
+}
+
+priv fn format_kv_string(buf: [u8], sp: gguf.Span, max_preview: u64, escape_newlines: bool) -> str {
+    let .Some(raw) = sp.slice(buf) else { return "<out-of-bounds>" }
+    let raw_len = raw.len()
+    // Slice raw bytes BEFORE UTF-8 lossy decode and newline escaping so huge string KVs
+    // never allocate megabytes; +4 preserves any multi-byte UTF-8 sequence across max_preview.
+    let cap = if raw_len > max_preview + 4 { max_preview + 4 } else { raw_len }
+    let decoded = std.text.from_utf8_lossy(raw[0..cap])
+    let text = if escape_newlines { sanitize_inline(decoded) } else { move decoded }
+    if raw_len <= max_preview && text.len() <= max_preview {
+        return text
+    }
+    let cut = text.floor_char_boundary(max_preview)
+    let prefix = text[0..cut].clone()
+    "$prefix... ($raw_len bytes)"
+}
+
+priv fn format_kv_value(
+    buf: [u8],
+    entry: gguf.KvEntry,
+    max_str_len: u64,
+    escape_newlines: bool,
+) -> (str, Option<str>, Option<u64>) {
+    match entry.value_type {
+        .Uint8 => match entry.as_u8(buf) {
+            .Some(v) => (std.text.show<u8>(v), .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .Int8 => match entry.as_i8(buf) {
+            .Some(v) => (std.text.show<i8>(v), .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .Uint16 => match entry.as_u16(buf) {
+            .Some(v) => (std.text.show<u16>(v), .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .Int16 => match entry.as_i16(buf) {
+            .Some(v) => (std.text.show<i16>(v), .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .Uint32 => match entry.as_u32(buf) {
+            .Some(v) => (std.text.show<u32>(v), .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .Int32 => match entry.as_i32(buf) {
+            .Some(v) => (std.text.show<i32>(v), .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .Uint64 => match entry.as_u64(buf) {
+            .Some(v) => (std.text.show<u64>(v), .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .Int64 => match entry.as_i64(buf) {
+            .Some(v) => (std.text.show<i64>(v), .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .Float32 => match entry.as_f32(buf) {
+            .Some(v) => (std.text.show<f32>(v), .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .Float64 => match entry.as_f64(buf) {
+            .Some(v) => (std.text.show<f64>(v), .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .Bool => match entry.as_bool(buf) {
+            .Some(v) => (if v { "true" } else { "false" }, .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .String => match entry.as_str_span(buf) {
+            .Some(sp) => (format_kv_string(buf, sp, max_str_len, escape_newlines), .None, .None),
+            .None => ("<invalid>", .None, .None),
+        },
+        .Array => match entry.as_array_info(buf) {
+            .Some(ai) => {
+                let et = value_type_name(ai.elem_type)
+                let summary = "[$et; ${ai.count}]"
+                (summary, .Some(et), .Some(ai.count))
+            },
+            .None => ("<invalid-array>", .None, .None),
+        },
+    }
+}
+
+/// Collects KV metadata entries matching an optional key prefix, bounded by optional `max_n`.
+pub fn collect_kvs(
+    file: str,
+    buf: [u8],
+    info: gguf.Info,
+    filter_prefix: Option<str>,
+    max_n: Option<u64>,
+    for_json: bool,
+) -> KvReport {
+    let entries: Vec<KvItem> = []
+    let matched: u64 = 0
+    let max_str = if for_json { MAX_KV_PREVIEW_JSON } else { MAX_KV_PREVIEW_TEXT }
+    let it = gguf.KvIter.new(info)
+    while it.next(buf) is .Some(entry) {
+        let key_str = match entry.key.slice(buf) {
+            .Some(kb) => std.text.from_utf8_lossy(kb),
+            .None => continue,
+        }
+        if filter_prefix is .Some(pfx) {
+            if !key_str.starts_with(pfx) {
+                continue
+            }
+        }
+        matched += 1
+        let take = match max_n {
+            .Some(lim) => entries.len() < lim,
+            .None => true,
+        }
+        if take {
+            let (val_str, arr_et, arr_len) = format_kv_value(buf, entry, max_str, !for_json)
+            entries.push(KvItem {
+                key: move key_str,
+                value_type: value_type_name(entry.value_type),
+                value: move val_str,
+                array_elem_type: move arr_et,
+                array_len: arr_len,
+            })
+        }
+    }
+    let shown = entries.len()
+    KvReport {
+        file: file.clone(),
+        kv_count: info.kv_count,
+        matched,
+        shown,
+        entries: move entries,
+    }
+}
+
+priv fn cmp_tensor_size_desc(a: TensorItem, b: TensorItem) -> Ordering {
+    if a.byte_len > b.byte_len { return .Less }
+    if a.byte_len < b.byte_len { return .Greater }
+    std.text.cmp(a.name, b.name)
+}
+
+/// Collects tensors matching an optional substring filter, optionally keeping the top-N largest.
+pub fn collect_tensors(
+    file: str,
+    buf: [u8],
+    info: gguf.Info,
+    filter_substr: Option<str>,
+    top_n: Option<u64>,
+) -> TensorsReport {
+    let items: Vec<TensorItem> = []
+    let total_bytes: u64 = 0
+    let it = gguf.TensorIter.new(info)
+    while it.next(buf) is .Some(t) {
+        let name_str = match t.name.slice(buf) {
+            .Some(nb) => std.text.from_utf8_lossy(nb),
+            .None => continue,
+        }
+        if filter_substr is .Some(sub) {
+            if !name_str.contains(sub) {
+                continue
+            }
+        }
+        let dims: Vec<u64> = Vec.with_capacity(t.n_dims.to_u64())
+        for d in 0..t.n_dims.to_u64() {
+            dims.push(t.dims[d])
+        }
+        total_bytes = std.u64.saturating_add(total_bytes, t.byte_len)
+        items.push(TensorItem {
+            name: move name_str,
+            n_dims: t.n_dims,
+            dims: move dims,
+            elem_type: t.elem_type,
+            type_name: ggml_type_name(t.elem_type),
+            offset: t.offset,
+            byte_len: t.byte_len,
+            mib: t.byte_len.to_f64() / MIB_BYTES,
+        })
+    }
+
+    let matched = items.len()
+    if top_n is .Some(n) {
+        std.slice.sort_by(mut items.view_of_mut(), { a, b => cmp_tensor_size_desc(a, b) })
+        if items.len() > n {
+            let trimmed: Vec<TensorItem> = Vec.with_capacity(n)
+            for i in 0..n {
+                trimmed.push(TensorItem {
+                    name: items[i].name.clone(),
+                    n_dims: items[i].n_dims,
+                    dims: items[i].dims.clone(),
+                    elem_type: items[i].elem_type,
+                    type_name: items[i].type_name.clone(),
+                    offset: items[i].offset,
+                    byte_len: items[i].byte_len,
+                    mib: items[i].mib,
+                })
+            }
+            items = move trimmed
+        }
+    }
+
+    let shown = items.len()
+    TensorsReport {
+        file: file.clone(),
+        tensor_count: info.tensor_count,
+        matched,
+        shown,
+        total_bytes,
+        tensors: move items,
+    }
+}
+
+/// Formats a finite `f64` with exactly two decimal places (overflow-safe for huge magnitudes).
+pub fn fmt_fixed2(x: f64) -> str {
+    bcore.fmt_fixed2(x)
+}
+
+/// Formats a byte count cleanly with human-readable units.
+pub fn fmt_bytes_human(n: u64) -> str {
+    bcore.fmt_bytes_human(n)
+}

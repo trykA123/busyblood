@@ -1,0 +1,274 @@
+/// CLI entry point for `benv`: zero-leak `.env` and TOML configuration auditor.
+namespace benv
+
+priv const MAX_FILE_BYTES: u64 = 67_108_864
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Check,
+    Diff,
+    Layers,
+    Help,
+}
+
+priv struct CliConfig {
+    priv mode: Mode,
+    priv files: Vec<str>,
+    priv as_json: bool,
+}
+
+priv struct ReadFail {
+    priv msg: str,
+}
+
+priv fn help_text() -> str {
+    "benv - zero-leak .env and TOML configuration auditor\n\nUSAGE:\n  benv check <FILE...> [--json]\n  benv diff <TARGET> <TEMPLATE> [--json]\n  benv layers <FILE...> [--json]\n\nOPTIONS:\n  --json[=true|false]  Emit structured JSON metadata output\n  --                   Terminate option parsing\n  -h, --help           Show this help message\n\nSECURITY:\n  benv never prints raw values, hostnames, usernames, emails, or secret substrings.\n"
+}
+
+priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
+    if args.is_empty() {
+        fail bcore.FlagError { msg: "missing subcommand (expected check, diff, or layers)" }
+    }
+    let cur = bcore.ArgCursor.new(args)
+    let mode_set = false
+    let mode: Mode = .Check
+    let files: Vec<str> = []
+    let as_json = false
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    if inline.is_some() {
+                        fail bcore.FlagError { msg: "--help does not accept a value" }
+                    }
+                    return CliConfig { mode: .Help, files: [], as_json: false }
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline) catch {
+                        _ => fail bcore.FlagError { msg: "invalid --json value (expected true or false)" },
+                    }
+                } else {
+                    fail bcore.FlagError { msg: "unknown option (use --help)" }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !mode_set {
+                    if !after_dd && value == "help" {
+                        return CliConfig { mode: .Help, files: [], as_json: false }
+                    }
+                    if value == "check" {
+                        mode = .Check
+                        mode_set = true
+                        continue
+                    }
+                    if value == "diff" {
+                        mode = .Diff
+                        mode_set = true
+                        continue
+                    }
+                    if value == "layers" {
+                        mode = .Layers
+                        mode_set = true
+                        continue
+                    }
+                    fail bcore.FlagError { msg: "unknown subcommand (expected check, diff, or layers)" }
+                }
+                files.push(move value)
+            },
+        }
+    }
+
+    if !mode_set {
+        fail bcore.FlagError { msg: "missing subcommand (expected check, diff, or layers)" }
+    }
+
+    match mode {
+        .Check => {
+            if files.is_empty() {
+                fail bcore.FlagError { msg: "benv check requires at least one <FILE>" }
+            }
+        },
+        .Diff => {
+            if files.len() != 2 {
+                fail bcore.FlagError { msg: "benv diff requires exactly <TARGET> <TEMPLATE>" }
+            }
+        },
+        .Layers => {
+            if files.is_empty() {
+                fail bcore.FlagError { msg: "benv layers requires at least one <FILE>" }
+            }
+        },
+        .Help => (),
+    }
+
+    CliConfig { mode, files: move files, as_json }
+}
+
+priv fn write_stdout_bytes(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    if bstdio.write_stdout_bytes("benv", bytes) != 0u8 { 2u8 } else { 0u8 }
+}
+
+priv fn read_config_file(path: str, input_index: u64) -> str needs { std.sys.Fs } fails { ReadFail } {
+    let label = "input #${input_index}"
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => fail ReadFail { msg: "$label: ${bcore.format_io_kind(e.kind)}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => fail ReadFail { msg: "$label: ${bcore.format_io_kind(e.kind)}" },
+    }
+    if st.kind == .Dir {
+        fail ReadFail { msg: "$label: is a directory" }
+    }
+    if st.len > MAX_FILE_BYTES {
+        fail ReadFail { msg: "$label: file exceeds 64 MiB limit" }
+    }
+    let out = bfile.read_fd_bounded(fd, label, MAX_FILE_BYTES) catch {
+        bcore.StreamLimitError { .. } => fail ReadFail { msg: "$label: file exceeds 64 MiB limit" },
+        e => fail ReadFail { msg: "$label: ${bcore.format_io_kind(e.kind)}" },
+    }
+    // Validate UTF-8 strictly without echoing any bytes or raw paths on failure.
+    std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => fail ReadFail { msg: "$label: file is not valid UTF-8" },
+    }
+}
+
+priv fn safe_display_path(path: str, input_index: u64) -> str {
+    if path.contains("://") || path.contains("?") || path.contains("@") || path.contains("=") {
+        return "input #${input_index}"
+    }
+    path.clone()
+}
+
+/// Runs the `benv` CLI with explicit arguments (testable under virtual `Fs`/`Stdio` layers).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = try {
+        parse_args(args)?
+    } catch {
+        e => return bstdio.fail_usage("benv", e.msg),
+    }
+
+    if cfg.mode is .Help {
+        let b: [u8] = help_text()
+        return write_stdout_bytes(b)
+    }
+
+    match cfg.mode {
+        .Check => {
+            let audits: Vec<FileAudit> = []
+            let all_ok = true
+            for i in 0..cfg.files.len() {
+                let p = cfg.files[i]
+                let ord = i + 1
+                let text = read_config_file(p, ord) catch {
+                    ReadFail { msg } => {
+                        std.sys.Stdio.eprintln("benv: $msg")
+                        return 2u8
+                    },
+                }
+                let disp = safe_display_path(p, ord)
+                let audit = audit_text_with_display(p, disp, text)
+                if !audit.ok {
+                    all_ok = false
+                }
+                audits.push(move audit)
+            }
+            let out = if cfg.as_json {
+                format_check_json(audits.view_of())
+            } else {
+                format_check_text(audits.view_of())
+            }
+            let wrc = write_stdout_bytes(out.view_of())
+            if wrc != 0u8 {
+                return wrc
+            }
+            if all_ok { 0u8 } else { 1u8 }
+        },
+        .Diff => {
+            let target_path = cfg.files[0]
+            let template_path = cfg.files[1]
+            let target_text = read_config_file(target_path, 1) catch {
+                ReadFail { msg } => {
+                    std.sys.Stdio.eprintln("benv: $msg")
+                    return 2u8
+                },
+            }
+            let template_text = read_config_file(template_path, 2) catch {
+                ReadFail { msg } => {
+                    std.sys.Stdio.eprintln("benv: $msg")
+                    return 2u8
+                },
+            }
+            let rep = try {
+                diff_texts(
+                    InputFile { path: safe_display_path(target_path, 1), is_toml: is_toml_path(target_path), text: move target_text },
+                    InputFile { path: safe_display_path(template_path, 2), is_toml: is_toml_path(template_path), text: move template_text },
+                )?
+            } catch {
+                AuditParseFail { errors } => {
+                    if cfg.as_json {
+                        let jb = format_parse_errors_json(errors.view_of())
+                        let _ = write_stdout_bytes(jb.view_of())
+                    } else {
+                        for i in 0..errors.len() {
+                            std.sys.Stdio.eprintln(format_parse_error_line(errors[i]))
+                        }
+                    }
+                    return 2u8
+                },
+            }
+            let out = if cfg.as_json {
+                format_diff_json(rep)
+            } else {
+                format_diff_text(rep)
+            }
+            let wrc = write_stdout_bytes(out.view_of())
+            if wrc != 0u8 {
+                return wrc
+            }
+            if rep.in_sync { 0u8 } else { 1u8 }
+        },
+        .Layers => {
+            let inputs: Vec<InputFile> = []
+            for i in 0..cfg.files.len() {
+                let p = cfg.files[i]
+                let ord = i + 1
+                let text = read_config_file(p, ord) catch {
+                    ReadFail { msg } => {
+                        std.sys.Stdio.eprintln("benv: $msg")
+                        return 2u8
+                    },
+                }
+                inputs.push(InputFile { path: safe_display_path(p, ord), is_toml: is_toml_path(p), text: move text })
+            }
+            let rep = try {
+                layers_texts(inputs.view_of())?
+            } catch {
+                AuditParseFail { errors } => {
+                    if cfg.as_json {
+                        let jb = format_parse_errors_json(errors.view_of())
+                        let _ = write_stdout_bytes(jb.view_of())
+                    } else {
+                        for i in 0..errors.len() {
+                            std.sys.Stdio.eprintln(format_parse_error_line(errors[i]))
+                        }
+                    }
+                    return 2u8
+                },
+            }
+            let out = if cfg.as_json {
+                format_layers_json(rep)
+            } else {
+                format_layers_text(rep)
+            }
+            write_stdout_bytes(out.view_of())
+        },
+        .Help => 0u8,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        run_cli(std.os.args())
+    }
+}

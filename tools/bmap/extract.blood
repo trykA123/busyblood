@@ -1,0 +1,1726 @@
+/// Line-oriented multi-language structural symbol extractor and output formatters for `bmap`.
+namespace bmap
+
+/// Maximum file size scanned by `bmap` (2 MiB).
+pub const MAX_FILE_BYTES: u64 = 2_097_152
+
+/// Maximum character/byte length of a cleaned single-line signature.
+pub const MAX_SIG_LEN: u64 = 140
+
+/// One extracted declaration symbol with 1-based line number and cleaned signature.
+@derive(std.Json, Eq, Show)
+pub struct Symbol {
+    pub line: u64
+    pub kind: str
+    @std.Json(rename: "pub")
+    pub is_pub: bool
+    pub sig: str
+}
+
+/// Extracted outline of one source file.
+@derive(std.Json, Eq, Show)
+pub struct FileMap {
+    pub path: str
+    pub lang: str
+    pub lines: u64
+    pub symbols: Vec<Symbol>
+}
+
+/// Aggregate file/line/symbol totals.
+@derive(std.Json, Eq, Show, Copy)
+pub struct Totals {
+    pub files: u64
+    pub symbols: u64
+    pub lines: u64
+}
+
+/// Per-language file/line/symbol breakdown (emitted with `--stats`).
+@derive(std.Json, Eq, Show)
+pub struct LangStat {
+    pub lang: str
+    pub files: u64
+    pub lines: u64
+    pub symbols: u64
+}
+
+/// Checks whether `data` looks binary (contains a NUL byte in its first 8 KiB).
+pub fn is_binary(data: [u8]) -> bool {
+    let limit: u64 = if data.len() > 8192 { 8192 } else { data.len() }
+    std.bytes.find_byte(data, 0, limit, 0u8) < limit
+}
+
+/// Counts leading indentation in columns (spaces = 1, tabs = 4) and returns the first non-ws offset.
+priv fn leading_indent_and_start(line: str) -> (u64, u64) {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let cols: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if c == ' ' { cols += 1 }
+        else if c == '\t' { cols += 4 }
+        else if c == '\r' { () }
+        else { break }
+        i += 1
+    }
+    (cols, i)
+}
+
+/// Returns true if `c` is an ASCII space, horizontal tab, or carriage return.
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r'
+}
+
+/// Returns true if `c` can start an ASCII identifier.
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+/// Returns true if `c` can continue an ASCII identifier.
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+/// Returns true if `c` can continue a shell function name.
+priv fn is_sh_ident_cont(c: u8) -> bool {
+    is_ident_cont(c) || c == '-'
+}
+
+/// Reads the next identifier word starting at `start` (skipping leading whitespace) without allocating.
+/// Returns `(word_view, next_pos)` or `("", pos)` if no identifier starts there.
+priv fn next_ident(s: str, start: u64) -> (view str, u64) {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = start
+    while i < n && is_ws(b[i]) { i += 1 }
+    if i >= n || !is_ident_start(b[i]) { return (s[0..0], i) }
+    let j: u64 = i + 1
+    while j < n && is_ident_cont(b[j]) { j += 1 }
+    (s[i..j], j)
+}
+
+/// Reads the identifier word immediately ending before `end_pos` without allocating.
+priv fn prev_word(s: str, end_pos: u64) -> view str {
+    let b: [u8] = s
+    let j: u64 = end_pos
+    while j > 0 && is_ws(b[j - 1]) { j -= 1 }
+    let i: u64 = j
+    while i > 0 && is_ident_cont(b[i - 1]) { i -= 1 }
+    s[i..j]
+}
+
+/// Whether `w` introduces a braced clause before a Blood function body.
+priv fn is_blood_clause_word(w: str) -> bool {
+    w == "needs" || w == "fails" || w == "from" || w == "requires" || w == "ensures"
+}
+
+/// Collapses internal whitespace runs and caps `s` to `MAX_SIG_LEN` bytes on a UTF-8 boundary.
+pub fn cap_signature(s: str, preserve_prefix: str) -> str {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let cap: u64 = if n > MAX_SIG_LEN { MAX_SIG_LEN + 4 } else { n + preserve_prefix.len() + 4 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    if preserve_prefix.len() > 0 {
+        out.push_str(preserve_prefix)
+    }
+    let prefix_len: u64 = preserve_prefix.len()
+    let i: u64 = 0
+    while i < n && is_ws(b[i]) { i += 1 }
+    let prev_space: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if is_ws(c) {
+            prev_space = true
+        } else {
+            if prev_space && out.len() > prefix_len {
+                out.push_byte(' ')
+            }
+            prev_space = false
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    let full: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.trim() }
+    if full.len() <= MAX_SIG_LEN { return full }
+    let cut: u64 = std.text.floor_char_boundary(full, MAX_SIG_LEN - 3)
+    let res: str = std.text.trim_end_view(full[0..cut]).to_owned()
+    res.push("...")
+    res
+}
+
+/// Trims a brace-language declaration line before its top-level body `{` without allocating.
+/// Tracks string literals, parentheses, brackets, and Blood `needs/fails/from` clauses.
+priv fn trim_before_body_brace(s: str, is_blood: bool) -> view str {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let in_quote: u8 = 0
+    let escaped: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if in_quote != 0 {
+            if escaped {
+                escaped = false
+            } else if c == '\\' && in_quote != '`' {
+                escaped = true
+            } else if c == in_quote {
+                in_quote = 0
+            }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            in_quote = c
+            i += 1
+            continue
+        }
+        if c == '(' { paren += 1; i += 1; continue }
+        if c == ')' && paren > 0 { paren -= 1; i += 1; continue }
+        if c == '[' { bracket += 1; i += 1; continue }
+        if c == ']' && bracket > 0 { bracket -= 1; i += 1; continue }
+        if c == '{' && paren == 0 && bracket == 0 {
+            if is_blood {
+                let w: view str = prev_word(s, i)
+                if is_blood_clause_word(w) {
+                    let depth: u64 = 1
+                    i += 1
+                    while i < n && depth > 0 {
+                        let ch: u8 = b[i]
+                        if ch == '{' { depth += 1 }
+                        else if ch == '}' { depth -= 1 }
+                        i += 1
+                    }
+                    continue
+                }
+            }
+            return std.text.trim_view(s[0..i])
+        }
+        i += 1
+    }
+    std.text.trim_view(s)
+}
+
+/// Trims a Python declaration line before its top-level `:` body delimiter without allocating.
+priv fn trim_python_header(s: str) -> view str {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let brace: u64 = 0
+    let in_quote: u8 = 0
+    let escaped: bool = false
+    for i in 0..n {
+        let c: u8 = b[i]
+        if in_quote != 0 {
+            if escaped { escaped = false }
+            else if c == '\\' { escaped = true }
+            else if c == in_quote { in_quote = 0 }
+            continue
+        }
+        if c == '"' || c == '\'' { in_quote = c; continue }
+        if c == '(' { paren += 1; continue }
+        if c == ')' && paren > 0 { paren -= 1; continue }
+        if c == '[' { bracket += 1; continue }
+        if c == ']' && bracket > 0 { bracket -= 1; continue }
+        if c == '{' { brace += 1; continue }
+        if c == '}' && brace > 0 { brace -= 1; continue }
+        if c == ':' && paren == 0 && bracket == 0 && brace == 0 {
+            return std.text.trim_view(s[0..i])
+        }
+    }
+    std.text.trim_view(s)
+}
+
+/// Strips trailing `;` from a trimmed signature view without allocating.
+priv fn strip_trailing_semi(s: str) -> view str {
+    let t: view str = std.text.trim_view(s)
+    let tb: [u8] = t
+    if tb.len() > 0 && tb[tb.len() - 1] == ';' {
+        return std.text.trim_view(t[0..tb.len() - 1])
+    }
+    t
+}
+
+/// Builds a `Symbol` from a brace-language declaration slice.
+priv fn make_brace_symbol(code: str, line_no: u64, kind: str, is_pub: bool, is_blood: bool, strip_semi: bool) -> Symbol {
+    let trimmed: view str = trim_before_body_brace(code, is_blood)
+    let cleaned: view str = if strip_semi { strip_trailing_semi(trimmed) } else { trimmed }
+    Symbol { line: line_no, kind: kind.clone(), is_pub, sig: cap_signature(cleaned, "") }
+}
+
+/// Uses `pkg/syntax` spans to strip trailing inline comments and skip pure comment/string lines.
+/// Returns `.None` if the line starts with a comment, string literal, or only whitespace.
+priv fn code_slice_from_spans(line: str, spans: [syntax.Span]) -> Option<view str> from { line } {
+    let first_non_space: Option<u64> = .None
+    for i in 0..spans.len() {
+        let sp: syntax.Span = spans[i]
+        if !(sp.tone is .Space) {
+            first_non_space = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = first_non_space else { return .None }
+    let first: syntax.Span = spans[fi]
+    if first.tone is .Comment || first.tone is .StringLit { return .None }
+    let end_off: u64 = line.len()
+    let k: u64 = spans.len()
+    while k > fi {
+        k -= 1
+        let sp: syntax.Span = spans[k]
+        if sp.tone is .Space || sp.tone is .Comment {
+            end_off = sp.start
+        } else {
+            break
+        }
+    }
+    if end_off <= first.start { return .None }
+    .Some(line[first.start..end_off])
+}
+
+/// Tracks Go backtick raw strings and `/* ... */` block comments across lines
+/// so backticks inside block comments never toggle raw-string state.
+priv fn advance_go_raw_string(line: str, in_raw: bool, in_block: bool) -> (bool, bool) {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let raw: bool = in_raw
+    let block: bool = in_block
+    let in_dq: bool = false
+    let in_sq: bool = false
+    let esc: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if block {
+            if c == '*' && i + 1 < n && b[i + 1] == '/' {
+                block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if raw {
+            if c == '`' { raw = false }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_dq = false }
+            i += 1
+            continue
+        }
+        if in_sq {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '\'' { in_sq = false }
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '/' { break }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            block = true
+            i += 2
+            continue
+        }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '`' { raw = true; i += 1; continue }
+        i += 1
+    }
+    (raw, block)
+}
+
+/// Tracks Dart triple single-quoted strings (`'''...'''` and `r'''...'''`) across lines.
+/// Returns `(next_mode, unclosed_open_pos)` where `mode`: `0 = none`, `1 = '''`, `2 = r'''`.
+priv fn advance_dart_triple_single(line: str, in_mode: u8) -> (u8, Option<u64>) {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let mode: u8 = in_mode
+    let open_pos: Option<u64> = .None
+    let in_block: u64 = 0
+    let in_tdq: bool = false
+    let in_dq: bool = false
+    let in_sq: bool = false
+    let esc: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if mode != 0u8 {
+            if mode == 1u8 && c == '\\' {
+                i += if i + 1 < n { 2 } else { 1 }
+                continue
+            }
+            if c == '\'' && i + 2 < n && b[i + 1] == '\'' && b[i + 2] == '\'' {
+                mode = 0u8
+                open_pos = .None
+                i += 3
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_block > 0 {
+            if c == '/' && i + 1 < n && b[i + 1] == '*' {
+                in_block += 1
+                i += 2
+                continue
+            }
+            if c == '*' && i + 1 < n && b[i + 1] == '/' {
+                in_block -= 1
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_tdq {
+            if c == '"' && i + 2 < n && b[i + 1] == '"' && b[i + 2] == '"' {
+                in_tdq = false
+                i += 3
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_dq = false }
+            i += 1
+            continue
+        }
+        if in_sq {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '\'' { in_sq = false }
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '/' { break }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            in_block += 1
+            i += 2
+            continue
+        }
+        if c == '"' && i + 2 < n && b[i + 1] == '"' && b[i + 2] == '"' {
+            in_tdq = true
+            i += 3
+            continue
+        }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == 'r' && (i == 0 || !is_ident_cont(b[i - 1]))
+            && i + 3 < n && b[i + 1] == '\'' && b[i + 2] == '\'' && b[i + 3] == '\''
+        {
+            mode = 2u8
+            open_pos = .Some(i)
+            i += 4
+            continue
+        }
+        if c == '\'' && i + 2 < n && b[i + 1] == '\'' && b[i + 2] == '\'' {
+            mode = 1u8
+            open_pos = .Some(i)
+            i += 3
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        i += 1
+    }
+    if mode != 0u8 { (mode, open_pos) } else { (0u8, .None) }
+}
+
+/// Checks if a Rust line (at `indent <= 4`) declares a structural symbol.
+priv fn extract_rust(code: str, indent: u64, line_no: u64) -> Option<Symbol> {
+    if indent > 4 { return .None }
+    let b: [u8] = code
+    let n: u64 = b.len()
+    if n == 0 || b[0] == '#' { return .None }
+    let pos: u64 = 0
+    let is_pub: bool = false
+    let (w0, p0) = next_ident(code, pos)
+    if w0 == "pub" {
+        is_pub = true
+        pos = p0
+        // Optional visibility scope: pub(crate), pub(super), pub(in ...)
+        while pos < n && is_ws(b[pos]) { pos += 1 }
+        if pos < n && b[pos] == '(' {
+            if skip_balanced(code, pos, '(', ')') is .Some(after_vis) { pos = after_vis }
+        }
+    }
+    let kind: str = ""
+    loop {
+        let (w, next_p) = next_ident(code, pos)
+        if w.len() == 0 { break }
+        if w == "default" || w == "async" || w == "unsafe" {
+            pos = next_p
+            continue
+        }
+        if w == "extern" {
+            pos = next_p
+            while pos < n && is_ws(b[pos]) { pos += 1 }
+            if pos < n && b[pos] == '"' {
+                pos += 1
+                while pos < n && b[pos] != '"' { pos += 1 }
+                if pos < n { pos += 1 }
+            }
+            continue
+        }
+        if w == "const" {
+            let (after_c, _) = next_ident(code, next_p)
+            if after_c == "fn" || after_c == "unsafe" || after_c == "extern" {
+                pos = next_p
+                continue
+            }
+            if after_c.len() > 0 {
+                kind = "const"
+            }
+            break
+        }
+        if w == "fn" { kind = "fn"; break }
+        if w == "struct" { kind = "struct"; break }
+        if w == "enum" { kind = "enum"; break }
+        if w == "trait" { kind = "trait"; break }
+        if w == "impl" { kind = "impl"; break }
+        if w == "type" { kind = "type"; break }
+        if w == "mod" { kind = "mod"; break }
+        if w == "static" && indent == 0 { kind = "const"; break }
+        if w == "macro_rules" && next_p < n && b[next_p] == '!' && indent == 0 {
+            kind = "fn"
+            break
+        }
+        break
+    }
+    if kind.len() == 0 { return .None }
+    .Some(make_brace_symbol(code, line_no, kind, is_pub, false, true))
+}
+
+/// Checks if a Blood line declares a structural symbol.
+priv fn extract_blood(code: str, indent: u64, line_no: u64) -> Option<Symbol> {
+    if indent > 4 { return .None }
+    let b: [u8] = code
+    if b.len() == 0 || b[0] == '@' { return .None }
+    let pos: u64 = 0
+    let is_pub: bool = false
+    let (w0, p0) = next_ident(code, pos)
+    if w0 == "pub" {
+        is_pub = true
+        pos = p0
+    } else if w0 == "priv" {
+        pos = p0
+    }
+    let kind: str = ""
+    loop {
+        let (w, next_p) = next_ident(code, pos)
+        if w.len() == 0 { break }
+        if w == "linear" || w == "shareable" || w == "extern" || w == "async" || w == "unsafe" {
+            pos = next_p
+            continue
+        }
+        if w == "namespace" && indent == 0 { kind = "mod"; break }
+        if w == "fn" { kind = "fn"; break }
+        if w == "struct" && indent == 0 { kind = "struct"; break }
+        if w == "enum" && indent == 0 { kind = "enum"; break }
+        if w == "trait" && indent == 0 { kind = "trait"; break }
+        if w == "service" && indent == 0 { kind = "trait"; break }
+        if w == "impl" && indent == 0 { kind = "impl"; break }
+        if w == "layer" && indent == 0 { kind = "impl"; break }
+        if w == "type" && indent == 0 { kind = "type"; break }
+        if w == "const" && indent == 0 { kind = "const"; break }
+        break
+    }
+    if kind.len() == 0 { return .None }
+    .Some(make_brace_symbol(code, line_no, kind, is_pub, true, true))
+}
+
+/// Returns true if `code` has an arrow `=>` or `function` after `=` (for TS/JS const functions),
+/// properly ignoring backslash-escaped quotes inside string and template literals.
+priv fn is_js_const_fn(code: str, after_name: u64) -> bool {
+    let b: [u8] = code
+    let n: u64 = b.len()
+    let eq_pos: Option<u64> = .None
+    let in_q: u8 = 0
+    let esc: bool = false
+    let i: u64 = after_name
+    while i < n {
+        let c: u8 = b[i]
+        if in_q != 0 {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == in_q { in_q = 0 }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' { in_q = c; i += 1; continue }
+        if c == '=' {
+            if i + 1 < n && (b[i + 1] == '=' || b[i + 1] == '>') {
+                i += 2
+                continue
+            }
+            eq_pos = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(ep) = eq_pos else { return false }
+    let rest: view str = std.text.trim_view(code[ep + 1..n])
+    if rest.starts_with("function") || rest.starts_with("async function") { return true }
+    // Check for `=>` outside quotes in rest (with backslash escape tracking)
+    let rb: [u8] = rest
+    let rn: u64 = rb.len()
+    let rq: u8 = 0
+    let resc: bool = false
+    let j: u64 = 0
+    while j < rn {
+        let c: u8 = rb[j]
+        if rq != 0 {
+            if resc { resc = false }
+            else if c == '\\' { resc = true }
+            else if c == rq { rq = 0 }
+            j += 1
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' { rq = c; j += 1; continue }
+        if c == '=' && j + 1 < rn && rb[j + 1] == '>' { return true }
+        j += 1
+    }
+    false
+}
+
+/// Checks if `w` is a JS/TS control-flow or statement keyword (not a class method name).
+priv fn is_js_control_kw(w: str) -> bool {
+    w == "if" || w == "else" || w == "for" || w == "while" || w == "switch" || w == "catch"
+        || w == "return" || w == "throw" || w == "new" || w == "await" || w == "typeof"
+        || w == "delete" || w == "case" || w == "do" || w == "try" || w == "finally"
+}
+
+/// Checks if a TypeScript or JavaScript line declares a structural symbol.
+priv fn extract_webscript(code: str, indent: u64, line_no: u64) -> Option<Symbol> {
+    if indent > 4 { return .None }
+    let b: [u8] = code
+    let n: u64 = b.len()
+    if n == 0 || b[0] == '@' { return .None }
+    let pos: u64 = 0
+    let is_pub: bool = false
+    let has_export: bool = false
+    let has_member_mod: bool = false
+    let is_private: bool = false
+    let kind: str = ""
+    loop {
+        let (w, next_p) = next_ident(code, pos)
+        if w.len() == 0 { break }
+        if w == "export" {
+            has_export = true
+            is_pub = true
+            pos = next_p
+            continue
+        }
+        if w == "default" || w == "declare" || w == "abstract" || w == "async" {
+            if w == "async" || w == "abstract" { has_member_mod = true }
+            pos = next_p
+            continue
+        }
+        if w == "public" {
+            is_pub = true
+            has_member_mod = true
+            pos = next_p
+            continue
+        }
+        if w == "private" || w == "protected" {
+            is_private = true
+            has_member_mod = true
+            pos = next_p
+            continue
+        }
+        if w == "static" || w == "readonly" || w == "override" || w == "get" || w == "set" {
+            has_member_mod = true
+            pos = next_p
+            continue
+        }
+        if w == "function" { kind = "fn"; break }
+        if w == "class" { kind = "class"; break }
+        if w == "interface" { kind = "interface"; break }
+        if w == "type" && indent == 0 {
+            let (name, _) = next_ident(code, next_p)
+            if name.len() > 0 { kind = "type" }
+            break
+        }
+        if w == "enum" { kind = "enum"; break }
+        if (w == "namespace" || w == "module") && indent == 0 {
+            let (name, _) = next_ident(code, next_p)
+            if name.len() > 0 { kind = "mod" }
+            break
+        }
+        if w == "const" {
+            let (after_c, after_p) = next_ident(code, next_p)
+            if after_c == "enum" { kind = "enum"; break }
+            if indent == 0 && after_c.len() > 0 {
+                if is_js_const_fn(code, after_p) {
+                    kind = "fn"
+                } else if has_export {
+                    kind = "const"
+                }
+            }
+            break
+        }
+        if (w == "let" || w == "var") && indent == 0 {
+            let (after_v, after_p) = next_ident(code, next_p)
+            if after_v.len() > 0 && is_js_const_fn(code, after_p) {
+                kind = "fn"
+            }
+            break
+        }
+        // Class method at indent 1..=4
+        if indent > 0 && !is_js_control_kw(w) {
+            let scan: u64 = next_p
+            if scan < n && b[scan] == '<' {
+                if skip_balanced(code, scan, '<', '>') is .Some(after_g) { scan = after_g }
+            }
+            while scan < n && is_ws(b[scan]) { scan += 1 }
+            if scan < n && b[scan] == '(' && (has_member_mod || w == "constructor") {
+                kind = "fn"
+                if !is_private && !is_pub && has_member_mod { is_pub = true }
+            }
+        }
+        break
+    }
+    if kind.len() == 0 { return .None }
+    .Some(make_brace_symbol(code, line_no, kind, is_pub, false, true))
+}
+
+/// Checks if a Kotlin line declares a structural symbol.
+priv fn extract_kotlin(code: str, indent: u64, line_no: u64) -> Option<Symbol> {
+    if indent > 4 { return .None }
+    let b: [u8] = code
+    if b.len() == 0 || b[0] == '@' { return .None }
+    let pos: u64 = 0
+    let is_pub: bool = true
+    let is_enum: bool = false
+    let is_const: bool = false
+    let kind: str = ""
+    loop {
+        let (w, next_p) = next_ident(code, pos)
+        if w.len() == 0 { break }
+        if w == "private" || w == "protected" || w == "internal" {
+            is_pub = false
+            pos = next_p
+            continue
+        }
+        if w == "public" || w == "open" || w == "final" || w == "abstract" || w == "sealed"
+            || w == "data" || w == "value" || w == "inline" || w == "inner" || w == "annotation"
+            || w == "companion" || w == "suspend" || w == "override" || w == "operator"
+            || w == "infix" || w == "tailrec" || w == "external" || w == "expect" || w == "actual"
+            || w == "lateinit"
+        {
+            pos = next_p
+            continue
+        }
+        if w == "enum" { is_enum = true; pos = next_p; continue }
+        if w == "const" { is_const = true; pos = next_p; continue }
+        if w == "fun" {
+            let (after_f, _) = next_ident(code, next_p)
+            kind = if after_f == "interface" { "interface" } else { "fn" }
+            break
+        }
+        if w == "class" { kind = if is_enum { "enum" } else { "class" }; break }
+        if w == "interface" { kind = "interface"; break }
+        if w == "object" { kind = "class"; break }
+        if w == "typealias" { kind = "type"; break }
+        if (w == "val" || w == "var") && is_const { kind = "const"; break }
+        break
+    }
+    if kind.len() == 0 { return .None }
+    .Some(make_brace_symbol(code, line_no, kind, is_pub, false, false))
+}
+
+/// Skips a balanced delimiter pair (`(...)` or `<...>`) starting at `start`, respecting quotes.
+priv fn skip_balanced(s: str, start: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if start >= n || b[start] != open_ch { return .None }
+    let depth: u64 = 1
+    let i: u64 = start + 1
+    let in_q: u8 = 0
+    let esc: bool = false
+    while i < n && depth > 0 {
+        let c: u8 = b[i]
+        if in_q != 0 {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == in_q { in_q = 0 }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            in_q = c
+            i += 1
+            continue
+        }
+        if open_ch == '<' && c == '=' && i + 1 < n && b[i + 1] == '>' {
+            i += 2
+            continue
+        }
+        if c == open_ch { depth += 1 }
+        else if c == close_ch { depth -= 1 }
+        i += 1
+    }
+    if depth == 0 { .Some(i) } else { .None }
+}
+
+/// Skips leading Dart `@annotation` metadata on a line and returns the byte offset of the declaration.
+priv fn skip_dart_annotations(code: str) -> u64 {
+    let b: [u8] = code
+    let n: u64 = b.len()
+    let pos: u64 = 0
+    loop {
+        while pos < n && is_ws(b[pos]) { pos += 1 }
+        if pos >= n || b[pos] != '@' { break }
+        pos += 1
+        let (name, np) = next_ident(code, pos)
+        if name.len() == 0 { return n }
+        pos = np
+        while pos < n && b[pos] == '.' {
+            pos += 1
+            let (seg, np2) = next_ident(code, pos)
+            if seg.len() == 0 { return n }
+            pos = np2
+        }
+        if pos < n && b[pos] == '<' {
+            let .Some(np3) = skip_balanced(code, pos, '<', '>') else { return n }
+            pos = np3
+        }
+        if pos < n && b[pos] == '(' {
+            let .Some(np4) = skip_balanced(code, pos, '(', ')') else { return n }
+            pos = np4
+        }
+    }
+    while pos < n && is_ws(b[pos]) { pos += 1 }
+    pos
+}
+
+/// Returns true if `w` is a Dart keyword that cannot begin a return type or function name.
+priv fn is_dart_non_type_kw(w: str) -> bool {
+    w == "if" || w == "else" || w == "for" || w == "while" || w == "do" || w == "switch"
+        || w == "case" || w == "default" || w == "return" || w == "break" || w == "continue"
+        || w == "throw" || w == "rethrow" || w == "try" || w == "catch" || w == "finally"
+        || w == "on" || w == "new" || w == "const" || w == "final" || w == "var" || w == "late"
+        || w == "await" || w == "yield" || w == "assert" || w == "super" || w == "this"
+        || w == "in" || w == "is" || w == "as" || w == "import" || w == "export" || w == "part"
+        || w == "library" || w == "show" || w == "hide" || w == "extends" || w == "implements"
+        || w == "with" || w == "required" || w == "covariant"
+}
+
+/// Returns true if `s` starts with keyword `kw` followed by a non-identifier boundary.
+priv fn starts_with_kw(s: str, kw: str) -> bool {
+    if !s.starts_with(kw) { return false }
+    let b: [u8] = s
+    if b.len() == kw.len() { return true }
+    !is_ident_cont(b[kw.len()])
+}
+
+/// Parses one Dart return type expression starting at `start` (named, qualified, generic,
+/// nullable, function-type, or record type).
+priv fn skip_dart_type(code: str, start: u64) -> Option<u64> {
+    let b: [u8] = code
+    let n: u64 = b.len()
+    let i: u64 = start
+    while i < n && is_ws(b[i]) { i += 1 }
+    if i >= n { return .None }
+    let p: u64 = 0
+    if b[i] == '(' {
+        let .Some(after_rec) = skip_balanced(code, i, '(', ')') else { return .None }
+        p = after_rec
+        if p < n && b[p] == '?' { p += 1 }
+        return .Some(p)
+    }
+    let (w, p1) = next_ident(code, i)
+    if w.len() == 0 || is_dart_non_type_kw(w) { return .None }
+    p = p1
+    if p < n && b[p] == '.' {
+        let (w2, p2) = next_ident(code, p + 1)
+        if w2.len() == 0 { return .None }
+        p = p2
+    }
+    if p < n && b[p] == '<' {
+        let .Some(p2) = skip_balanced(code, p, '<', '>') else { return .None }
+        p = p2
+    }
+    if p < n && b[p] == '?' { p += 1 }
+    let (fw, fp) = next_ident(code, p)
+    if fw == "Function" {
+        let q: u64 = fp
+        if q < n && b[q] == '<' {
+            let .Some(q2) = skip_balanced(code, q, '<', '>') else { return .None }
+            q = q2
+        }
+        while q < n && is_ws(b[q]) { q += 1 }
+        if q < n && b[q] == '(' {
+            if skip_balanced(code, q, '(', ')') is .Some(q3) {
+                p = q3
+                if p < n && b[p] == '?' { p += 1 }
+            }
+        }
+    }
+    .Some(p)
+}
+
+/// Checks if the tokens following a Dart parameter list `(` form a valid function/method header.
+priv fn is_valid_dart_fn_trailer(code: str, lparen_pos: u64) -> bool {
+    let n: u64 = code.len()
+    if skip_balanced(code, lparen_pos, '(', ')') is .Some(after_rp) {
+        let rest: view str = std.text.trim_view(code[after_rp..n])
+        if rest.len() == 0 { return true }
+        if rest.starts_with("{") || rest.starts_with("=>") || rest.starts_with(";") {
+            return true
+        }
+        return starts_with_kw(rest, "async") || starts_with_kw(rest, "sync")
+    }
+    let trimmed: view str = std.text.trim_view(code)
+    let tb: [u8] = trimmed
+    if tb.len() == 0 { return false }
+    let last: u8 = tb[tb.len() - 1]
+    last == '(' || last == ',' || last == '{' || last == '['
+}
+
+/// Checks if the tokens following a Dart getter name form a valid getter header.
+priv fn is_valid_dart_getter_trailer(code: str, pos: u64) -> bool {
+    let rest: view str = std.text.trim_view(code[pos..code.len()])
+    if rest.len() == 0 { return true }
+    if rest.starts_with("=>") || rest.starts_with("{") || rest.starts_with(";") {
+        return true
+    }
+    starts_with_kw(rest, "async") || starts_with_kw(rest, "sync")
+}
+
+/// Scans a Dart `operator <op>(` header starting right after the `operator` keyword.
+priv fn find_dart_operator_lparen(code: str, pos: u64) -> Option<u64> {
+    let b: [u8] = code
+    let n: u64 = b.len()
+    let i: u64 = pos
+    while i < n && is_ws(b[i]) { i += 1 }
+    let op_start: u64 = i
+    while i < n && !is_ws(b[i]) && b[i] != '(' {
+        let c: u8 = b[i]
+        if c == '=' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '~'
+            || c == '<' || c == '>' || c == '&' || c == '|' || c == '^' || c == '[' || c == ']'
+        {
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    if i == op_start { return .None }
+    while i < n && is_ws(b[i]) { i += 1 }
+    if i < n && b[i] == '(' { .Some(i) } else { .None }
+}
+
+/// Matches a Dart callable header (`name<T>(...)` with valid trailer) and emits a `fn` symbol.
+priv fn match_dart_fn_sig(decl: str, name: str, after_name: u64, line_no: u64) -> Option<Symbol> {
+    let db: [u8] = decl
+    let n: u64 = db.len()
+    let scan: u64 = after_name
+    if scan < n && db[scan] == '<' {
+        let .Some(sp) = skip_balanced(decl, scan, '<', '>') else { return .None }
+        scan = sp
+    }
+    while scan < n && is_ws(db[scan]) { scan += 1 }
+    if scan < n && db[scan] == '(' && is_valid_dart_fn_trailer(decl, scan) {
+        return .Some(make_brace_symbol(decl, line_no, "fn", !name.starts_with("_"), false, true))
+    }
+    .None
+}
+
+/// Matches a Dart `get name` or `set name(...)` accessor starting after `get`/`set`.
+priv fn match_dart_accessor(decl: str, is_getter: bool, after_kw: u64, line_no: u64) -> Option<Symbol> {
+    let (nm, np) = next_ident(decl, after_kw)
+    if nm.len() == 0 || is_dart_non_type_kw(nm) { return .None }
+    if is_getter {
+        if is_valid_dart_getter_trailer(decl, np) {
+            return .Some(make_brace_symbol(decl, line_no, "fn", !nm.starts_with("_"), false, true))
+        }
+        return .None
+    }
+    let db: [u8] = decl
+    let n: u64 = db.len()
+    let scan: u64 = np
+    while scan < n && is_ws(db[scan]) { scan += 1 }
+    if scan < n && db[scan] == '(' && is_valid_dart_fn_trailer(decl, scan) {
+        return .Some(make_brace_symbol(decl, line_no, "fn", !nm.starts_with("_"), false, true))
+    }
+    .None
+}
+
+/// Checks if a Dart line declares a class, mixin, enum, extension, typedef, function,
+/// method, getter, setter, factory constructor, or operator.
+priv fn extract_dart(code: str, indent: u64, line_no: u64) -> Option<Symbol> {
+    if indent > 4 { return .None }
+    let start: u64 = skip_dart_annotations(code)
+    if start >= code.len() { return .None }
+    let decl: view str = code[start..code.len()]
+    let db: [u8] = decl
+    let n: u64 = db.len()
+
+    // Phase 1: Top-level type declarations (class, mixin, enum, extension, typedef).
+    if indent == 0 {
+        let pos: u64 = 0
+        let mod_count: u64 = 0
+        loop {
+            let (w, np) = next_ident(decl, pos)
+            if w == "abstract" || w == "base" || w == "final" || w == "interface" || w == "sealed" {
+                mod_count += 1
+                pos = np
+                continue
+            }
+            if w == "class" {
+                let (nm, _) = next_ident(decl, np)
+                if nm.len() == 0 { return .None }
+                return .Some(make_brace_symbol(decl, line_no, "class", !nm.starts_with("_"), false, true))
+            }
+            if w == "mixin" {
+                let (w2, p2) = next_ident(decl, np)
+                if w2 == "class" {
+                    let (nm, _) = next_ident(decl, p2)
+                    if nm.len() == 0 { return .None }
+                    return .Some(make_brace_symbol(decl, line_no, "class", !nm.starts_with("_"), false, true))
+                }
+                if w2.len() == 0 { return .None }
+                let scan: u64 = p2
+                while scan < n && is_ws(db[scan]) { scan += 1 }
+                if scan < n && db[scan] == '=' { return .None }
+                return .Some(make_brace_symbol(decl, line_no, "mixin", !w2.starts_with("_"), false, true))
+            }
+            if mod_count == 0 && w == "enum" {
+                let (nm, _) = next_ident(decl, np)
+                if nm.len() == 0 { return .None }
+                return .Some(make_brace_symbol(decl, line_no, "enum", !nm.starts_with("_"), false, true))
+            }
+            if mod_count == 0 && w == "extension" {
+                let (w2, p2) = next_ident(decl, np)
+                if w2.len() == 0 { return .None }
+                let is_pub: bool = false
+                if w2 == "type" {
+                    let (w3, p3) = next_ident(decl, p2)
+                    let nm: view str = if w3 == "const" {
+                        let (w4, _) = next_ident(decl, p3)
+                        w4
+                    } else {
+                        w3
+                    }
+                    if nm.len() == 0 { return .None }
+                    is_pub = !nm.starts_with("_")
+                } else if w2 != "on" {
+                    is_pub = !w2.starts_with("_")
+                }
+                return .Some(make_brace_symbol(decl, line_no, "extension", is_pub, false, true))
+            }
+            if mod_count == 0 && w == "typedef" {
+                let (nm, _) = next_ident(decl, np)
+                if nm.len() == 0 { return .None }
+                let td_name: view str = nm
+                if std.bytes.find_byte(db, 0, n, '=') == n {
+                    let lp: u64 = std.bytes.find_byte(db, 0, n, '(')
+                    if lp < n && lp > np {
+                        let prev: view str = prev_word(decl, lp)
+                        if prev.len() > 0 { td_name = prev }
+                    }
+                }
+                return .Some(make_brace_symbol(decl, line_no, "type", !td_name.starts_with("_"), false, true))
+            }
+            if mod_count > 0 { return .None }
+            break
+        }
+    }
+
+    // Phase 2: Functions, methods, getters, setters, factory constructors, and operators.
+    let fpos: u64 = 0
+    loop {
+        let (mw, mp) = next_ident(decl, fpos)
+        if mw == "external" || mw == "static" { fpos = mp; continue }
+        if mw == "const" {
+            let (after_c, _) = next_ident(decl, mp)
+            if after_c == "factory" { fpos = mp; continue }
+        }
+        break
+    }
+
+    let (w0, p0) = next_ident(decl, fpos)
+    if w0 == "factory" {
+        let (cls, cp1) = next_ident(decl, p0)
+        if cls.len() == 0 { return .None }
+        let is_priv: bool = cls.starts_with("_")
+        let scan: u64 = cp1
+        if scan < n && db[scan] == '.' {
+            let (ctor, cp2) = next_ident(decl, scan + 1)
+            if ctor.len() == 0 { return .None }
+            if ctor.starts_with("_") { is_priv = true }
+            scan = cp2
+        }
+        while scan < n && is_ws(db[scan]) { scan += 1 }
+        if scan < n && db[scan] == '(' && is_valid_dart_fn_trailer(decl, scan) {
+            return .Some(make_brace_symbol(decl, line_no, "fn", !is_priv, false, true))
+        }
+        return .None
+    }
+    if w0 == "operator" {
+        if find_dart_operator_lparen(decl, p0) is .Some(lp) && is_valid_dart_fn_trailer(decl, lp) {
+            return .Some(make_brace_symbol(decl, line_no, "fn", true, false, true))
+        }
+        return .None
+    }
+    if w0 == "get" {
+        if match_dart_accessor(decl, true, p0, line_no) is .Some(sym) { return .Some(sym) }
+    }
+    if w0 == "set" {
+        if match_dart_accessor(decl, false, p0, line_no) is .Some(sym) { return .Some(sym) }
+    }
+
+    // Typed function / method / getter / setter / operator
+    if skip_dart_type(decl, fpos) is .Some(after_type) && after_type < n && is_ws(db[after_type]) {
+        let (w2, p2) = next_ident(decl, after_type)
+        if w2 == "operator" {
+            if find_dart_operator_lparen(decl, p2) is .Some(lp) && is_valid_dart_fn_trailer(decl, lp) {
+                return .Some(make_brace_symbol(decl, line_no, "fn", true, false, true))
+            }
+            return .None
+        }
+        if w2.len() > 0 && !is_dart_non_type_kw(w2) {
+            if match_dart_fn_sig(decl, w2, p2, line_no) is .Some(sym) { return .Some(sym) }
+            if w2 == "get" { return match_dart_accessor(decl, true, p2, line_no) }
+            if w2 == "set" { return match_dart_accessor(decl, false, p2, line_no) }
+        }
+    }
+
+    // Untyped top-level function (`main(List<String> args) {`, `_helper(x) => x;`)
+    if indent == 0 && w0.len() > 0 && !is_dart_non_type_kw(w0) {
+        return match_dart_fn_sig(decl, w0, p0, line_no)
+    }
+    .None
+}
+
+/// Checks if a Python line declares a function, async function, or class.
+priv fn extract_python(code: str, indent: u64, line_no: u64) -> Option<Symbol> {
+    if indent > 4 { return .None }
+    let (w0, p0) = next_ident(code, 0)
+    let kind: str = ""
+    let name: view str = code[0..0]
+    if w0 == "def" {
+        let (nm, _) = next_ident(code, p0)
+        if nm.len() == 0 { return .None }
+        kind = "fn"
+        name = nm
+    } else if w0 == "async" {
+        let (w1, p1) = next_ident(code, p0)
+        if w1 != "def" { return .None }
+        let (nm, _) = next_ident(code, p1)
+        if nm.len() == 0 { return .None }
+        kind = "fn"
+        name = nm
+    } else if w0 == "class" {
+        let (nm, _) = next_ident(code, p0)
+        if nm.len() == 0 { return .None }
+        kind = "class"
+        name = nm
+    } else {
+        return .None
+    }
+    let nb: [u8] = name
+    let is_pub: bool = nb.len() > 0 && nb[0] != '_'
+    let prefix: str = if indent > 0 { "  " } else { "" }
+    let cleaned: view str = trim_python_header(code)
+    .Some(Symbol { line: line_no, kind, is_pub, sig: cap_signature(cleaned, prefix) })
+}
+
+/// Returns true if the first byte of `name` is ASCII uppercase (Go export rule).
+priv fn is_ascii_upper_start(name: str) -> bool {
+    let b: [u8] = name
+    b.len() > 0 && b[0] >= 'A' && b[0] <= 'Z'
+}
+
+/// Checks if a Go top-level line declares a func, struct, interface, type, or const.
+priv fn extract_go(code: str, indent: u64, line_no: u64) -> Option<Symbol> {
+    if indent > 0 { return .None }
+    let b: [u8] = code
+    let n: u64 = b.len()
+    let (w0, p0) = next_ident(code, 0)
+    if w0 == "func" {
+        let pos: u64 = p0
+        while pos < n && is_ws(b[pos]) { pos += 1 }
+        if pos < n && b[pos] == '(' {
+            if skip_balanced(code, pos, '(', ')') is .Some(after_recv) { pos = after_recv }
+        }
+        let (nm, _) = next_ident(code, pos)
+        if nm.len() == 0 { return .None }
+        return .Some(make_brace_symbol(code, line_no, "fn", is_ascii_upper_start(nm), false, false))
+    }
+    if w0 == "type" {
+        let (nm, p1) = next_ident(code, p0)
+        if nm.len() == 0 { return .None }
+        let scan: u64 = p1
+        while scan < n && is_ws(b[scan]) { scan += 1 }
+        if scan < n && b[scan] == '[' {
+            if skip_balanced(code, scan, '[', ']') is .Some(after_g) { scan = after_g }
+        }
+        let (rhs, _) = next_ident(code, scan)
+        let kind: str = if rhs == "struct" { "struct" } else if rhs == "interface" { "interface" } else { "type" }
+        return .Some(make_brace_symbol(code, line_no, kind, is_ascii_upper_start(nm), false, false))
+    }
+    if w0 == "const" {
+        let (nm, _) = next_ident(code, p0)
+        if nm.len() == 0 { return .None }
+        return .Some(make_brace_symbol(code, line_no, "const", is_ascii_upper_start(nm), false, false))
+    }
+    .None
+}
+
+/// Checks if `w` is a C/C++ statement/control keyword that cannot begin a function header.
+priv fn is_c_non_decl_kw(w: str) -> bool {
+    w == "if" || w == "else" || w == "for" || w == "while" || w == "switch" || w == "return"
+        || w == "case" || w == "default" || w == "goto" || w == "break" || w == "continue"
+        || w == "do" || w == "using" || w == "friend" || w == "delete" || w == "new"
+        || w == "public" || w == "private" || w == "protected" || w == "try" || w == "catch"
+}
+
+/// Heuristic for top-level C/C++ function headers (definitions and header prototypes),
+/// supporting C++ template default args (`template<typename T = int>`), default parameters,
+/// and `extern "C"` / `extern "C++"` linkage specifications.
+priv fn looks_like_c_fn_header(code: str) -> bool {
+    let b: [u8] = code
+    let n: u64 = b.len()
+    let i: u64 = 0
+    // Allow leading `extern "C"` / `extern "C++"` linkage prefix before the return type.
+    let (w0, p0) = next_ident(code, 0)
+    if w0 == "extern" {
+        let q: u64 = p0
+        while q < n && is_ws(b[q]) { q += 1 }
+        if q < n && b[q] == '"' {
+            q += 1
+            while q < n && b[q] != '"' {
+                if b[q] == '\\' && q + 1 < n { q += 2 } else { q += 1 }
+            }
+            if q < n { q += 1 }
+            i = q
+        }
+    }
+    let lparen: Option<u64> = .None
+    let angle: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if c == '<' { angle += 1; i += 1; continue }
+        if c == '>' && angle > 0 { angle -= 1; i += 1; continue }
+        if angle == 0 {
+            if c == '(' {
+                lparen = .Some(i)
+                break
+            }
+            if c == '=' || c == '"' || c == '\'' { return false }
+        }
+        i += 1
+    }
+    let .Some(lp) = lparen else { return false }
+    let has_rparen: bool = std.bytes.find_byte(b, lp + 1, n, ')') < n
+    let trimmed: view str = std.text.trim_view(code)
+    let tb: [u8] = trimmed
+    let tn: u64 = tb.len()
+    if tn == 0 { return false }
+    let last: u8 = tb[tn - 1]
+    if !has_rparen && last != ',' && last != '(' { return false }
+    if !(last == '{' || last == ')' || last == ';' || last == ',' || last == '('
+        || trimmed.ends_with("const") || trimmed.ends_with("override")
+        || trimmed.ends_with("noexcept") || trimmed.ends_with("final"))
+    {
+        return false
+    }
+    // Check identifier right before `(`
+    let end_nm: u64 = lp
+    while end_nm > 0 && is_ws(b[end_nm - 1]) { end_nm -= 1 }
+    if end_nm == 0 || !is_ident_cont(b[end_nm - 1]) { return false }
+    let start_nm: u64 = end_nm
+    while start_nm > 0 && is_ident_cont(b[start_nm - 1]) { start_nm -= 1 }
+    let fn_name: view str = code[start_nm..end_nm]
+    if is_c_non_decl_kw(fn_name) { return false }
+    std.text.trim_view(code[0..start_nm]).len() > 0
+}
+
+/// Checks if a C or C++ line declares a struct, enum, class, typedef, namespace, or function.
+priv fn extract_c_cpp(code: str, indent: u64, line_no: u64, is_cpp: bool) -> Option<Symbol> {
+    let b: [u8] = code
+    let n: u64 = b.len()
+    if n == 0 || b[0] == '#' { return .None }
+    let (w0, p0) = next_ident(code, 0)
+    if w0.len() == 0 || is_c_non_decl_kw(w0) { return .None }
+    if indent <= 4 {
+        if w0 == "typedef" {
+            return .Some(make_brace_symbol(code, line_no, "type", true, false, true))
+        }
+        let has_lparen: bool = std.bytes.find_byte(b, 0, n, '(') < n
+        if w0 == "struct" && !has_lparen {
+            let (nm, _) = next_ident(code, p0)
+            let trimmed: view str = std.text.trim_view(code)
+            if nm.len() > 0
+                && (std.bytes.find_byte(b, 0, n, '{') < n
+                    || trimmed.ends_with(";")
+                    || std.bytes.find_byte(b, 0, n, ':') < n)
+            {
+                return .Some(make_brace_symbol(code, line_no, "struct", true, false, true))
+            }
+        }
+        if w0 == "enum" && !has_lparen {
+            let (nm, _) = next_ident(code, p0)
+            if nm.len() > 0 {
+                return .Some(make_brace_symbol(code, line_no, "enum", true, false, true))
+            }
+        }
+        if is_cpp && w0 == "class" && !has_lparen {
+            let (nm, _) = next_ident(code, p0)
+            if nm.len() > 0 {
+                return .Some(make_brace_symbol(code, line_no, "class", true, false, true))
+            }
+        }
+        if is_cpp && w0 == "namespace" && indent == 0 {
+            let (nm, _) = next_ident(code, p0)
+            if nm.len() > 0 {
+                return .Some(make_brace_symbol(code, line_no, "mod", true, false, false))
+            }
+        }
+    }
+    if indent == 0 && looks_like_c_fn_header(code) {
+        return .Some(make_brace_symbol(code, line_no, "fn", w0 != "static", false, true))
+    }
+    .None
+}
+
+/// Checks if a Shell line declares a function (`name() {` or `function name`).
+priv fn extract_shell(code: str, indent: u64, line_no: u64) -> Option<Symbol> {
+    let b: [u8] = code
+    let n: u64 = b.len()
+    if indent > 4 || n == 0 { return .None }
+    let (w0, p0) = next_ident(code, 0)
+    if w0 == "function" {
+        let i: u64 = p0
+        while i < n && is_ws(b[i]) { i += 1 }
+        if i >= n || !is_ident_start(b[i]) { return .None }
+        return .Some(make_brace_symbol(code, line_no, "fn", b[i] != '_', false, false))
+    }
+    if !is_ident_start(b[0]) { return .None }
+    let j: u64 = 1
+    while j < n && is_sh_ident_cont(b[j]) { j += 1 }
+    let k: u64 = j
+    while k < n && is_ws(b[k]) { k += 1 }
+    if k + 1 < n && b[k] == '(' && b[k + 1] == ')' {
+        return .Some(make_brace_symbol(code, line_no, "fn", b[0] != '_', false, false))
+    }
+    .None
+}
+
+/// Checks if a SQL line declares CREATE TABLE / VIEW / INDEX / TRIGGER.
+priv fn extract_sql(code: str, line_no: u64) -> Option<Symbol> {
+    let (w0, p0) = next_ident(code, 0)
+    if !eq_ascii_ci(w0, "create") { return .None }
+    let pos: u64 = p0
+    let matched: bool = false
+    loop {
+        let (w, np) = next_ident(code, pos)
+        if w.len() == 0 { break }
+        if eq_ascii_ci(w, "or") || eq_ascii_ci(w, "replace") || eq_ascii_ci(w, "temp")
+            || eq_ascii_ci(w, "temporary") || eq_ascii_ci(w, "unique")
+            || eq_ascii_ci(w, "materialized") || eq_ascii_ci(w, "virtual")
+        {
+            pos = np
+            continue
+        }
+        if eq_ascii_ci(w, "table") || eq_ascii_ci(w, "view")
+            || eq_ascii_ci(w, "index") || eq_ascii_ci(w, "trigger")
+        {
+            matched = true
+        }
+        break
+    }
+    if !matched { return .None }
+    .Some(make_brace_symbol(code, line_no, "table", true, false, true))
+}
+
+/// Checks whether a Markdown line opens or closes a fenced code block (``` or ~~~).
+priv fn markdown_fence_info(line: str) -> Option<(u8, u64)> {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let spaces: u64 = 0
+    while i < n && b[i] == ' ' && spaces < 4 {
+        i += 1
+        spaces += 1
+    }
+    if spaces >= 4 || i >= n { return .None }
+    let ch: u8 = b[i]
+    if ch != '`' && ch != '~' { return .None }
+    let count: u64 = 0
+    while i < n && b[i] == ch {
+        count += 1
+        i += 1
+    }
+    if count < 3 { return .None }
+    .Some((ch, count))
+}
+
+/// Extracts `#`, `##`, `###` headings from a Markdown line outside code fences.
+priv fn extract_markdown(line: str, line_no: u64) -> Option<Symbol> {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let i: u64 = 0
+    while i < n && b[i] == ' ' && i < 3 { i += 1 }
+    let hashes: u64 = 0
+    while i + hashes < n && b[i + hashes] == '#' { hashes += 1 }
+    if hashes < 1 || hashes > 3 { return .None }
+    let after: u64 = i + hashes
+    if after >= n || (b[after] != ' ' && b[after] != '\t') { return .None }
+    let heading: view str = std.text.trim_view(line[i..n])
+    if heading.len() <= hashes { return .None }
+    .Some(Symbol { line: line_no, kind: "heading", is_pub: true, sig: cap_signature(heading, "") })
+}
+
+/// Extracts Markdown headings without allocating a `syntax.Lexer` or span buffer.
+priv fn extract_markdown_file(move path: str, text: str, pub_only: bool) -> FileMap {
+    let symbols: Vec<Symbol> = []
+    let line_count: u64 = 0
+    let md_fence_char: u8 = 0
+    let md_fence_len: u64 = 0
+
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(bytes, pos, n, '\n')
+        let end: u64 = nl
+        if end > pos && bytes[end - 1] == '\r' { end -= 1 }
+        line_count += 1
+        let line: view str = text[pos..end]
+        pos = if nl < n { nl + 1 } else { n }
+        if line.len() == 0 { continue }
+
+        if markdown_fence_info(line) is .Some((fc, fl)) {
+            if md_fence_char == 0 {
+                md_fence_char = fc
+                md_fence_len = fl
+            } else if fc == md_fence_char && fl >= md_fence_len {
+                let lb: [u8] = line
+                let ln: u64 = lb.len()
+                let rest_ok: bool = true
+                let k: u64 = 0
+                while k < ln && lb[k] == ' ' { k += 1 }
+                while k < ln && lb[k] == fc { k += 1 }
+                while k < ln {
+                    if !is_ws(lb[k]) { rest_ok = false; break }
+                    k += 1
+                }
+                if rest_ok {
+                    md_fence_char = 0
+                    md_fence_len = 0
+                }
+            }
+            continue
+        }
+        if md_fence_char != 0 { continue }
+        if extract_markdown(line, line_count) is .Some(sym) {
+            if !pub_only || sym.is_pub { symbols.push(sym) }
+        }
+    }
+
+    FileMap {
+        path,
+        lang: Lang.Markdown.name(),
+        lines: line_count,
+        symbols,
+    }
+}
+
+/// Returns true if the `syntax.State` at line start is inside a multi-line comment/string/heredoc.
+priv fn is_in_multiline_non_code(st: syntax.State) -> bool {
+    match st {
+        .Normal => false,
+        syntax.State.HeredocPending { .. } => false,
+        syntax.State.ShellSub { .. } => false,
+        _ => true,
+    }
+}
+
+/// Returns true if a line in `.Normal` lexer state is purely a single-line comment that cannot
+/// transition lexer state or contain a symbol.
+priv fn is_pure_line_comment(lang: Lang, lb: [u8], first: u64) -> bool {
+    let ln: u64 = lb.len()
+    match lang {
+        .Rust | .Blood | .Kotlin | .Dart | .Go | .Ts | .Js => {
+            first + 1 < ln && lb[first] == '/' && lb[first + 1] == '/'
+        },
+        .C | .Cpp => {
+            first + 1 < ln && lb[first] == '/' && lb[first + 1] == '/' && lb[ln - 1] != '\\'
+        },
+        .Python => lb[first] == '#',
+        .Sql => first + 1 < ln && lb[first] == '-' && lb[first + 1] == '-',
+        _ => false,
+    }
+}
+
+/// Returns true when a non-empty line in `.Normal` lexer state contains no bytes that can
+/// open a comment, string literal, or multi-line construct, so `syntax.lex_line` can be skipped
+/// with 100% exact equivalence (`code == trim_view(line)` and state stays `.Normal`).
+priv fn is_plain_code_line(lang: Lang, lb: [u8], first: u64) -> bool {
+    let ln: u64 = lb.len()
+    match lang {
+        .Rust | .Blood | .Kotlin | .Dart => {
+            std.bytes.find_byte3(lb, first, ln, '/', '"', '\'') == ln
+        },
+        .C | .Cpp => {
+            lb[ln - 1] != '\\' && std.bytes.find_byte3(lb, first, ln, '/', '"', '\'') == ln
+        },
+        .Python => {
+            std.bytes.find_byte3(lb, first, ln, '#', '"', '\'') == ln
+        },
+        .Go => {
+            lb[first] != '\'' && std.bytes.find_byte3(lb, first, ln, '/', '"', '`') == ln
+        },
+        .Sql => {
+            std.bytes.find_byte3(lb, first, ln, '-', '/', '\'') == ln
+        },
+        _ => false,
+    }
+}
+
+/// Dispatches a cleaned code slice to the appropriate language extractor.
+priv fn dispatch_extract(lang: Lang, code: str, indent: u64, line_count: u64) -> Option<Symbol> {
+    match lang {
+        .Rust => extract_rust(code, indent, line_count),
+        .Blood => extract_blood(code, indent, line_count),
+        .Ts | .Js => extract_webscript(code, indent, line_count),
+        .Kotlin => extract_kotlin(code, indent, line_count),
+        .Dart => extract_dart(code, indent, line_count),
+        .Python => extract_python(code, indent, line_count),
+        .Go => extract_go(code, indent, line_count),
+        .C => extract_c_cpp(code, indent, line_count, false),
+        .Cpp => extract_c_cpp(code, indent, line_count, true),
+        .Shell => extract_shell(code, indent, line_count),
+        .Sql => extract_sql(code, line_count),
+        .Markdown => .None,
+    }
+}
+
+/// Extracts all structural symbols from `text` (using `pkg/syntax` incremental lexer state).
+pub fn extract_source(path: str, lang: Lang, text: str, pub_only: bool) -> FileMap {
+    let spans: Vec<syntax.Span> = Vec.with_capacity<syntax.Span>(32)
+    extract_source_reuse(path.clone(), lang, text, pub_only, mut spans)
+}
+
+/// Extracts all structural symbols from `text`, reusing caller-provided `spans` buffer across files.
+priv fn extract_source_reuse(move path: str, lang: Lang, text: str, pub_only: bool, mut spans: Vec<syntax.Span>) -> FileMap {
+    if lang is .Markdown {
+        return extract_markdown_file(move path, text, pub_only)
+    }
+    let symbols: Vec<Symbol> = []
+    let line_count: u64 = 0
+    let lexer: syntax.Lexer = syntax.start(syntax_name_for(path, lang))
+    let go_in_raw: bool = false
+    let go_in_block: bool = false
+    let dart_tsq: u8 = 0
+    let is_go: bool = lang is .Go
+    let is_dart: bool = lang is .Dart
+    let is_sql: bool = lang is .Sql
+
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(bytes, pos, n, '\n')
+        let end: u64 = nl
+        if end > pos && bytes[end - 1] == '\r' { end -= 1 }
+        line_count += 1
+        let line: view str = text[pos..end]
+        pos = if nl < n { nl + 1 } else { n }
+
+        let entry_state: syntax.State = lexer.state()
+        let is_normal: bool = entry_state is .Normal
+        let (indent, first_non_ws) = leading_indent_and_start(line)
+        // Fast-skip blank, pure single-line comment, and plain comment/string-free lines in .Normal state
+        if is_normal && !go_in_raw && !go_in_block && dart_tsq == 0u8 {
+            if first_non_ws == line.len() { continue }
+            let lb: [u8] = line
+            if is_pure_line_comment(lang, lb, first_non_ws) { continue }
+            if is_plain_code_line(lang, lb, first_non_ws) {
+                if is_go {
+                    if indent > 0 { continue }
+                } else if !is_sql && indent > 4 {
+                    continue
+                }
+                let code: view str = std.text.trim_end_view(line[first_non_ws..line.len()])
+                if dispatch_extract(lang, code, indent, line_count) is .Some(sym) {
+                    if !pub_only || sym.is_pub { symbols.push(sym) }
+                }
+                continue
+            }
+        }
+
+        let in_ml_non_code: bool = is_in_multiline_non_code(entry_state)
+        let was_go_raw: bool = go_in_raw
+        if is_go {
+            let (next_raw, next_block) = advance_go_raw_string(line, go_in_raw, go_in_block)
+            go_in_raw = next_raw
+            go_in_block = next_block
+        }
+        let was_dart_tsq: bool = dart_tsq != 0u8
+        if is_dart && !in_ml_non_code {
+            let (next_tsq, open_at) = advance_dart_triple_single(line, dart_tsq)
+            dart_tsq = next_tsq
+            if was_dart_tsq {
+                continue
+            }
+            if open_at is .Some(cut) {
+                line = line[0..cut]
+            }
+        }
+        syntax.lex_line(mut lexer, line, mut spans)
+        if was_go_raw || in_ml_non_code {
+            continue
+        }
+        // Early-exit by indentation before inspecting spans or running language extractors
+        if is_go {
+            if indent > 0 { continue }
+        } else if !is_sql && indent > 4 {
+            continue
+        }
+        let .Some(code) = code_slice_from_spans(line, spans.view_of()) else { continue }
+        if dispatch_extract(lang, code, indent, line_count) is .Some(sym) {
+            if !pub_only || sym.is_pub {
+                symbols.push(sym)
+            }
+        }
+    }
+
+    FileMap {
+        path,
+        lang: lang.name(),
+        lines: line_count,
+        symbols,
+    }
+}
+
+/// Aggregates per-language file, line, and symbol counts in alphabetical order
+/// using fixed 13-slot stack arrays (zero Map/sort allocations).
+pub fn compute_stats(files: Vec<FileMap>) -> Vec<LangStat> {
+    let f_cnt: [u64; 13] = [0; 13]
+    let l_cnt: [u64; 13] = [0; 13]
+    let s_cnt: [u64; 13] = [0; 13]
+    for f in files {
+        if lang_index_from_name(f.lang) is .Some(idx) {
+            f_cnt[idx] += 1
+            l_cnt[idx] += f.lines
+            s_cnt[idx] += f.symbols.len()
+        }
+    }
+    let out: Vec<LangStat> = Vec.with_capacity<LangStat>(LANG_COUNT)
+    for i in 0..LANG_COUNT {
+        if f_cnt[i] > 0 {
+            out.push(LangStat {
+                lang: lang_name_by_index(i),
+                files: f_cnt[i],
+                lines: l_cnt[i],
+                symbols: s_cnt[i],
+            })
+        }
+    }
+    out
+}
+
+/// Computes aggregate totals across mapped files.
+pub fn compute_totals(files: Vec<FileMap>) -> Totals {
+    let total_symbols: u64 = 0
+    let total_lines: u64 = 0
+    for f in files {
+        total_symbols += f.symbols.len()
+        total_lines += f.lines
+    }
+    Totals {
+        files: files.len(),
+        symbols: total_symbols,
+        lines: total_lines,
+    }
+}
+
+/// Formats compact agent-friendly default outline output.
+pub fn format_text(files: Vec<FileMap>, totals: Totals, pub_only: bool) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(256 + files.len() * 64 + totals.symbols * 48)
+    for f in files {
+        if pub_only && f.symbols.len() == 0 { continue }
+        out.push_str(f.path)
+        out.push_str(" (")
+        out.push_str(f.lang)
+        out.push_str(", ")
+        out.push_u64(f.lines)
+        out.push_str(" lines)\n")
+        for sym in f.symbols {
+            out.push_str("  L")
+            out.push_u64(sym.line)
+            out.push_str(": ")
+            out.push_str(sym.sig)
+            out.push_byte('\n')
+        }
+    }
+    out.push_str("summary: files=")
+    out.push_u64(totals.files)
+    out.push_str(" symbols=")
+    out.push_u64(totals.symbols)
+    out.push_str(" total_lines=")
+    out.push_u64(totals.lines)
+    out.push_byte('\n')
+    out.finish()
+}
+
+/// Formats `--stats` per-language summary table plus totals footer.
+pub fn format_stats_text(stats: Vec<LangStat>, totals: Totals) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(512)
+    out.push_str("lang       files  lines    symbols\n")
+    for st in stats {
+        out.push_str(st.lang)
+        let pad: u64 = if st.lang.len() < 11 { 11 - st.lang.len() } else { 1 }
+        for _ in 0..pad { out.push_byte(' ') }
+        out.push_u64(st.files)
+        out.push_str("  ")
+        out.push_u64(st.lines)
+        out.push_str("  ")
+        out.push_u64(st.symbols)
+        out.push_byte('\n')
+    }
+    out.push_str("summary: files=")
+    out.push_u64(totals.files)
+    out.push_str(" symbols=")
+    out.push_u64(totals.symbols)
+    out.push_str(" total_lines=")
+    out.push_u64(totals.lines)
+    out.push_byte('\n')
+    out.finish()
+}
+
+/// Formats `--json` output matching
+/// `{complete, truncated, searched_files, skipped_files, totals:{files,symbols,lines}, stats?:[...], files:[...]}`
+/// directly via `std.json.Writer` without cloning `files` or `stats`.
+pub fn format_json(
+    files: Vec<FileMap>,
+    totals: Totals,
+    stats: Vec<LangStat>,
+    status: bcore.ScanStatus,
+    searched_files: u64,
+    skipped_files: u64,
+) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512 + files.len() * 128)
+    w.begin_object()
+    w.field_bool("complete", status.is_complete())
+    w.field_bool("truncated", status.is_truncated())
+    w.field_u64("searched_files", searched_files)
+    w.field_u64("skipped_files", skipped_files)
+    w.field("totals", totals)
+    if stats.len() > 0 {
+        w.field("stats", stats)
+    }
+    w.field("files", files)
+    w.end_object()
+    w.newline()
+    w.finish()
+}

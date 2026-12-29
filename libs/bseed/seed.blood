@@ -1,0 +1,23 @@
+/// Fail-closed OS-seeded `std.crypto.SipKey` and `std.SecureMap` constructors.
+namespace bseed
+
+/// Returns an OS-seeded `SipKey` via `std.sys.Random`, failing closed with `std.os.Errno`
+/// when OS randomness is unavailable (never silently falls back to a fixed key).
+pub fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { std.os.Errno } {
+    std.crypto.SipKey.random()?
+}
+
+/// Creates a new `std.SecureMap` seeded from OS randomness (`std.sys.Random`), failing closed on `Errno`.
+pub fn secure_map<K, V>() -> std.SecureMap<K, V> needs { std.sys.Random } fails { std.os.Errno } {
+    std.SecureMap.with_key(random_sip_key()?)
+}
+
+/// Creates a new `std.SecureMap` with initial capacity `cap`, seeded from OS randomness, failing closed on `Errno`.
+pub fn secure_map_with_capacity<K, V>(cap: u64) -> std.SecureMap<K, V> needs { std.sys.Random } fails { std.os.Errno } {
+    std.SecureMap.with_key_and_capacity(random_sip_key()?, cap)
+}
+
+/// Formats a `std.os.Errno` raised while acquiring OS randomness.
+pub fn format_random_error(e: std.os.Errno) -> str {
+    "OS randomness unavailable (errno ${e.code})"
+}

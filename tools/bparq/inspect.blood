@@ -1,0 +1,2141 @@
+/// Apache Parquet metadata, schema, row-group, column statistics, and exact 128-bit sum
+/// inspection helpers for `bparq`.
+namespace bparq
+
+/// Typed failure modes for `bparq`.
+@derive(Eq, Show)
+pub enum Error {
+    Io { msg: str },
+    Parquet { msg: str },
+    Usage { msg: str },
+}
+
+/// Human-readable error message.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Io { msg } => msg.clone(),
+        .Parquet { msg } => msg.clone(),
+        .Usage { msg } => msg.clone(),
+    }
+}
+
+/// Formats `parquet.Error` into a concise, actionable message.
+pub fn format_parquet_error(e: parquet.Error) -> str {
+    match e {
+        .InvalidMagic => "invalid Parquet magic (expected PAR1 header and trailer)",
+        .Truncated => "truncated Parquet file or footer",
+        .InvalidFooterLength => "invalid Parquet footer length",
+        .InvalidThrift => "malformed Parquet Thrift metadata",
+        .DepthLimit => "Parquet Thrift nesting depth limit exceeded",
+        .Overflow => "integer overflow while decoding Parquet file",
+        .UnsupportedCodec { code } => "unsupported compression codec ($code)",
+        .UnsupportedEncoding { code } => "unsupported page encoding ($code)",
+        .UnsupportedType { code } => "unsupported physical type ($code)",
+        .UnsupportedSchema { msg } => "unsupported Parquet schema: $msg",
+        .InvalidSnappy => "invalid Snappy compressed page",
+        .InvalidZstd => "invalid Zstd compressed page",
+        .InvalidGzip => "invalid Gzip compressed page",
+        .InvalidBitWidth { width } => "invalid RLE/bit-packed width ($width)",
+        .InvalidRle => "invalid RLE stream",
+        .InvalidDictionary => "invalid dictionary page",
+        .InvalidPage => "invalid data page or column chunk",
+        .InvalidDelta => "invalid DELTA_BINARY_PACKED page",
+        .ColumnNotFound { name } => "column '$name' not found in schema",
+        .InvalidQuery { msg } => "invalid query: $msg",
+        .SizeLimit => "Parquet allocation or row-group size limit exceeded",
+    }
+}
+
+/// Human-readable compression codec name.
+pub fn codec_label(c: parquet.CompressionCodec) -> str {
+    match c {
+        .Uncompressed => "UNCOMPRESSED",
+        .Snappy => "SNAPPY",
+        .Gzip => "GZIP",
+        .Lzo => "LZO",
+        .Brotli => "BROTLI",
+        .Lz4 => "LZ4",
+        .Zstd => "ZSTD",
+        .Lz4Raw => "LZ4_RAW",
+    }
+}
+
+/// Human-readable page encoding name.
+pub fn encoding_label(enc: parquet.Encoding) -> str {
+    match enc {
+        .Plain => "PLAIN",
+        .PlainDictionary => "PLAIN_DICTIONARY",
+        .Rle => "RLE",
+        .BitPacked => "BIT_PACKED",
+        .DeltaBinaryPacked => "DELTA_BINARY_PACKED",
+        .DeltaLengthByteArray => "DELTA_LENGTH_BYTE_ARRAY",
+        .DeltaByteArray => "DELTA_BYTE_ARRAY",
+        .RleDictionary => "RLE_DICTIONARY",
+        .ByteStreamSplit => "BYTE_STREAM_SPLIT",
+    }
+}
+
+/// Human-readable Parquet `ConvertedType` label (with optional decimal precision/scale).
+pub fn converted_type_label(ct: i32, precision: Option<i32>, scale: Option<i32>) -> str {
+    match ct {
+        0 => "UTF8",
+        1 => "MAP",
+        2 => "MAP_KEY_VALUE",
+        3 => "LIST",
+        4 => "ENUM",
+        5 => match (precision, scale) {
+            (.Some(p), .Some(s)) => "DECIMAL($p,$s)",
+            (.Some(p), .None) => "DECIMAL($p)",
+            _ => "DECIMAL",
+        },
+        6 => "DATE",
+        7 => "TIME_MILLIS",
+        8 => "TIME_MICROS",
+        9 => "TIMESTAMP_MILLIS",
+        10 => "TIMESTAMP_MICROS",
+        11 => "UINT_8",
+        12 => "UINT_16",
+        13 => "UINT_32",
+        14 => "UINT_64",
+        15 => "INT_8",
+        16 => "INT_16",
+        17 => "INT_32",
+        18 => "INT_64",
+        19 => "JSON",
+        20 => "BSON",
+        21 => "INTERVAL",
+        _ => "CONVERTED_$ct",
+    }
+}
+
+/// Formats an exact 128-bit signed integer (`parquet.I128`) as base-10 text.
+pub fn i128_to_str(v: parquet.I128) -> str {
+    let b = std.bytes.Bytes.new()
+    v.push_decimal(mut b)
+    b.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+priv fn try_printable_utf8(raw: [u8]) -> Option<str> {
+    let s = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 0x20 && b != '\t') || b == 0x7f {
+            return .None
+        }
+    }
+    .Some(move s)
+}
+
+/// Formats arbitrary raw bytes as printable UTF-8 when valid, or `0x...` hex otherwise.
+pub fn format_bytes_value(raw: [u8]) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    if try_printable_utf8(raw) is .Some(text) {
+        return text
+    }
+    let out = std.bytes.Bytes.with_capacity(2 + raw.len() * 2)
+    out.push_str("0x")
+    bcore.push_hex(mut out, raw)
+    out.into_str_lossy()
+}
+
+/// Decodes a Parquet `Statistics` min/max byte payload according to the leaf column type.
+pub fn format_stat_bytes(raw: [u8], leaf: parquet.LeafColumn) -> str {
+    match leaf.phys_type {
+        .Boolean => {
+            if raw.len() >= 1 {
+                if raw[0] != 0 { "true" } else { "false" }
+            } else {
+                format_bytes_value(raw)
+            }
+        },
+        .Int32 => {
+            if raw.len() == 4 {
+                let u = std.bytes.load_u32_le(raw, 0)
+                if leaf.is_unsigned {
+                    std.text.show<u32>(u)
+                } else {
+                    std.text.show<i32>(u.to_i32())
+                }
+            } else {
+                format_bytes_value(raw)
+            }
+        },
+        .Int64 => {
+            if raw.len() == 8 {
+                let u = std.bytes.load_u64_le(raw, 0)
+                if leaf.is_unsigned {
+                    std.text.show<u64>(u)
+                } else {
+                    std.text.show<i64>(u.to_i64())
+                }
+            } else {
+                format_bytes_value(raw)
+            }
+        },
+        .Float => {
+            if raw.len() == 4 {
+                let bits = std.bytes.load_u32_le(raw, 0)
+                std.text.show<f32>(std.f32.from_bits(bits))
+            } else {
+                format_bytes_value(raw)
+            }
+        },
+        .Double => {
+            if raw.len() == 8 {
+                let bits = std.bytes.load_u64_le(raw, 0)
+                std.text.show<f64>(std.f64.from_bits(bits))
+            } else {
+                format_bytes_value(raw)
+            }
+        },
+        .ByteArray | .FixedLenByteArray | .Int96 => format_bytes_value(raw),
+    }
+}
+
+/// Column schema and aggregate storage summary for `bparq [info|schema]`.
+@derive(std.Json, Eq, Show)
+pub struct ColumnSchemaInfo {
+    pub index: u64,
+    pub name: str,
+    pub physical_type: str,
+    pub repetition: str,
+    pub converted_type: Option<str>,
+    pub is_unsigned: bool,
+    pub type_length: Option<i32>,
+    pub codecs: Vec<str>,
+    pub total_compressed_bytes: u64,
+    pub total_uncompressed_bytes: u64,
+}
+
+/// Footer key-value metadata entry.
+@derive(std.Json, Eq, Show)
+pub struct KeyValueInfo {
+    pub key: str,
+    pub value: Option<str>,
+}
+
+/// Report for `bparq [info|schema]`.
+@derive(std.Json, Eq, Show)
+pub struct SchemaReport {
+    pub file: str,
+    pub file_size: u64,
+    pub version: i32,
+    pub num_rows: i64,
+    pub num_row_groups: u64,
+    pub num_columns: u64,
+    pub created_by: Option<str>,
+    pub total_compressed_bytes: u64,
+    pub total_uncompressed_bytes: u64,
+    pub columns: Vec<ColumnSchemaInfo>,
+    pub key_value_metadata: Vec<KeyValueInfo>,
+}
+
+/// Per-column-chunk statistics summary inside a row group.
+@derive(std.Json, Eq, Show)
+pub struct ChunkStatsInfo {
+    pub null_count: Option<i64>,
+    pub distinct_count: Option<i64>,
+    pub min_value: Option<str>,
+    pub max_value: Option<str>,
+}
+
+/// Per-column chunk descriptor inside a row group.
+@derive(std.Json, Eq, Show)
+pub struct RowGroupColInfo {
+    pub index: u64,
+    pub name: str,
+    pub physical_type: str,
+    pub codec: str,
+    pub encodings: Vec<str>,
+    pub num_values: i64,
+    pub compressed_bytes: i64,
+    pub uncompressed_bytes: i64,
+    pub data_page_offset: i64,
+    pub dictionary_page_offset: Option<i64>,
+    pub stats: Option<ChunkStatsInfo>,
+}
+
+/// Per-row-group descriptor for `bparq rowgroups`.
+@derive(std.Json, Eq, Show)
+pub struct RowGroupInfo {
+    pub index: u64,
+    pub num_rows: i64,
+    pub total_byte_size: i64,
+    pub total_compressed_size: i64,
+    pub file_offset: Option<i64>,
+    pub columns: Vec<RowGroupColInfo>,
+}
+
+/// Report for `bparq rowgroups`.
+@derive(std.Json, Eq, Show)
+pub struct RowGroupsReport {
+    pub file: str,
+    pub num_rows: i64,
+    pub num_row_groups: u64,
+    pub row_groups: Vec<RowGroupInfo>,
+}
+
+/// Report for `bparq stats`.
+@derive(std.Json, Eq, Show)
+pub struct StatsReport {
+    pub file: str,
+    pub column: str,
+    pub col_index: u64,
+    pub physical_type: str,
+    pub is_unsigned: bool,
+    pub count: u64,
+    pub null_count: u64,
+    pub total_rows: u64,
+    pub min: Option<str>,
+    pub max: Option<str>,
+}
+
+/// Report for `bparq sum`.
+@derive(std.Json, Eq, Show)
+pub struct SumReport {
+    pub file: str,
+    pub column: str,
+    pub col_index: u64,
+    pub physical_type: str,
+    pub filtered: bool,
+    pub predicates: Vec<str>,
+    pub count: u64,
+    pub null_count: Option<u64>,
+    pub has_value: bool,
+    pub sum: str,
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    for x in xs {
+        if x == val {
+            return
+        }
+    }
+    xs.push(val.clone())
+}
+
+priv fn codec_bit(c: parquet.CompressionCodec) -> u8 {
+    match c {
+        .Uncompressed => 0u8,
+        .Snappy => 1u8,
+        .Gzip => 2u8,
+        .Lzo => 3u8,
+        .Brotli => 4u8,
+        .Lz4 => 5u8,
+        .Zstd => 6u8,
+        .Lz4Raw => 7u8,
+    }
+}
+
+priv fn codec_label_by_bit(b: u8) -> str {
+    match b {
+        0u8 => "UNCOMPRESSED",
+        1u8 => "SNAPPY",
+        2u8 => "GZIP",
+        3u8 => "LZO",
+        4u8 => "BROTLI",
+        5u8 => "LZ4",
+        6u8 => "ZSTD",
+        _ => "LZ4_RAW",
+    }
+}
+
+@derive(Copy)
+priv struct ColCodecTracker {
+    priv mask: u16,
+    priv len: u8,
+    priv order: [u8; 8],
+}
+
+priv fn ColCodecTracker.new() -> ColCodecTracker {
+    ColCodecTracker { mask: 0u16, len: 0u8, order: [0u8; 8] }
+}
+
+priv fn ColCodecTracker.record(mut t: ColCodecTracker, c: parquet.CompressionCodec) {
+    let idx = codec_bit(c)
+    let bit = 1u16 << idx.to_u16()
+    if (t.mask & bit) == 0u16 && t.len < 8u8 {
+        t.mask = t.mask | bit
+        t.order[t.len.to_u64()] = idx
+        t.len += 1u8
+    }
+}
+
+priv fn ColCodecTracker.to_labels(t: ColCodecTracker) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(t.len.to_u64())
+    for i in 0..t.len.to_u64() {
+        out.push(codec_label_by_bit(t.order[i]))
+    }
+    out
+}
+
+/// Maps each leaf column index to its real `SchemaElement` index in `meta.schema`,
+/// skipping the root element and any nested group nodes.
+priv fn collect_leaf_schema_indices(schema: [parquet.SchemaElement]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 1..schema.len() {
+        let se = schema[i]
+        if se.phys_type.is_some() && (se.num_children ?? 0) == 0 {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Inspects file metadata and full schema table from an in-memory Parquet byte slice.
+pub fn inspect_schema(file: str, data: [u8]) -> SchemaReport fails { Error } {
+    let meta = parquet.read_metadata_slice(data) catch {
+        e => fail .Parquet { msg: format_parquet_error(e) }
+    }
+
+    let num_cols = meta.leaves.len()
+    let leaf_schema_idx = collect_leaf_schema_indices(meta.schema.view_of())
+
+    // Row-major (RG outer, column inner) accumulation with saturating arithmetic.
+    let col_comp: Vec<u64> = Vec.filled(num_cols, 0u64)
+    let col_uncomp: Vec<u64> = Vec.filled(num_cols, 0u64)
+    let col_codecs: Vec<ColCodecTracker> = Vec.with_capacity(num_cols)
+    for _ in 0..num_cols {
+        col_codecs.push(ColCodecTracker.new())
+    }
+
+    for rg_i in 0..meta.row_groups.len() {
+        let rg = meta.row_groups[rg_i]
+        let lim = if rg.columns.len() < num_cols { rg.columns.len() } else { num_cols }
+        for ci in 0..lim {
+            if rg.columns[ci].meta_data is .Some(cm) {
+                let tr = col_codecs[ci]
+                tr.record(cm.codec)
+                col_codecs[ci] = tr
+                if cm.total_compressed_size > 0 {
+                    col_comp[ci] = std.u64.saturating_add(col_comp[ci], cm.total_compressed_size.to_u64())
+                }
+                if cm.total_uncompressed_size > 0 {
+                    col_uncomp[ci] = std.u64.saturating_add(col_uncomp[ci], cm.total_uncompressed_size.to_u64())
+                }
+            }
+        }
+    }
+
+    let columns: Vec<ColumnSchemaInfo> = Vec.with_capacity(num_cols)
+    let grand_comp: u64 = 0
+    let grand_uncomp: u64 = 0
+
+    for ci in 0..num_cols {
+        let leaf = meta.leaves[ci]
+        let conv: Option<str> = if ci < leaf_schema_idx.len() {
+            let se = meta.schema[leaf_schema_idx[ci]]
+            match se.converted_type {
+                .Some(ct) => .Some(converted_type_label(ct, se.precision, se.scale)),
+                .None => if leaf.is_unsigned { .Some("UNSIGNED") } else { .None },
+            }
+        } else if leaf.is_unsigned {
+            .Some("UNSIGNED")
+        } else {
+            .None
+        }
+        let tlen: Option<i32> = if leaf.type_length > 0 { .Some(leaf.type_length) } else { .None }
+        grand_comp = std.u64.saturating_add(grand_comp, col_comp[ci])
+        grand_uncomp = std.u64.saturating_add(grand_uncomp, col_uncomp[ci])
+
+        columns.push(ColumnSchemaInfo {
+            index: ci,
+            name: leaf.name.clone(),
+            physical_type: leaf.phys_type.label(),
+            repetition: leaf.repetition.label(),
+            converted_type: move conv,
+            is_unsigned: leaf.is_unsigned,
+            type_length: tlen,
+            codecs: col_codecs[ci].to_labels(),
+            total_compressed_bytes: col_comp[ci],
+            total_uncompressed_bytes: col_uncomp[ci],
+        })
+    }
+
+    let kvs: Vec<KeyValueInfo> = Vec.with_capacity(meta.key_value_metadata.len())
+    for kv in meta.key_value_metadata {
+        let val_opt: Option<str> = match kv.value {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        }
+        kvs.push(KeyValueInfo { key: kv.key.clone(), value: move val_opt })
+    }
+
+    let created_by: Option<str> = match meta.created_by {
+        .Some(c) => .Some(c.clone()),
+        .None => .None,
+    }
+
+    SchemaReport {
+        file: file.clone(),
+        file_size: data.len(),
+        version: meta.version,
+        num_rows: meta.num_rows,
+        num_row_groups: meta.row_groups.len(),
+        num_columns: num_cols,
+        created_by: move created_by,
+        total_compressed_bytes: grand_comp,
+        total_uncompressed_bytes: grand_uncomp,
+        columns: move columns,
+        key_value_metadata: move kvs,
+    }
+}
+
+priv fn build_chunk_stats(st: parquet.Statistics, leaf: parquet.LeafColumn) -> ChunkStatsInfo {
+    let min_val: Option<str> = if st.has_min_value {
+        .Some(format_stat_bytes(st.min_value.view_of(), leaf))
+    } else if st.has_legacy_min {
+        .Some(format_stat_bytes(st.legacy_min.view_of(), leaf))
+    } else {
+        .None
+    }
+    let max_val: Option<str> = if st.has_max_value {
+        .Some(format_stat_bytes(st.max_value.view_of(), leaf))
+    } else if st.has_legacy_max {
+        .Some(format_stat_bytes(st.legacy_max.view_of(), leaf))
+    } else {
+        .None
+    }
+    ChunkStatsInfo {
+        null_count: st.null_count,
+        distinct_count: st.distinct_count,
+        min_value: move min_val,
+        max_value: move max_val,
+    }
+}
+
+/// Inspects per-row-group sizes, row counts, and column chunk metadata/statistics.
+pub fn inspect_rowgroups(file: str, data: [u8]) -> RowGroupsReport fails { Error } {
+    let meta = parquet.read_metadata_slice(data) catch {
+        e => fail .Parquet { msg: format_parquet_error(e) }
+    }
+
+    let rgs: Vec<RowGroupInfo> = Vec.with_capacity(meta.row_groups.len())
+    for rg_i in 0..meta.row_groups.len() {
+        let rg = meta.row_groups[rg_i]
+        let cols: Vec<RowGroupColInfo> = Vec.with_capacity(rg.columns.len())
+        let sum_comp: i64 = 0
+        for ci in 0..rg.columns.len() {
+            if ci >= meta.leaves.len() { break }
+            let leaf = meta.leaves[ci]
+            if rg.columns[ci].meta_data is .Some(cm) {
+                sum_comp = std.i64.saturating_add(sum_comp, cm.total_compressed_size)
+                let encs: Vec<str> = Vec.with_capacity(cm.encodings.len())
+                for enc in cm.encodings {
+                    push_unique_str(mut encs, encoding_label(enc))
+                }
+                let st_info: Option<ChunkStatsInfo> = match cm.statistics {
+                    .Some(st) => .Some(build_chunk_stats(st, leaf)),
+                    .None => .None,
+                }
+                cols.push(RowGroupColInfo {
+                    index: ci,
+                    name: leaf.name.clone(),
+                    physical_type: leaf.phys_type.label(),
+                    codec: codec_label(cm.codec),
+                    encodings: move encs,
+                    num_values: cm.num_values,
+                    compressed_bytes: cm.total_compressed_size,
+                    uncompressed_bytes: cm.total_uncompressed_size,
+                    data_page_offset: cm.data_page_offset,
+                    dictionary_page_offset: cm.dictionary_page_offset,
+                    stats: move st_info,
+                })
+            }
+        }
+        let total_comp = match rg.total_compressed_size {
+            .Some(v) => v,
+            .None => sum_comp,
+        }
+        rgs.push(RowGroupInfo {
+            index: rg_i,
+            num_rows: rg.num_rows,
+            total_byte_size: rg.total_byte_size,
+            total_compressed_size: total_comp,
+            file_offset: rg.file_offset,
+            columns: move cols,
+        })
+    }
+
+    RowGroupsReport {
+        file: file.clone(),
+        num_rows: meta.num_rows,
+        num_row_groups: meta.row_groups.len(),
+        row_groups: move rgs,
+    }
+}
+
+/// Attempts O(row_groups) mathematical early-exit aggregation of `count`, `null_count`,
+/// `min`, and `max` directly from Parquet footer `Statistics`, without decompressing any
+/// data page. Returns `.None` (triggering full-page scan fallback) whenever any row group
+/// lacks valid modern stats with affirmative exactness flags (`is_min_value_exact == true`
+/// and `is_max_value_exact == true`), has NaN or zero-magnitude (`+0.0`/`-0.0`) floats,
+/// lacks required type-defined order, or has inconsistent/contradictory metadata bounds.
+priv fn try_stats_from_footer(
+    file: str,
+    data_len: u64,
+    meta: parquet.FileMetaData,
+    col_idx: u64,
+) -> Option<StatsReport> {
+    let leaf = meta.leaves[col_idx]
+    let pt = leaf.phys_type
+    if pt != .Int32 && pt != .Int64 && pt != .Double && pt != .ByteArray {
+        return .None
+    }
+    if leaf.repetition == .Repeated {
+        return .None
+    }
+
+    let total_count: u64 = 0
+    let total_nulls: u64 = 0
+    let has_int = false
+    let min_int: i64 = 0
+    let max_int: i64 = 0
+    let has_uint = false
+    let min_uint: u64 = 0
+    let max_uint: u64 = 0
+    let has_float = false
+    let min_float: f64 = 0.0
+    let max_float: f64 = 0.0
+    let has_bytes = false
+    let min_bytes: Vec<u8> = []
+    let max_bytes: Vec<u8> = []
+
+    for rg_i in 0..meta.row_groups.len() {
+        let rg = meta.row_groups[rg_i]
+        if rg.num_rows < 0 || col_idx >= rg.columns.len() {
+            return .None
+        }
+        if rg.columns[col_idx].file_path is .Some(_) {
+            return .None
+        }
+        let .Some(cm) = rg.columns[col_idx].meta_data else { return .None }
+        if cm.num_values != rg.num_rows {
+            return .None
+        }
+        // Validate chunk offset/size bounds inside file so truncated files still fail via scan.
+        let start_i: i64 = match cm.dictionary_page_offset {
+            .Some(doff) if doff > 0 && doff < cm.data_page_offset => doff,
+            _ => cm.data_page_offset,
+        }
+        if start_i < 0 || cm.total_compressed_size < 0 {
+            return .None
+        }
+        if rg.num_rows > 0 && start_i < 4 {
+            return .None
+        }
+        let start_u = start_i.to_u64()
+        let clen_u = cm.total_compressed_size.to_u64()
+        if start_u > data_len || clen_u > data_len - start_u {
+            return .None
+        }
+
+        if rg.num_rows == 0 {
+            continue
+        }
+        let .Some(st) = cm.statistics else { return .None }
+        let .Some(nc) = st.null_count else { return .None }
+        if nc < 0 || nc > rg.num_rows {
+            return .None
+        }
+        if leaf.repetition == .Required && nc > 0 {
+            return .None
+        }
+        let rg_nulls = nc.to_u64()
+        let rg_non_null = (rg.num_rows - nc).to_u64()
+        total_count = std.u64.saturating_add(total_count, rg_non_null)
+        total_nulls = std.u64.saturating_add(total_nulls, rg_nulls)
+        if rg_non_null == 0 {
+            if st.has_min_value || st.has_max_value {
+                return .None
+            }
+            continue
+        }
+
+        if !st.has_min_value || !st.has_max_value {
+            return .None
+        }
+        // Per Apache Parquet spec, min_value/max_value may be truncated or approximate
+        // unless is_min_value_exact == true AND is_max_value_exact == true.
+        if st.is_min_value_exact != .Some(true) || st.is_max_value_exact != .Some(true) {
+            return .None
+        }
+
+        if pt == .Int32 {
+            if st.min_value.len() != 4 || st.max_value.len() != 4 { return .None }
+            if leaf.is_unsigned {
+                if !leaf.has_type_defined_order { return .None }
+                let mn = std.bytes.load_u32_le(st.min_value, 0).to_u64()
+                let mx = std.bytes.load_u32_le(st.max_value, 0).to_u64()
+                if mn > mx { return .None }
+                if !has_uint || mn < min_uint { min_uint = mn }
+                if !has_uint || mx > max_uint { max_uint = mx }
+                has_uint = true
+            } else {
+                let mn = std.bytes.load_i32_le(st.min_value, 0).to_i64()
+                let mx = std.bytes.load_i32_le(st.max_value, 0).to_i64()
+                if mn > mx { return .None }
+                if !has_int || mn < min_int { min_int = mn }
+                if !has_int || mx > max_int { max_int = mx }
+                has_int = true
+            }
+        } else if pt == .Int64 {
+            if st.min_value.len() != 8 || st.max_value.len() != 8 { return .None }
+            if leaf.is_unsigned {
+                if !leaf.has_type_defined_order { return .None }
+                let mn = std.bytes.load_u64_le(st.min_value, 0)
+                let mx = std.bytes.load_u64_le(st.max_value, 0)
+                if mn > mx { return .None }
+                if !has_uint || mn < min_uint { min_uint = mn }
+                if !has_uint || mx > max_uint { max_uint = mx }
+                has_uint = true
+            } else {
+                let mn = std.bytes.load_i64_le(st.min_value, 0)
+                let mx = std.bytes.load_i64_le(st.max_value, 0)
+                if mn > mx { return .None }
+                if !has_int || mn < min_int { min_int = mn }
+                if !has_int || mx > max_int { max_int = mx }
+                has_int = true
+            }
+        } else if pt == .Double {
+            if !leaf.has_type_defined_order || st.min_value.len() != 8 || st.max_value.len() != 8 {
+                return .None
+            }
+            let mn_bits = std.bytes.load_u64_le(st.min_value, 0)
+            let mx_bits = std.bytes.load_u64_le(st.max_value, 0)
+            let mn = std.f64.from_bits(mn_bits)
+            let mx = std.f64.from_bits(mx_bits)
+            if std.f64.is_nan(mn) || std.f64.is_nan(mx) || mn > mx { return .None }
+            // Parquet TYPE_ORDER allows writers to emit +0.0 for max_value (or -0.0 for
+            // min_value) even when the page contains the opposite sign of zero.
+            if (mn_bits & 0x7fff_ffff_ffff_ffffu64) == 0u64 || (mx_bits & 0x7fff_ffff_ffff_ffffu64) == 0u64 {
+                return .None
+            }
+            if !has_float || mn < min_float { min_float = mn }
+            if !has_float || mx > max_float { max_float = mx }
+            has_float = true
+        } else if pt == .ByteArray {
+            if !leaf.has_type_defined_order || leaf.is_non_lex_bytes { return .None }
+            if std.bytes.cmp(st.min_value, st.max_value) == .Greater { return .None }
+            if !has_bytes || std.bytes.cmp(st.min_value, min_bytes) == .Less {
+                min_bytes.clear()
+                min_bytes.push_bytes(st.min_value)
+            }
+            if !has_bytes || std.bytes.cmp(st.max_value, max_bytes) == .Greater {
+                max_bytes.clear()
+                max_bytes.push_bytes(st.max_value)
+            }
+            has_bytes = true
+        } else {
+            return .None
+        }
+    }
+
+    let min_opt: Option<str> = if leaf.is_unsigned && has_uint {
+        .Some(std.text.show<u64>(min_uint))
+    } else if has_int {
+        .Some(std.text.show<i64>(min_int))
+    } else if has_float {
+        .Some(std.text.show<f64>(min_float))
+    } else if has_bytes {
+        .Some(format_bytes_value(min_bytes.view_of()))
+    } else {
+        .None
+    }
+
+    let max_opt: Option<str> = if leaf.is_unsigned && has_uint {
+        .Some(std.text.show<u64>(max_uint))
+    } else if has_int {
+        .Some(std.text.show<i64>(max_int))
+    } else if has_float {
+        .Some(std.text.show<f64>(max_float))
+    } else if has_bytes {
+        .Some(format_bytes_value(max_bytes.view_of()))
+    } else {
+        .None
+    }
+
+    .Some(StatsReport {
+        file: file.clone(),
+        column: leaf.name.clone(),
+        col_index: col_idx,
+        physical_type: leaf.phys_type.label(),
+        is_unsigned: leaf.is_unsigned,
+        count: total_count,
+        null_count: total_nulls,
+        total_rows: std.u64.saturating_add(total_count, total_nulls),
+        min: move min_opt,
+        max: move max_opt,
+    })
+}
+
+priv fn stats_from_full_scan(
+    file: str,
+    data: [u8],
+    meta: parquet.FileMetaData,
+    col_idx: u64,
+) -> StatsReport fails { Error } {
+    let leaf = meta.leaves[col_idx]
+    let st = parquet.stats_column_slice(data, meta, col_idx) catch {
+        e => fail .Parquet { msg: format_parquet_error(e) }
+    }
+
+    let min_opt: Option<str> = if leaf.is_unsigned && st.has_uint {
+        .Some(std.text.show<u64>(st.min_uint))
+    } else if st.has_int {
+        .Some(std.text.show<i64>(st.min_int))
+    } else if st.has_float {
+        .Some(std.text.show<f64>(st.min_float))
+    } else if st.has_bytes {
+        .Some(format_bytes_value(st.min_bytes.view_of()))
+    } else {
+        .None
+    }
+
+    let max_opt: Option<str> = if leaf.is_unsigned && st.has_uint {
+        .Some(std.text.show<u64>(st.max_uint))
+    } else if st.has_int {
+        .Some(std.text.show<i64>(st.max_int))
+    } else if st.has_float {
+        .Some(std.text.show<f64>(st.max_float))
+    } else if st.has_bytes {
+        .Some(format_bytes_value(st.max_bytes.view_of()))
+    } else {
+        .None
+    }
+
+    StatsReport {
+        file: file.clone(),
+        column: leaf.name.clone(),
+        col_index: col_idx,
+        physical_type: leaf.phys_type.label(),
+        is_unsigned: leaf.is_unsigned,
+        count: st.count,
+        null_count: st.nulls,
+        total_rows: std.u64.saturating_add(st.count, st.nulls),
+        min: move min_opt,
+        max: move max_opt,
+    }
+}
+
+/// Computes exact count, null_count, min, and max by forcing a full data-page scan (for differential testing).
+priv fn inspect_stats_full_scan(file: str, data: [u8], col_name: str) -> StatsReport fails { Error } {
+    let meta = parquet.read_metadata_slice(data) catch {
+        e => fail .Parquet { msg: format_parquet_error(e) }
+    }
+    let col_idx = parquet.find_column(meta, col_name) catch {
+        e => fail .Parquet { msg: format_parquet_error(e) }
+    }
+    stats_from_full_scan(file, data, meta, col_idx)?
+}
+
+/// Computes exact count, null_count, min, and max for a single column, taking the O(RG)
+/// footer-statistics fast path when mathematically sound and falling back to full-page scan otherwise.
+pub fn inspect_stats(file: str, data: [u8], col_name: str) -> StatsReport fails { Error } {
+    let meta = parquet.read_metadata_slice(data) catch {
+        e => fail .Parquet { msg: format_parquet_error(e) }
+    }
+    let col_idx = parquet.find_column(meta, col_name) catch {
+        e => fail .Parquet { msg: format_parquet_error(e) }
+    }
+    if try_stats_from_footer(file, data.len(), meta, col_idx) is .Some(fast) {
+        return fast
+    }
+    stats_from_full_scan(file, data, meta, col_idx)?
+}
+
+/// Splits a `--where` predicate expression into `(col_name, op, raw_value)`.
+/// Supports `!=`, `<=`, `>=`, `==`, `=`, `<`, `>`.
+pub fn split_predicate_expr(expr: str) -> (str, parquet.CmpOp, str) fails { Error } {
+    let n = expr.len()
+    let i: u64 = 0
+    while i < n {
+        let b = expr.byte(i)
+        if b == '!' && i + 1 < n && expr.byte(i + 1) == '=' {
+            let lhs = expr[0..i].trim()
+            let rhs = expr[i + 2..n].trim()
+            if lhs.is_empty() || rhs.is_empty() {
+                fail .Usage { msg: "invalid --where expression '$expr': expected COL!=VALUE" }
+            }
+            return (move lhs, .Ne, move rhs)
+        }
+        if b == '<' {
+            if i + 1 < n && expr.byte(i + 1) == '=' {
+                let lhs = expr[0..i].trim()
+                let rhs = expr[i + 2..n].trim()
+                if lhs.is_empty() || rhs.is_empty() {
+                    fail .Usage { msg: "invalid --where expression '$expr': expected COL<=VALUE" }
+                }
+                return (move lhs, .Le, move rhs)
+            }
+            let lhs = expr[0..i].trim()
+            let rhs = expr[i + 1..n].trim()
+            if lhs.is_empty() || rhs.is_empty() {
+                fail .Usage { msg: "invalid --where expression '$expr': expected COL<VALUE" }
+            }
+            return (move lhs, .Lt, move rhs)
+        }
+        if b == '>' {
+            if i + 1 < n && expr.byte(i + 1) == '=' {
+                let lhs = expr[0..i].trim()
+                let rhs = expr[i + 2..n].trim()
+                if lhs.is_empty() || rhs.is_empty() {
+                    fail .Usage { msg: "invalid --where expression '$expr': expected COL>=VALUE" }
+                }
+                return (move lhs, .Ge, move rhs)
+            }
+            let lhs = expr[0..i].trim()
+            let rhs = expr[i + 1..n].trim()
+            if lhs.is_empty() || rhs.is_empty() {
+                fail .Usage { msg: "invalid --where expression '$expr': expected COL>VALUE" }
+            }
+            return (move lhs, .Gt, move rhs)
+        }
+        if b == '=' {
+            let rhs_start = if i + 1 < n && expr.byte(i + 1) == '=' { i + 2 } else { i + 1 }
+            let lhs = expr[0..i].trim()
+            let rhs = expr[rhs_start..n].trim()
+            if lhs.is_empty() || rhs.is_empty() {
+                fail .Usage { msg: "invalid --where expression '$expr': expected COL=VALUE" }
+            }
+            return (move lhs, .Eq, move rhs)
+        }
+        i += 1
+    }
+    fail .Usage { msg: "invalid --where expression '$expr': missing operator (=, !=, <, <=, >, >=)" }
+}
+
+priv fn strip_quotes(s: str) -> str {
+    if s.len() >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return s[1..s.len() - 1].clone()
+        }
+    }
+    s.clone()
+}
+
+/// Extended predicate value supporting unsigned `u64 > i64::MAX`, `Float` (f32), and `Boolean`
+/// in addition to `parquet.PredValue`'s built-in `Int`/`Float`/`Bytes`.
+priv enum ExtPredValue {
+    Int { v: i64 },
+    Uint { v: u64 },
+    Float32 { v: f32 },
+    Float64 { v: f64 },
+    Bool { v: bool },
+    Bytes { v: Vec<u8> },
+}
+
+priv struct ExtPred {
+    priv col_index: u64,
+    priv op: parquet.CmpOp,
+    priv value: ExtPredValue,
+}
+
+priv fn parse_bool_literal(raw: str) -> Option<bool> {
+    if std.text.eq_ignore_ascii_case(raw, "true") || raw == "1" { return .Some(true) }
+    if std.text.eq_ignore_ascii_case(raw, "false") || raw == "0" { return .Some(false) }
+    .None
+}
+
+priv fn parse_ext_predicate(meta: parquet.FileMetaData, expr: str) -> (ExtPred, Option<parquet.Predicate>) fails { Error } {
+    let (col_name, op, rhs) = split_predicate_expr(expr)?
+    let col_idx = parquet.find_column(meta, col_name) catch {
+        e => fail .Parquet { msg: format_parquet_error(e) }
+    }
+    let leaf = meta.leaves[col_idx]
+    let pt = leaf.phys_type
+    match pt {
+        .Int32 | .Int64 => {
+            if leaf.is_unsigned && !rhs.starts_with("-") {
+                let u = std.num.parse_u64(rhs) catch {
+                    std.Malformed { .. } => fail .Usage { msg: "invalid unsigned integer predicate value '$rhs' for column '$col_name'" },
+                    std.Overflow { .. } => fail .Usage { msg: "integer overflow in predicate value '$rhs' for column '$col_name'" },
+                }
+                if u <= std.i64.MAX.to_u64() {
+                    let v = u.to_i64()
+                    return (
+                        ExtPred { col_index: col_idx, op, value: .Int { v } },
+                        .Some(parquet.Predicate { col_index: col_idx, op, value: .Int { v } }),
+                    )
+                }
+                return (ExtPred { col_index: col_idx, op, value: .Uint { v: u } }, .None)
+            }
+            let v = std.num.parse_i64(rhs) catch {
+                std.Malformed { .. } => fail .Usage { msg: "invalid integer predicate value '$rhs' for column '$col_name'" },
+                std.Overflow { .. } => fail .Usage { msg: "integer overflow in predicate value '$rhs' for column '$col_name'" },
+            }
+            (
+                ExtPred { col_index: col_idx, op, value: .Int { v } },
+                .Some(parquet.Predicate { col_index: col_idx, op, value: .Int { v } }),
+            )
+        },
+        .Double => {
+            let v = std.num.parse_f64(rhs) catch {
+                std.Malformed { .. } => fail .Usage { msg: "invalid float predicate value '$rhs' for column '$col_name'" }
+            }
+            (
+                ExtPred { col_index: col_idx, op, value: .Float64 { v } },
+                .Some(parquet.Predicate { col_index: col_idx, op, value: .Float { v } }),
+            )
+        },
+        .Float => {
+            let v = std.num.parse_f64(rhs) catch {
+                std.Malformed { .. } => fail .Usage { msg: "invalid float predicate value '$rhs' for column '$col_name'" }
+            }
+            (ExtPred { col_index: col_idx, op, value: .Float32 { v: v.to_f32() } }, .None)
+        },
+        .Boolean => {
+            let .Some(b) = parse_bool_literal(rhs) else {
+                fail .Usage { msg: "invalid boolean predicate value '$rhs' for column '$col_name' (expected true/false/1/0)" }
+            }
+            (ExtPred { col_index: col_idx, op, value: .Bool { v: b } }, .None)
+        },
+        .ByteArray => {
+            let text = strip_quotes(rhs)
+            let bytes = std.bytes.of_str(text)
+            let bytes2 = bytes.clone()
+            (
+                ExtPred { col_index: col_idx, op, value: .Bytes { v: move bytes } },
+                .Some(parquet.Predicate { col_index: col_idx, op, value: .Bytes { v: move bytes2 } }),
+            )
+        },
+        _ => fail .Usage { msg: "column '$col_name' (${pt.label()}) is not supported in --where predicates" },
+    }
+}
+
+/// Pure-Blood Snappy block decompressor for extended predicate evaluation.
+priv fn decompress_snappy_block(src: [u8], expected_len: u64) -> Vec<u8> fails { Error } {
+    if expected_len > parquet.MAX_PAGE_BYTES {
+        fail .Parquet { msg: "Parquet allocation or row-group size limit exceeded" }
+    }
+    let pos: u64 = 0
+    let shift: u64 = 0
+    let uncomp_len: u64 = 0
+    loop {
+        if pos >= src.len() || shift >= 64 {
+            fail .Parquet { msg: "invalid Snappy compressed page" }
+        }
+        let b = src[pos].to_u64()
+        if shift == 63 && b > 1 {
+            fail .Parquet { msg: "invalid Snappy compressed page" }
+        }
+        pos += 1
+        uncomp_len = uncomp_len | ((b & 0x7f) << shift)
+        if (b & 0x80) == 0 { break }
+        shift += 7
+    }
+    if uncomp_len > parquet.MAX_PAGE_BYTES {
+        fail .Parquet { msg: "Parquet allocation or row-group size limit exceeded" }
+    }
+    if uncomp_len != expected_len {
+        fail .Parquet { msg: "invalid Snappy compressed page" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(uncomp_len)
+    while pos < src.len() {
+        let tag = src[pos].to_u64()
+        pos += 1
+        let kind = tag & 3
+        if kind == 0 {
+            let code = tag >> 2
+            let lit_len: u64 = if code < 60 {
+                code + 1
+            } else {
+                let extra = code - 59
+                if extra > 4 || extra > src.len() - pos {
+                    fail .Parquet { msg: "invalid Snappy compressed page" }
+                }
+                let n: u64 = 0
+                for k in 0..extra {
+                    n = n | (src[pos + k].to_u64() << (k * 8))
+                }
+                pos += extra
+                n + 1
+            }
+            if lit_len > src.len() - pos || lit_len > uncomp_len - out.len() {
+                fail .Parquet { msg: "invalid Snappy compressed page" }
+            }
+            out.push_bytes(src[pos..pos + lit_len])
+            pos += lit_len
+        } else {
+            let (copy_len, offset): (u64, u64) = if kind == 1 {
+                if pos >= src.len() { fail .Parquet { msg: "invalid Snappy compressed page" } }
+                let len = ((tag >> 2) & 7) + 4
+                let off = ((tag & 0xe0) << 3) | src[pos].to_u64()
+                pos += 1
+                (len, off)
+            } else if kind == 2 {
+                if src.len() - pos < 2 { fail .Parquet { msg: "invalid Snappy compressed page" } }
+                let len = (tag >> 2) + 1
+                let off = src[pos].to_u64() | (src[pos + 1].to_u64() << 8)
+                pos += 2
+                (len, off)
+            } else {
+                if src.len() - pos < 4 { fail .Parquet { msg: "invalid Snappy compressed page" } }
+                let len = (tag >> 2) + 1
+                let off = std.bytes.load_u32_le(src, pos).to_u64()
+                pos += 4
+                (len, off)
+            }
+            if offset == 0 || offset > out.len() || copy_len > uncomp_len - out.len() {
+                fail .Parquet { msg: "invalid Snappy compressed page" }
+            }
+            for _ in 0..copy_len {
+                let b = out[out.len() - offset]
+                out.push(b)
+            }
+        }
+    }
+    if out.len() != uncomp_len {
+        fail .Parquet { msg: "invalid Snappy compressed page" }
+    }
+    out
+}
+
+priv fn decompress_page_body(codec: parquet.CompressionCodec, body: [u8], uncomp_len: u64) -> Vec<u8> fails { Error } {
+    if uncomp_len > parquet.MAX_PAGE_BYTES || body.len() > parquet.MAX_PAGE_BYTES {
+        fail .Parquet { msg: "Parquet allocation or row-group size limit exceeded" }
+    }
+    match codec {
+        .Uncompressed => {
+            if body.len() != uncomp_len {
+                fail .Parquet { msg: "invalid data page or column chunk" }
+            }
+            let out: Vec<u8> = Vec.with_capacity(body.len())
+            out.push_bytes(body)
+            out
+        },
+        .Snappy => decompress_snappy_block(body, uncomp_len)?,
+        .Zstd => std.compress.zstd.decompress(body, uncomp_len) catch {
+            _ => fail .Parquet { msg: "invalid Zstd compressed page" }
+        },
+        .Gzip => std.compress.gzip.decompress(body, uncomp_len) catch {
+            _ => fail .Parquet { msg: "invalid Gzip compressed page" }
+        },
+        _ => fail .Parquet { msg: "unsupported compression codec (${codec_label(codec)}) in extended predicate scan" },
+    }
+}
+
+@derive(Copy)
+priv struct MiniPageHeader {
+    priv page_type: i32,
+    priv uncomp_size: u64,
+    priv comp_size: u64,
+    priv num_values: u64,
+    priv encoding: i32,
+    priv def_len: u64,
+    priv rep_len: u64,
+    priv v2_num_nulls: u64,
+    priv v2_compressed: bool,
+    priv has_dict_hdr: bool,
+}
+
+priv fn read_thrift_uvarint(buf: [u8], mut pos: u64) -> u64 fails { Error } {
+    let shift: u64 = 0
+    let acc: u64 = 0
+    loop {
+        if pos >= buf.len() || shift >= 64 {
+            fail .Parquet { msg: "malformed Parquet Thrift metadata" }
+        }
+        let b = buf[pos].to_u64()
+        pos += 1
+        acc = acc | ((b & 0x7f) << shift)
+        if (b & 0x80) == 0 { return acc }
+        shift += 7
+    }
+}
+
+priv fn unzigzag_i64(u: u64) -> i64 {
+    ((u >> 1).to_i64()) ^ (0i64 - (u & 1).to_i64())
+}
+
+priv fn skip_thrift_value(buf: [u8], mut pos: u64, wt: u8, depth: u64) fails { Error } {
+    if depth > 16 { fail .Parquet { msg: "Parquet Thrift nesting depth limit exceeded" } }
+    if wt == 1 || wt == 2 { return }
+    if wt == 3 {
+        if pos >= buf.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+        pos += 1
+        return
+    }
+    if wt == 4 || wt == 5 || wt == 6 {
+        let _ = read_thrift_uvarint(buf, mut pos)?
+        return
+    }
+    if wt == 7 {
+        if buf.len() - pos < 8 { fail .Parquet { msg: "truncated Parquet file or footer" } }
+        pos += 8
+        return
+    }
+    if wt == 8 {
+        let n = read_thrift_uvarint(buf, mut pos)?
+        if n > buf.len() - pos { fail .Parquet { msg: "truncated Parquet file or footer" } }
+        pos += n
+        return
+    }
+    if wt == 9 || wt == 10 {
+        if pos >= buf.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+        let hdr = buf[pos]
+        pos += 1
+        let sz_nib = hdr >> 4
+        let elem_wt = hdr & 0x0f
+        let count = if sz_nib == 15 { read_thrift_uvarint(buf, mut pos)? } else { sz_nib.to_u64() }
+        for _ in 0..count {
+            skip_thrift_value(buf, mut pos, elem_wt, depth + 1)?
+        }
+        return
+    }
+    if wt == 12 {
+        let last_id: i64 = 0
+        loop {
+            if pos >= buf.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+            let hdr = buf[pos]
+            pos += 1
+            if hdr == 0 { return }
+            let delta = (hdr >> 4).to_i64()
+            let fwt = hdr & 0x0f
+            if delta == 0 {
+                last_id = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?)
+            } else {
+                last_id += delta
+            }
+            let _ = last_id
+            skip_thrift_value(buf, mut pos, fwt, depth + 1)?
+        }
+    }
+    fail .Parquet { msg: "malformed Parquet Thrift metadata" }
+}
+
+priv fn read_mini_page_header(buf: [u8], mut pos: u64) -> MiniPageHeader fails { Error } {
+    let page_type: i32 = -1
+    let uncomp_size: u64 = 0
+    let comp_size: u64 = 0
+    let num_values: u64 = 0
+    let encoding: i32 = 0
+    let def_len: u64 = 0
+    let rep_len: u64 = 0
+    let v2_num_nulls: u64 = 0
+    let v2_compressed: bool = true
+    let has_dict_hdr: bool = false
+    let last_id: i64 = 0
+    loop {
+        if pos >= buf.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+        let hdr = buf[pos]
+        pos += 1
+        if hdr == 0 { break }
+        let delta = (hdr >> 4).to_i64()
+        let wt = hdr & 0x0f
+        let fid = if delta == 0 { unzigzag_i64(read_thrift_uvarint(buf, mut pos)?) } else { last_id + delta }
+        last_id = fid
+        if fid == 1 && wt == 5 {
+            page_type = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?).to_i32()
+        } else if fid == 2 && wt == 5 {
+            let v = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?)
+            if v < 0 { fail .Parquet { msg: "invalid data page or column chunk" } }
+            uncomp_size = v.to_u64()
+        } else if fid == 3 && wt == 5 {
+            let v = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?)
+            if v < 0 { fail .Parquet { msg: "invalid data page or column chunk" } }
+            comp_size = v.to_u64()
+        } else if fid == 5 && wt == 12 {
+            // DataPageHeader V1
+            let v1_last: i64 = 0
+            loop {
+                if pos >= buf.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                let h2 = buf[pos]
+                pos += 1
+                if h2 == 0 { break }
+                let d2 = (h2 >> 4).to_i64()
+                let wt2 = h2 & 0x0f
+                let f2 = if d2 == 0 { unzigzag_i64(read_thrift_uvarint(buf, mut pos)?) } else { v1_last + d2 }
+                v1_last = f2
+                if f2 == 1 && wt2 == 5 {
+                    let v = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?)
+                    if v < 0 { fail .Parquet { msg: "invalid data page or column chunk" } }
+                    num_values = v.to_u64()
+                } else if f2 == 2 && wt2 == 5 {
+                    encoding = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?).to_i32()
+                } else {
+                    skip_thrift_value(buf, mut pos, wt2, 1)?
+                }
+            }
+        } else if fid == 7 && wt == 12 {
+            // DictionaryPageHeader
+            has_dict_hdr = true
+            let dl_last: i64 = 0
+            loop {
+                if pos >= buf.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                let h2 = buf[pos]
+                pos += 1
+                if h2 == 0 { break }
+                let d2 = (h2 >> 4).to_i64()
+                let wt2 = h2 & 0x0f
+                let f2 = if d2 == 0 { unzigzag_i64(read_thrift_uvarint(buf, mut pos)?) } else { dl_last + d2 }
+                dl_last = f2
+                if f2 == 1 && wt2 == 5 {
+                    let v = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?)
+                    if v < 0 { fail .Parquet { msg: "invalid dictionary page" } }
+                    num_values = v.to_u64()
+                } else if f2 == 2 && wt2 == 5 {
+                    encoding = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?).to_i32()
+                } else {
+                    skip_thrift_value(buf, mut pos, wt2, 1)?
+                }
+            }
+        } else if fid == 8 && wt == 12 {
+            // DataPageHeader V2
+            let v2_last: i64 = 0
+            loop {
+                if pos >= buf.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                let h2 = buf[pos]
+                pos += 1
+                if h2 == 0 { break }
+                let d2 = (h2 >> 4).to_i64()
+                let wt2 = h2 & 0x0f
+                let f2 = if d2 == 0 { unzigzag_i64(read_thrift_uvarint(buf, mut pos)?) } else { v2_last + d2 }
+                v2_last = f2
+                if f2 == 1 && wt2 == 5 {
+                    let v = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?)
+                    if v < 0 { fail .Parquet { msg: "invalid data page or column chunk" } }
+                    num_values = v.to_u64()
+                } else if f2 == 2 && wt2 == 5 {
+                    let v = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?)
+                    if v < 0 { fail .Parquet { msg: "invalid data page or column chunk" } }
+                    v2_num_nulls = v.to_u64()
+                } else if f2 == 4 && wt2 == 5 {
+                    encoding = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?).to_i32()
+                } else if f2 == 5 && wt2 == 5 {
+                    let v = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?)
+                    if v < 0 { fail .Parquet { msg: "invalid data page or column chunk" } }
+                    def_len = v.to_u64()
+                } else if f2 == 6 && wt2 == 5 {
+                    let v = unzigzag_i64(read_thrift_uvarint(buf, mut pos)?)
+                    if v < 0 { fail .Parquet { msg: "invalid data page or column chunk" } }
+                    rep_len = v.to_u64()
+                } else if f2 == 7 && (wt2 == 1 || wt2 == 2) {
+                    v2_compressed = wt2 == 1
+                } else {
+                    skip_thrift_value(buf, mut pos, wt2, 1)?
+                }
+            }
+        } else {
+            skip_thrift_value(buf, mut pos, wt, 1)?
+        }
+    }
+    if uncomp_size > parquet.MAX_PAGE_BYTES || comp_size > parquet.MAX_PAGE_BYTES || num_values > parquet.MAX_PAGE_VALUES || def_len > parquet.MAX_PAGE_BYTES || rep_len > parquet.MAX_PAGE_BYTES {
+        fail .Parquet { msg: "Parquet allocation or row-group size limit exceeded" }
+    }
+    MiniPageHeader { page_type, uncomp_size, comp_size, num_values, encoding, def_len, rep_len, v2_num_nulls, v2_compressed, has_dict_hdr }
+}
+
+/// Decodes 1-bit RLE/bit-packed definition levels into `out_valid` (1 bool per row).
+priv fn decode_def_levels_1bit(raw: [u8], count: u64, mut out_valid: Vec<bool>) fails { Error } {
+    out_valid.clear()
+    let pos: u64 = 0
+    while out_valid.len() < count {
+        let hdr = read_thrift_uvarint(raw, mut pos)?
+        if (hdr & 1) == 0 {
+            let run_len = hdr >> 1
+            if run_len == 0 || pos >= raw.len() { fail .Parquet { msg: "invalid RLE stream" } }
+            let bit = (raw[pos] & 1) != 0
+            pos += 1
+            for _ in 0..run_len {
+                if out_valid.len() >= count { break }
+                out_valid.push(bit)
+            }
+        } else {
+            let groups = hdr >> 1
+            let nbytes = groups
+            if groups == 0 || nbytes > raw.len() - pos { fail .Parquet { msg: "invalid RLE stream" } }
+            for bi in 0..nbytes {
+                let byte = raw[pos + bi]
+                for bit_i in 0u64..8u64 {
+                    if out_valid.len() >= count { break }
+                    out_valid.push(((byte >> bit_i.to_u8()) & 1u8) != 0u8)
+                }
+            }
+            pos += nbytes
+        }
+    }
+}
+
+/// Decoded dictionary table shared by extended predicate evaluation and selected-row summing.
+priv struct ExtDict {
+    priv loaded: bool,
+    priv count: u64,
+    priv raw32: Vec<u32>,
+    priv raw64: Vec<u64>,
+    priv str_data: Vec<u8>,
+    priv str_off: Vec<u64>,
+}
+
+priv fn ExtDict.new() -> ExtDict {
+    ExtDict {
+        loaded: false,
+        count: 0,
+        raw32: [],
+        raw64: [],
+        str_data: [],
+        str_off: [],
+    }
+}
+
+/// Decodes a Parquet `DICTIONARY_PAGE` payload into `dict` with strict bounds and OOM caps.
+priv fn load_ext_dictionary_page(
+    ph: MiniPageHeader,
+    body: [u8],
+    codec: parquet.CompressionCodec,
+    pt: parquet.PhysicalType,
+    mut dict: ExtDict,
+) fails { Error } {
+    if !ph.has_dict_hdr {
+        fail .Parquet { msg: "invalid dictionary page" }
+    }
+    if ph.encoding != 0 && ph.encoding != 2 {
+        fail .Parquet { msg: "unsupported page encoding (${ph.encoding})" }
+    }
+    let count = ph.num_values
+    if count > parquet.MAX_PAGE_VALUES {
+        fail .Parquet { msg: "Parquet allocation or row-group size limit exceeded" }
+    }
+    let payload_owned = decompress_page_body(codec, body, ph.uncomp_size)?
+    let payload = payload_owned.view_of()
+    if pt == .Int32 || pt == .Float {
+        if count > payload.len() / 4 {
+            fail .Parquet { msg: "invalid dictionary page" }
+        }
+        dict.raw32.clear()
+        dict.raw32.reserve(count)
+        for i in 0..count {
+            dict.raw32.push(std.bytes.load_u32_le(payload, i * 4))
+        }
+    } else if pt == .Int64 || pt == .Double {
+        if count > payload.len() / 8 {
+            fail .Parquet { msg: "invalid dictionary page" }
+        }
+        dict.raw64.clear()
+        dict.raw64.reserve(count)
+        for i in 0..count {
+            dict.raw64.push(std.bytes.load_u64_le(payload, i * 8))
+        }
+    } else if pt == .ByteArray {
+        if count > payload.len() / 4 {
+            fail .Parquet { msg: "invalid dictionary page" }
+        }
+        dict.str_data.clear()
+        dict.str_off.clear()
+        dict.str_off.reserve(count + 1)
+        dict.str_off.push(0)
+        let off: u64 = 0
+        for _ in 0..count {
+            if payload.len() - off < 4 {
+                fail .Parquet { msg: "invalid dictionary page" }
+            }
+            let slen = std.bytes.load_u32_le(payload, off).to_u64()
+            off += 4
+            if slen > payload.len() - off {
+                fail .Parquet { msg: "invalid dictionary page" }
+            }
+            dict.str_data.push_bytes(payload[off..off + slen])
+            off += slen
+            dict.str_off.push(dict.str_data.len())
+        }
+    } else {
+        fail .Parquet { msg: "unsupported physical type (${pt.label()}) for dictionary page" }
+    }
+    dict.count = count
+    dict.loaded = true
+}
+
+/// Decodes `count` dictionary indices from a Parquet RLE/Bit-Packed Hybrid payload
+/// (prefixed by a 1-byte `bit_width`), validating every index against `dict_len`.
+priv fn decode_rle_dict_codes(
+    pay: [u8],
+    count: u64,
+    dict_len: u64,
+    mut out: Vec<u32>,
+) fails { Error } {
+    out.clear()
+    if count == 0 {
+        return
+    }
+    if count > parquet.MAX_PAGE_VALUES {
+        fail .Parquet { msg: "Parquet allocation or row-group size limit exceeded" }
+    }
+    if pay.len() == 0 {
+        fail .Parquet { msg: "truncated Parquet file or footer" }
+    }
+    if dict_len == 0 {
+        fail .Parquet { msg: "invalid dictionary page" }
+    }
+    let bit_width = pay[0].to_u64()
+    if bit_width > 32 {
+        fail .Parquet { msg: "invalid RLE/bit-packed width ($bit_width)" }
+    }
+    let init_cap = if count < 4096 { count } else { 4096 }
+    out.reserve(init_cap)
+    if bit_width == 0 {
+        for _ in 0..count {
+            out.push(0u32)
+        }
+        return
+    }
+    let byte_width = (bit_width + 7) / 8
+    let mask: u64 = (1u64 << bit_width) - 1u64
+    let src = pay[1..pay.len()]
+    let pos: u64 = 0
+    while out.len() < count {
+        let hdr = read_thrift_uvarint(src, mut pos)?
+        if (hdr & 1) == 0 {
+            let run_len = hdr >> 1
+            if run_len == 0 || byte_width > src.len() - pos {
+                fail .Parquet { msg: "invalid RLE stream" }
+            }
+            let val: u32 = 0u32
+            for bi in 0..byte_width {
+                val = val | (src[pos + bi].to_u32() << (bi * 8).to_u32())
+            }
+            pos += byte_width
+            if val.to_u64() >= dict_len {
+                fail .Parquet { msg: "invalid dictionary page" }
+            }
+            let rem = count - out.len()
+            let take = if run_len < rem { run_len } else { rem }
+            for _ in 0..take {
+                out.push(val)
+            }
+        } else {
+            let groups = hdr >> 1
+            if groups == 0 || groups > (src.len() - pos) / bit_width {
+                fail .Parquet { msg: "invalid RLE stream" }
+            }
+            for _ in 0..groups {
+                if out.len() >= count { break }
+                let bp = pos
+                let bp_end = pos + bit_width
+                let acc: u64 = 0u64
+                let nbits: u64 = 0u64
+                for _ in 0u64..8u64 {
+                    while nbits < bit_width && bp < bp_end {
+                        acc = acc | (src[bp].to_u64() << nbits)
+                        bp += 1
+                        nbits += 8
+                    }
+                    let code = (acc & mask).to_u32()
+                    acc >>= bit_width
+                    nbits -= bit_width
+                    if out.len() < count {
+                        if code.to_u64() >= dict_len {
+                            fail .Parquet { msg: "invalid dictionary page" }
+                        }
+                        out.push(code)
+                    }
+                }
+                pos += bit_width
+            }
+        }
+    }
+}
+
+/// Decompresses a V1 or V2 data page body and decodes optional definition levels into
+/// `valid_buf`, returning `(value_payload_bytes, non_null_value_count)`.
+priv fn prepare_ext_data_page(
+    ph: MiniPageHeader,
+    body: [u8],
+    codec: parquet.CompressionCodec,
+    is_opt: bool,
+    mut valid_buf: Vec<bool>,
+) -> (Vec<u8>, u64) fails { Error } {
+    let vals_owned: Vec<u8> = if ph.page_type == 0 {
+        let uncomp = decompress_page_body(codec, body, ph.uncomp_size)?
+        let off: u64 = 0
+        if is_opt {
+            if uncomp.len() < 4 { fail .Parquet { msg: "invalid data page or column chunk" } }
+            let dlen = std.bytes.load_u32_le(uncomp, 0).to_u64()
+            if 4 + dlen > uncomp.len() { fail .Parquet { msg: "invalid data page or column chunk" } }
+            decode_def_levels_1bit(uncomp[4..4 + dlen], ph.num_values, mut valid_buf)?
+            off = 4 + dlen
+        }
+        let slice_v: Vec<u8> = Vec.with_capacity(uncomp.len() - off)
+        slice_v.push_bytes(uncomp[off..uncomp.len()])
+        slice_v
+    } else {
+        let hdr_off = ph.rep_len + ph.def_len
+        if hdr_off > body.len() || hdr_off > ph.uncomp_size {
+            fail .Parquet { msg: "invalid data page or column chunk" }
+        }
+        if is_opt {
+            if ph.def_len == 0 {
+                if ph.v2_num_nulls > 0 {
+                    fail .Parquet { msg: "invalid data page or column chunk" }
+                }
+                valid_buf.clear()
+                for _ in 0..ph.num_values {
+                    valid_buf.push(true)
+                }
+            } else {
+                decode_def_levels_1bit(body[ph.rep_len..hdr_off], ph.num_values, mut valid_buf)?
+            }
+        }
+        let val_body = body[hdr_off..body.len()]
+        let raw_uncomp_len = ph.uncomp_size - hdr_off
+        if ph.v2_compressed && !(val_body.len() == 0 && raw_uncomp_len == 0) {
+            decompress_page_body(codec, val_body, raw_uncomp_len)?
+        } else {
+            if val_body.len() != raw_uncomp_len {
+                fail .Parquet { msg: "invalid data page or column chunk" }
+            }
+            let copy: Vec<u8> = Vec.with_capacity(val_body.len())
+            copy.push_bytes(val_body)
+            copy
+        }
+    }
+    let non_null: u64 = if !is_opt {
+        ph.num_values
+    } else {
+        let nn: u64 = 0
+        for j in 0..ph.num_values {
+            if valid_buf[j] { nn += 1 }
+        }
+        nn
+    }
+    (move vals_owned, non_null)
+}
+
+priv fn cmp_u64_op(x: u64, op: parquet.CmpOp, y: u64) -> bool {
+    match op {
+        .Eq => x == y,
+        .Ne => x != y,
+        .Lt => x < y,
+        .Le => x <= y,
+        .Gt => x > y,
+        .Ge => x >= y,
+    }
+}
+
+priv fn cmp_i64_op(x: i64, op: parquet.CmpOp, y: i64) -> bool {
+    match op {
+        .Eq => x == y,
+        .Ne => x != y,
+        .Lt => x < y,
+        .Le => x <= y,
+        .Gt => x > y,
+        .Ge => x >= y,
+    }
+}
+
+priv fn cmp_f64_op(x: f64, op: parquet.CmpOp, y: f64) -> bool {
+    match op {
+        .Eq => x == y,
+        .Ne => x != y,
+        .Lt => x < y,
+        .Le => x <= y,
+        .Gt => x > y,
+        .Ge => x >= y,
+    }
+}
+
+priv fn cmp_f32_op(x: f32, op: parquet.CmpOp, y: f32) -> bool {
+    match op {
+        .Eq => x == y,
+        .Ne => x != y,
+        .Lt => x < y,
+        .Le => x <= y,
+        .Gt => x > y,
+        .Ge => x >= y,
+    }
+}
+
+priv fn cmp_bool_op(x: bool, op: parquet.CmpOp, y: bool) -> bool {
+    let xi: u64 = if x { 1 } else { 0 }
+    let yi: u64 = if y { 1 } else { 0 }
+    cmp_u64_op(xi, op, yi)
+}
+
+priv fn cmp_bytes_op(x: [u8], op: parquet.CmpOp, y: [u8]) -> bool {
+    let ord = std.bytes.cmp(x, y)
+    match op {
+        .Eq => ord == .Equal,
+        .Ne => ord != .Equal,
+        .Lt => ord == .Less,
+        .Le => ord == .Less || ord == .Equal,
+        .Gt => ord == .Greater,
+        .Ge => ord == .Greater || ord == .Equal,
+    }
+}
+
+priv fn eval_ext_pred_chunk(
+    data: [u8],
+    meta: parquet.FileMetaData,
+    rg_i: u64,
+    pred: ExtPred,
+    rg_rows: u64,
+    mut sel: Vec<bool>,
+) fails { Error } {
+    let ci = pred.col_index
+    let leaf = meta.leaves[ci]
+    let .Some(cm) = meta.row_groups[rg_i].columns[ci].meta_data else {
+        fail .Parquet { msg: "invalid data page or column chunk" }
+    }
+    let start_i = match cm.dictionary_page_offset {
+        .Some(d) if d > 0 && d < cm.data_page_offset => d,
+        _ => cm.data_page_offset,
+    }
+    if start_i < 4 || cm.total_compressed_size < 0 {
+        fail .Parquet { msg: "invalid data page or column chunk" }
+    }
+    let start = start_i.to_u64()
+    let clen = cm.total_compressed_size.to_u64()
+    if start > data.len() || clen > data.len() - start {
+        fail .Parquet { msg: "truncated Parquet file or footer" }
+    }
+    let chunk = data[start..start + clen]
+    let is_opt = leaf.repetition == .Optional
+    let pos: u64 = 0
+    let row_base: u64 = 0
+    let valid_buf: Vec<bool> = []
+    let dict = ExtDict.new()
+    let codes: Vec<u32> = []
+
+    while row_base < rg_rows {
+        let ph = read_mini_page_header(chunk, mut pos)?
+        if ph.comp_size > chunk.len() - pos {
+            fail .Parquet { msg: "truncated Parquet file or footer" }
+        }
+        let body = chunk[pos..pos + ph.comp_size]
+        pos += ph.comp_size
+        if ph.page_type == 1 {
+            continue
+        }
+        if ph.page_type == 2 {
+            load_ext_dictionary_page(ph, body, cm.codec, leaf.phys_type, mut dict)?
+            continue
+        }
+        if ph.page_type != 0 && ph.page_type != 3 {
+            fail .Parquet { msg: "invalid data page or column chunk" }
+        }
+        let is_dict = ph.encoding == 2 || ph.encoding == 8
+        if ph.encoding != 0 && !is_dict {
+            fail .Parquet { msg: "unsupported page encoding (${ph.encoding})" }
+        }
+        if ph.num_values > rg_rows - row_base {
+            fail .Parquet { msg: "invalid data page or column chunk" }
+        }
+
+        let (vals_owned, non_null) = prepare_ext_data_page(ph, body, cm.codec, is_opt, mut valid_buf)?
+        let pay = vals_owned.view_of()
+
+        if is_dict {
+            if !dict.loaded {
+                fail .Parquet { msg: "invalid dictionary page" }
+            }
+            decode_rle_dict_codes(pay, non_null, dict.count, mut codes)?
+            let val_idx: u64 = 0
+            for j in 0..ph.num_values {
+                let row = row_base + j
+                if is_opt && !valid_buf[j] {
+                    sel[row] = false
+                    continue
+                }
+                let code = codes[val_idx].to_u64()
+                let keep: bool = match (leaf.phys_type, pred.value) {
+                    (.Int32, .Int { v }) => {
+                        let raw = dict.raw32[code]
+                        if leaf.is_unsigned {
+                            let x = raw.to_u64()
+                            if v < 0 { pred.op == .Gt || pred.op == .Ge || pred.op == .Ne } else { cmp_u64_op(x, pred.op, v.to_u64()) }
+                        } else {
+                            cmp_i64_op(raw.to_i32().to_i64(), pred.op, v)
+                        }
+                    },
+                    (.Int32, .Uint { v }) => cmp_u64_op(dict.raw32[code].to_u64(), pred.op, v),
+                    (.Int64, .Int { v }) => {
+                        let raw = dict.raw64[code]
+                        if leaf.is_unsigned {
+                            if v < 0 { pred.op == .Gt || pred.op == .Ge || pred.op == .Ne } else { cmp_u64_op(raw, pred.op, v.to_u64()) }
+                        } else {
+                            cmp_i64_op(raw.to_i64(), pred.op, v)
+                        }
+                    },
+                    (.Int64, .Uint { v }) => cmp_u64_op(dict.raw64[code], pred.op, v),
+                    (.Float, .Float32 { v }) => cmp_f32_op(std.f32.from_bits(dict.raw32[code]), pred.op, v),
+                    (.Double, .Float64 { v }) => cmp_f64_op(std.f64.from_bits(dict.raw64[code]), pred.op, v),
+                    (.ByteArray, .Bytes { v }) => {
+                        let s_start = dict.str_off[code]
+                        let s_end = dict.str_off[code + 1]
+                        cmp_bytes_op(dict.str_data.view_of()[s_start..s_end], pred.op, v.view_of())
+                    },
+                    _ => fail .Parquet { msg: "unsupported predicate type combination" },
+                }
+                val_idx += 1
+                if !keep { sel[row] = false }
+            }
+            row_base += ph.num_values
+            continue
+        }
+
+        let val_idx: u64 = 0
+        let byte_off: u64 = 0
+        for j in 0..ph.num_values {
+            let row = row_base + j
+            if is_opt && !valid_buf[j] {
+                sel[row] = false
+                continue
+            }
+            let keep: bool = match (leaf.phys_type, pred.value) {
+                (.Int32, .Int { v }) => {
+                    if (val_idx + 1) * 4 > pay.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                    if leaf.is_unsigned {
+                        let x = std.bytes.load_u32_le(pay, val_idx * 4).to_u64()
+                        if v < 0 { pred.op == .Gt || pred.op == .Ge || pred.op == .Ne } else { cmp_u64_op(x, pred.op, v.to_u64()) }
+                    } else {
+                        let x = std.bytes.load_i32_le(pay, val_idx * 4).to_i64()
+                        cmp_i64_op(x, pred.op, v)
+                    }
+                },
+                (.Int32, .Uint { v }) => {
+                    if (val_idx + 1) * 4 > pay.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                    let x = std.bytes.load_u32_le(pay, val_idx * 4).to_u64()
+                    cmp_u64_op(x, pred.op, v)
+                },
+                (.Int64, .Int { v }) => {
+                    if (val_idx + 1) * 8 > pay.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                    if leaf.is_unsigned {
+                        let x = std.bytes.load_u64_le(pay, val_idx * 8)
+                        if v < 0 { pred.op == .Gt || pred.op == .Ge || pred.op == .Ne } else { cmp_u64_op(x, pred.op, v.to_u64()) }
+                    } else {
+                        let x = std.bytes.load_i64_le(pay, val_idx * 8)
+                        cmp_i64_op(x, pred.op, v)
+                    }
+                },
+                (.Int64, .Uint { v }) => {
+                    if (val_idx + 1) * 8 > pay.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                    let x = std.bytes.load_u64_le(pay, val_idx * 8)
+                    cmp_u64_op(x, pred.op, v)
+                },
+                (.Float, .Float32 { v }) => {
+                    if (val_idx + 1) * 4 > pay.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                    let x = std.f32.from_bits(std.bytes.load_u32_le(pay, val_idx * 4))
+                    cmp_f32_op(x, pred.op, v)
+                },
+                (.Double, .Float64 { v }) => {
+                    if (val_idx + 1) * 8 > pay.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                    let x = std.f64.from_bits(std.bytes.load_u64_le(pay, val_idx * 8))
+                    cmp_f64_op(x, pred.op, v)
+                },
+                (.Boolean, .Bool { v }) => {
+                    let b_idx = val_idx / 8
+                    let bit_i = (val_idx % 8).to_u8()
+                    if b_idx >= pay.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                    let x = ((pay[b_idx] >> bit_i) & 1u8) != 0u8
+                    cmp_bool_op(x, pred.op, v)
+                },
+                (.ByteArray, .Bytes { v }) => {
+                    if pay.len() - byte_off < 4 { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                    let slen = std.bytes.load_u32_le(pay, byte_off).to_u64()
+                    byte_off += 4
+                    if slen > pay.len() - byte_off { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                    let s = pay[byte_off..byte_off + slen]
+                    byte_off += slen
+                    cmp_bytes_op(s, pred.op, v.view_of())
+                },
+                _ => fail .Parquet { msg: "unsupported predicate type combination" },
+            }
+            val_idx += 1
+            if !keep { sel[row] = false }
+        }
+        row_base += ph.num_values
+    }
+}
+
+priv fn sum_selected_ext_chunk(
+    data: [u8],
+    meta: parquet.FileMetaData,
+    rg_i: u64,
+    sum_col: u64,
+    rg_rows: u64,
+    sel: [bool],
+    mut acc: parquet.I128,
+    mut has_val: bool,
+) fails { Error } {
+    let leaf = meta.leaves[sum_col]
+    let .Some(cm) = meta.row_groups[rg_i].columns[sum_col].meta_data else {
+        fail .Parquet { msg: "invalid data page or column chunk" }
+    }
+    let start_i = match cm.dictionary_page_offset {
+        .Some(d) if d > 0 && d < cm.data_page_offset => d,
+        _ => cm.data_page_offset,
+    }
+    if start_i < 4 || cm.total_compressed_size < 0 {
+        fail .Parquet { msg: "invalid data page or column chunk" }
+    }
+    let start = start_i.to_u64()
+    let clen = cm.total_compressed_size.to_u64()
+    if start > data.len() || clen > data.len() - start {
+        fail .Parquet { msg: "truncated Parquet file or footer" }
+    }
+    let chunk = data[start..start + clen]
+    let is_opt = leaf.repetition == .Optional
+    let pos: u64 = 0
+    let row_base: u64 = 0
+    let valid_buf: Vec<bool> = []
+    let dict = ExtDict.new()
+    let codes: Vec<u32> = []
+
+    while row_base < rg_rows {
+        let ph = read_mini_page_header(chunk, mut pos)?
+        if ph.comp_size > chunk.len() - pos {
+            fail .Parquet { msg: "truncated Parquet file or footer" }
+        }
+        let body = chunk[pos..pos + ph.comp_size]
+        pos += ph.comp_size
+        if ph.page_type == 1 {
+            continue
+        }
+        if ph.page_type == 2 {
+            load_ext_dictionary_page(ph, body, cm.codec, leaf.phys_type, mut dict)?
+            continue
+        }
+        if ph.page_type != 0 && ph.page_type != 3 {
+            fail .Parquet { msg: "invalid data page or column chunk" }
+        }
+        let is_dict = ph.encoding == 2 || ph.encoding == 8
+        if ph.encoding != 0 && !is_dict {
+            fail .Parquet { msg: "unsupported page encoding (${ph.encoding})" }
+        }
+        if ph.num_values > rg_rows - row_base {
+            fail .Parquet { msg: "invalid data page or column chunk" }
+        }
+        let (vals_owned, non_null) = prepare_ext_data_page(ph, body, cm.codec, is_opt, mut valid_buf)?
+        let pay = vals_owned.view_of()
+
+        if is_dict {
+            if !dict.loaded {
+                fail .Parquet { msg: "invalid dictionary page" }
+            }
+            decode_rle_dict_codes(pay, non_null, dict.count, mut codes)?
+            let val_idx: u64 = 0
+            for j in 0..ph.num_values {
+                let row = row_base + j
+                if is_opt && !valid_buf[j] { continue }
+                if sel[row] {
+                    let code = codes[val_idx].to_u64()
+                    if leaf.phys_type == .Int32 {
+                        let raw = dict.raw32[code]
+                        if leaf.is_unsigned {
+                            acc.add_assign(parquet.I128 { hi: 0, lo: raw.to_u64() })
+                        } else {
+                            acc.add_i64(raw.to_i32().to_i64())
+                        }
+                    } else {
+                        let raw = dict.raw64[code]
+                        if leaf.is_unsigned {
+                            acc.add_assign(parquet.I128 { hi: 0, lo: raw })
+                        } else {
+                            acc.add_i64(raw.to_i64())
+                        }
+                    }
+                    has_val = true
+                }
+                val_idx += 1
+            }
+            row_base += ph.num_values
+            continue
+        }
+
+        let val_idx: u64 = 0
+        for j in 0..ph.num_values {
+            let row = row_base + j
+            if is_opt && !valid_buf[j] { continue }
+            if sel[row] {
+                if leaf.phys_type == .Int32 {
+                    if (val_idx + 1) * 4 > pay.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                    if leaf.is_unsigned {
+                        let u = std.bytes.load_u32_le(pay, val_idx * 4).to_u64()
+                        acc.add_assign(parquet.I128 { hi: 0, lo: u })
+                    } else {
+                        acc.add_i64(std.bytes.load_i32_le(pay, val_idx * 4).to_i64())
+                    }
+                } else {
+                    if (val_idx + 1) * 8 > pay.len() { fail .Parquet { msg: "truncated Parquet file or footer" } }
+                    if leaf.is_unsigned {
+                        let u = std.bytes.load_u64_le(pay, val_idx * 8)
+                        acc.add_assign(parquet.I128 { hi: 0, lo: u })
+                    } else {
+                        acc.add_i64(std.bytes.load_i64_le(pay, val_idx * 8))
+                    }
+                }
+                has_val = true
+            }
+            val_idx += 1
+        }
+        row_base += ph.num_values
+    }
+}
+
+priv fn filter_sum_extended(
+    data: [u8],
+    meta: parquet.FileMetaData,
+    preds: Vec<ExtPred>,
+    sum_col: u64,
+) -> (u64, bool, parquet.I128) fails { Error } {
+    let total_matched: u64 = 0
+    let acc = parquet.I128.zero()
+    let has_val = false
+    for rg_i in 0..meta.row_groups.len() {
+        let rg_rows_i = meta.row_groups[rg_i].num_rows
+        if rg_rows_i <= 0 { continue }
+        let rg_rows = rg_rows_i.to_u64()
+        if rg_rows > parquet.MAX_RG_ROWS {
+            fail .Parquet { msg: "Parquet allocation or row-group size limit exceeded" }
+        }
+        let sel: Vec<bool> = Vec.filled(rg_rows, true)
+        for pi in 0..preds.len() {
+            eval_ext_pred_chunk(data, meta, rg_i, preds[pi], rg_rows, mut sel)?
+        }
+        let rg_matched: u64 = 0
+        for r in 0..rg_rows {
+            if sel[r] { rg_matched += 1 }
+        }
+        if rg_matched == 0 { continue }
+        total_matched = std.u64.saturating_add(total_matched, rg_matched)
+        sum_selected_ext_chunk(data, meta, rg_i, sum_col, rg_rows, sel.view_of(), mut acc, mut has_val)?
+    }
+    (total_matched, has_val, acc)
+}
+
+/// Parses a `--where` expression against `meta` into a typed `parquet.Predicate`.
+pub fn parse_where_predicate(meta: parquet.FileMetaData, expr: str) -> parquet.Predicate fails { Error } {
+    let (_, std_opt) = parse_ext_predicate(meta, expr)?
+    let .Some(p) = std_opt else {
+        fail .Usage { msg: "predicate '$expr' requires extended evaluation (Float, Boolean, or unsigned > i64::MAX)" }
+    }
+    p
+}
+
+/// Computes an exact 128-bit sum over `col_name`, optionally filtered by `--where` predicates.
+pub fn inspect_sum(
+    file: str,
+    data: [u8],
+    col_name: str,
+    where_exprs: Vec<str>,
+) -> SumReport fails { Error } {
+    let meta = parquet.read_metadata_slice(data) catch {
+        e => fail .Parquet { msg: format_parquet_error(e) }
+    }
+    let col_idx = parquet.find_column(meta, col_name) catch {
+        e => fail .Parquet { msg: format_parquet_error(e) }
+    }
+    let leaf = meta.leaves[col_idx]
+    if leaf.phys_type != .Int32 && leaf.phys_type != .Int64 {
+        let pt_label = leaf.phys_type.label()
+        fail .Usage {
+            msg: "sum only supports INT32/INT64 columns (column '${leaf.name}' is $pt_label); use 'bparq stats --col ${leaf.name}' for count/min/max"
+        }
+    }
+
+    if where_exprs.is_empty() {
+        let res = parquet.sum_column_slice(data, meta, col_idx) catch {
+            e => fail .Parquet { msg: format_parquet_error(e) }
+        }
+        return SumReport {
+            file: file.clone(),
+            column: leaf.name.clone(),
+            col_index: col_idx,
+            physical_type: leaf.phys_type.label(),
+            filtered: false,
+            predicates: [],
+            count: res.count,
+            null_count: .Some(res.nulls),
+            has_value: res.count > 0,
+            sum: i128_to_str(res.sum),
+        }
+    }
+
+    let std_preds: Vec<parquet.Predicate> = Vec.with_capacity(where_exprs.len())
+    let ext_preds: Vec<ExtPred> = Vec.with_capacity(where_exprs.len())
+    let pred_strs: Vec<str> = Vec.with_capacity(where_exprs.len())
+    let needs_ext = false
+    for expr in where_exprs {
+        let (ep, sp_opt) = parse_ext_predicate(meta, expr)?
+        ext_preds.push(move ep)
+        match sp_opt {
+            .Some(sp) => std_preds.push(move sp),
+            .None => needs_ext = true,
+        }
+        pred_strs.push(expr.clone())
+    }
+
+    if !needs_ext {
+        let sum_cols: Vec<u64> = [col_idx]
+        let res = parquet.filter_sum_slice(data, meta, std_preds, sum_cols) catch {
+            e => fail .Parquet { msg: format_parquet_error(e) }
+        }
+        return SumReport {
+            file: file.clone(),
+            column: leaf.name.clone(),
+            col_index: col_idx,
+            physical_type: leaf.phys_type.label(),
+            filtered: true,
+            predicates: move pred_strs,
+            count: res.count,
+            null_count: .None,
+            has_value: res.has_val[0],
+            sum: i128_to_str(res.sums[0]),
+        }
+    }
+
+    let (count, has_value, sum_val) = filter_sum_extended(data, meta, ext_preds, col_idx)?
+    SumReport {
+        file: file.clone(),
+        column: leaf.name.clone(),
+        col_index: col_idx,
+        physical_type: leaf.phys_type.label(),
+        filtered: true,
+        predicates: move pred_strs,
+        count,
+        null_count: .None,
+        has_value,
+        sum: i128_to_str(sum_val),
+    }
+}
+
+/// Maps `path` read-only via `bfile.open_ro_map` (zero-copy on host filesystems, snapshot on MemFs).
+pub fn open_parquet_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+    let rmap = bfile.open_ro_map(path) catch { e => fail .Io { msg: bcore.format_io_error(e) } }
+    if rmap.view_of().is_empty() {
+        bcore.close_read_map_quiet(move rmap)
+        fail .Parquet { msg: "truncated Parquet file (0 bytes)" }
+    }
+    rmap
+}
+
+/// Runs a schema inspection on `path` using a read-only file mapping.
+pub fn run_schema_file(path: str) -> SchemaReport needs { std.sys.Fs } fails { Error } {
+    let rmap = open_parquet_map(path)?
+    defer bcore.close_read_map_quiet(move rmap)
+    inspect_schema(path, rmap.view_of())?
+}
+
+/// Runs a row-groups inspection on `path` using a read-only file mapping.
+pub fn run_rowgroups_file(path: str) -> RowGroupsReport needs { std.sys.Fs } fails { Error } {
+    let rmap = open_parquet_map(path)?
+    defer bcore.close_read_map_quiet(move rmap)
+    inspect_rowgroups(path, rmap.view_of())?
+}
+
+/// Runs a column statistics inspection on `path` using a read-only file mapping.
+pub fn run_stats_file(path: str, col_name: str) -> StatsReport needs { std.sys.Fs } fails { Error } {
+    let rmap = open_parquet_map(path)?
+    defer bcore.close_read_map_quiet(move rmap)
+    inspect_stats(path, rmap.view_of(), col_name)?
+}
+
+/// Runs an exact 128-bit sum (with optional filters) on `path` using a read-only file mapping.
+pub fn run_sum_file(path: str, col_name: str, where_exprs: Vec<str>) -> SumReport needs { std.sys.Fs } fails { Error } {
+    let rmap = open_parquet_map(path)?
+    defer bcore.close_read_map_quiet(move rmap)
+    inspect_sum(path, rmap.view_of(), col_name, where_exprs)?
+}

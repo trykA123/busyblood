@@ -1,0 +1,188 @@
+/// Pure pull-based CLI argument cursor and flag parsing primitives (`caps: []`).
+namespace bcore
+
+/// One classified token yielded by `ArgCursor.next`.
+@derive(Eq)
+pub enum ArgItem {
+    /// A long (`--flag`, `--flag=val`) or short (`-f`, `-f=val`, `-fVAL`) option before `--`.
+    Flag { name: str, inline: Option<str> }
+    /// A positional operand, including lone `"-"` (stdin) and any token after `"--"`.
+    Pos { value: str, after_dd: bool }
+}
+
+/// Minimal pull-based CLI argument cursor (`caps: []`) supporting `--` termination,
+/// `--flag=val`, uniform boolean `--flag=true|false`, short flags, and `-` stdin.
+pub struct ArgCursor {
+    priv args: Vec<str>,
+    priv pos: u64,
+    priv end_flags: bool,
+}
+
+/// Creates an `ArgCursor` starting at index `0`.
+pub fn ArgCursor.new(args: Vec<str>) -> ArgCursor {
+    ArgCursor { args: args.clone(), pos: 0, end_flags: false }
+}
+
+/// Creates an `ArgCursor` starting at `start`.
+pub fn ArgCursor.from_index(args: Vec<str>, start: u64) -> ArgCursor {
+    ArgCursor { args: args.clone(), pos: start, end_flags: false }
+}
+
+/// Creates an `ArgCursor` from a borrowed slice `[str]`.
+pub fn ArgCursor.from_slice(args: [str]) -> ArgCursor {
+    let copied: Vec<str> = Vec.with_capacity(args.len())
+    for a in args {
+        copied.push(a.clone())
+    }
+    ArgCursor { args: move copied, pos: 0, end_flags: false }
+}
+
+/// Returns the next raw argument without consuming it, or `.None` at end of input.
+pub fn ArgCursor.peek(c: ArgCursor) -> Option<str> {
+    if c.pos < c.args.len() {
+        .Some(c.args[c.pos].clone())
+    } else {
+        .None
+    }
+}
+
+/// Advances past the current raw argument (used after matching a subcommand with `peek`).
+pub fn ArgCursor.advance(mut c: ArgCursor) {
+    if c.pos < c.args.len() {
+        c.pos += 1
+    }
+}
+
+/// Returns `true` once `"--"` has been consumed.
+pub fn ArgCursor.past_double_dash(c: ArgCursor) -> bool {
+    c.end_flags
+}
+
+/// Yields the next classified `ArgItem`, honoring `"--"` termination and lone `"-"` stdin.
+pub fn ArgCursor.next(mut c: ArgCursor) -> Option<ArgItem> {
+    while c.pos < c.args.len() {
+        let raw = c.args[c.pos].clone()
+        c.pos += 1
+        if !c.end_flags && raw == "--" {
+            c.end_flags = true
+            continue
+        }
+        if c.end_flags || !raw.starts_with("-") || raw.len() == 1 {
+            return .Some(.Pos { value: move raw, after_dd: c.end_flags })
+        }
+        match split_flag_eq(raw) {
+            .Some((k, v)) => return .Some(.Flag { name: move k, inline: .Some(move v) }),
+            .None => return .Some(.Flag { name: move raw, inline: .None }),
+        }
+    }
+    .None
+}
+
+/// Consumes a flag value from `inline` or the next raw argument in `c`.
+pub fn ArgCursor.take_value(mut c: ArgCursor, flag: str, move inline: Option<str>) -> str fails { FlagError } {
+    if inline is .Some(v) {
+        return v
+    }
+    if c.pos >= c.args.len() {
+        fail FlagError { msg: "missing value for $flag" }
+    }
+    let val = c.args[c.pos].clone()
+    c.pos += 1
+    val
+}
+
+/// Consumes and parses a non-negative `u64` flag value from `c`.
+pub fn ArgCursor.take_u64(mut c: ArgCursor, flag: str, move inline: Option<str>) -> u64 fails { FlagError } {
+    let raw = c.take_value(flag, move inline)?
+    parse_u64_flag(flag, raw)?
+}
+
+/// Splits `--flag=value` into `.Some(("--flag", "value"))`, or `.None` if `arg` contains no `=`.
+/// Uses a direct byte loop to avoid pulling the ~10 KiB two-way substring finder into small CLIs.
+pub fn split_flag_eq(arg: str) -> Option<(str, str)> {
+    for i in 0..arg.len() {
+        if arg.byte(i) == '=' {
+            return .Some((arg[0..i].clone(), arg[i + 1..arg.len()].clone()))
+        }
+    }
+    .None
+}
+
+/// Strips `prefix` (such as `"--out="`) from `arg` and returns the remainder if present.
+pub fn strip_flag_prefix(arg: str, prefix: str) -> Option<str> {
+    if arg.starts_with(prefix) {
+        .Some(arg[prefix.len()..arg.len()].clone())
+    } else {
+        .None
+    }
+}
+
+/// Extracts an attached short-flag argument (e.g. `"-U3"` with `short_flag = "-U"` -> `.Some("3")`).
+pub fn strip_short_attached(name: str, short_flag: str) -> Option<str> {
+    if name.len() > short_flag.len() && name.starts_with(short_flag) {
+        .Some(name[short_flag.len()..name.len()].clone())
+    } else {
+        .None
+    }
+}
+
+/// Consumes a flag value from `inline_val` (from `split_flag_eq`) or the next element of `args`,
+/// advancing `i` when reading `args[i + 1]`.
+pub fn take_flag_value(
+    args: [str],
+    mut i: u64,
+    flag_name: str,
+    move inline_val: Option<str>,
+) -> str fails { FlagError } {
+    if inline_val is .Some(v) {
+        return v
+    }
+    if i + 1 >= args.len() {
+        fail FlagError { msg: "missing value for $flag_name" }
+    }
+    i += 1
+    args[i].clone()
+}
+
+/// Parses a non-negative `u64` flag value with clear malformed/overflow diagnostics.
+pub fn parse_u64_flag(flag_name: str, raw: str) -> u64 fails { FlagError } {
+    std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => fail FlagError { msg: "invalid $flag_name value '$raw': expected non-negative integer" },
+        std.Overflow { .. } => fail FlagError { msg: "invalid $flag_name value '$raw': integer overflow" },
+    }
+}
+
+/// Parses an optional inline boolean flag value (`--flag` -> `true`, `--flag=true` -> `true`,
+/// `--flag=false` -> `false`, any other value -> `FlagError`).
+pub fn parse_bool_flag(flag_name: str, move inline_val: Option<str>) -> bool fails { FlagError } {
+    match inline_val {
+        .None => true,
+        .Some(v) => {
+            if v == "true" { return true }
+            if v == "false" { return false }
+            fail FlagError { msg: "invalid $flag_name value '$v': expected true or false" }
+        },
+    }
+}
+
+/// Rejects an inline `=value` on flags that never accept values (such as `--help`).
+pub fn reject_flag_value(flag: str, inline: Option<str>) fails { FlagError } {
+    if inline is .Some(_) {
+        fail FlagError { msg: "$flag does not take a value" }
+    }
+}
+
+/// Prescans `args[start..]` up to `"--"` to determine if `--json` is enabled (last wins).
+pub fn prescan_json(args: [str], start: u64) -> bool {
+    let on = false
+    for i in start..args.len() {
+        let a = args[i]
+        if a == "--" { break }
+        if a == "--json" || a == "--json=true" {
+            on = true
+        } else if a == "--json=false" {
+            on = false
+        }
+    }
+    on
+}

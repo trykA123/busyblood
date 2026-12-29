@@ -1,0 +1,581 @@
+/// Value quarantine boundary for `benv`: classifies raw configuration values into safe
+/// structural metadata only, discarding raw bytes immediately so no value substring can ever
+/// escape into reports, JSON, or diagnostics.
+namespace benv
+
+/// Safe structural category for a configuration value.
+@derive(Copy, Eq)
+pub enum Shape {
+    Empty,
+    Whitespace,
+    Placeholder,
+    Bool,
+    Int,
+    Port,
+    Url,
+    AbsPath,
+    RelPath,
+    Opaque,
+}
+
+/// Returns the canonical lowercase JSON/display label for `shape`.
+pub fn Shape.as_str(shape: Shape) -> str {
+    match shape {
+        .Empty => "empty",
+        .Whitespace => "whitespace",
+        .Placeholder => "placeholder",
+        .Bool => "bool",
+        .Int => "int",
+        .Port => "port",
+        .Url => "url",
+        .AbsPath => "abs_path",
+        .RelPath => "rel_path",
+        .Opaque => "opaque",
+    }
+}
+
+/// Safe metadata emitted for a single value. Contains zero raw value bytes.
+@derive(Eq)
+pub struct ValueMeta {
+    pub shape: Shape,
+    pub url_scheme: Option<str>,
+    pub has_userinfo_warning: bool,
+    pub byte_len: u64,
+    pub warnings: Vec<str>,
+}
+
+/// Line-level hygiene flags observed before discarding raw source bytes.
+@derive(Copy, Eq)
+pub struct RawHints {
+    pub unquoted_spaces: bool = false,
+    pub trailing_whitespace: bool = false,
+    pub duplicate_key: bool = false,
+}
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline
+priv fn is_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+@inline
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn eq_ascii_ci(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len != bb.len {
+        return false
+    }
+    for i in 0..a.len {
+        if to_lower_ascii(a[i]) != to_lower_ascii(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_ascii_ci(a: [u8], prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if a.len < pb.len {
+        return false
+    }
+    for i in 0..pb.len {
+        if to_lower_ascii(a[i]) != to_lower_ascii(pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_ascii_ci(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.len == 0 {
+        return true
+    }
+    if hay.len < nb.len {
+        return false
+    }
+    let limit = hay.len - nb.len
+    let i: u64 = 0
+    while i <= limit {
+        let matched = for j in 0..nb.len {
+            if to_lower_ascii(hay[i + j]) != to_lower_ascii(nb[j]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn trim_ascii_bounds(bs: [u8]) -> (u64, u64) {
+    let st: u64 = 0
+    let en: u64 = bs.len
+    while st < en && is_ascii_ws(bs[st]) {
+        st += 1
+    }
+    while en > st && is_ascii_ws(bs[en - 1]) {
+        en -= 1
+    }
+    (st, en)
+}
+
+priv fn is_all_x(bs: [u8]) -> bool {
+    if bs.len < 3 {
+        return false
+    }
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b != 'x' && b != 'X' {
+            return false
+        }
+    }
+    true
+}
+
+/// Detects common placeholder values without echoing any input substring.
+priv fn is_placeholder_bytes(trimmed: [u8]) -> bool {
+    if trimmed.len == 0 {
+        return false
+    }
+    if trimmed.len >= 3 && trimmed[0] == '<' && trimmed[trimmed.len - 1] == '>' {
+        if !contains_ascii_ci(trimmed, "://") {
+            return true
+        }
+    }
+    if is_all_x(trimmed) {
+        return true
+    }
+    if eq_ascii_ci(trimmed, "changeme")
+        || eq_ascii_ci(trimmed, "change_me")
+        || eq_ascii_ci(trimmed, "change-me")
+        || eq_ascii_ci(trimmed, "todo")
+        || eq_ascii_ci(trimmed, "fixme")
+        || eq_ascii_ci(trimmed, "replace_me")
+        || eq_ascii_ci(trimmed, "replace-me")
+        || eq_ascii_ci(trimmed, "replaceme")
+        || eq_ascii_ci(trimmed, "placeholder")
+        || eq_ascii_ci(trimmed, "example")
+        || eq_ascii_ci(trimmed, "tbd")
+        || eq_ascii_ci(trimmed, "dummy")
+        || eq_ascii_ci(trimmed, "sample")
+    {
+        return true
+    }
+    if starts_with_ascii_ci(trimmed, "changeme")
+        || starts_with_ascii_ci(trimmed, "change_me")
+        || starts_with_ascii_ci(trimmed, "change-me")
+        || starts_with_ascii_ci(trimmed, "todo:")
+        || starts_with_ascii_ci(trimmed, "todo_")
+        || starts_with_ascii_ci(trimmed, "todo-")
+        || starts_with_ascii_ci(trimmed, "replace_me")
+        || starts_with_ascii_ci(trimmed, "replace-me")
+        || starts_with_ascii_ci(trimmed, "replaceme")
+        || starts_with_ascii_ci(trimmed, "your_")
+        || starts_with_ascii_ci(trimmed, "your-")
+        || starts_with_ascii_ci(trimmed, "example_")
+        || starts_with_ascii_ci(trimmed, "example-")
+    {
+        return true
+    }
+    false
+}
+
+/// Maps a URL scheme prefix to a static compile-time string literal.
+/// Returns `.None` for unknown schemes so arbitrary value bytes can never leak via `url_scheme`.
+priv fn static_url_scheme(scheme: [u8]) -> Option<str> {
+    if eq_ascii_ci(scheme, "https") { return .Some("https") }
+    if eq_ascii_ci(scheme, "http") { return .Some("http") }
+    if eq_ascii_ci(scheme, "postgres") { return .Some("postgres") }
+    if eq_ascii_ci(scheme, "postgresql") { return .Some("postgresql") }
+    if eq_ascii_ci(scheme, "mysql") { return .Some("mysql") }
+    if eq_ascii_ci(scheme, "mariadb") { return .Some("mariadb") }
+    if eq_ascii_ci(scheme, "redis") { return .Some("redis") }
+    if eq_ascii_ci(scheme, "rediss") { return .Some("rediss") }
+    if eq_ascii_ci(scheme, "mongodb") { return .Some("mongodb") }
+    if eq_ascii_ci(scheme, "mongodb+srv") { return .Some("mongodb+srv") }
+    if eq_ascii_ci(scheme, "sqlite") { return .Some("sqlite") }
+    if eq_ascii_ci(scheme, "ws") { return .Some("ws") }
+    if eq_ascii_ci(scheme, "wss") { return .Some("wss") }
+    if eq_ascii_ci(scheme, "amqp") { return .Some("amqp") }
+    if eq_ascii_ci(scheme, "amqps") { return .Some("amqps") }
+    if eq_ascii_ci(scheme, "kafka") { return .Some("kafka") }
+    if eq_ascii_ci(scheme, "nats") { return .Some("nats") }
+    if eq_ascii_ci(scheme, "grpc") { return .Some("grpc") }
+    if eq_ascii_ci(scheme, "grpcs") { return .Some("grpcs") }
+    if eq_ascii_ci(scheme, "ftp") { return .Some("ftp") }
+    if eq_ascii_ci(scheme, "ftps") { return .Some("ftps") }
+    if eq_ascii_ci(scheme, "sftp") { return .Some("sftp") }
+    if eq_ascii_ci(scheme, "ssh") { return .Some("ssh") }
+    if eq_ascii_ci(scheme, "smtp") { return .Some("smtp") }
+    if eq_ascii_ci(scheme, "smtps") { return .Some("smtps") }
+    if eq_ascii_ci(scheme, "imap") { return .Some("imap") }
+    if eq_ascii_ci(scheme, "imaps") { return .Some("imaps") }
+    if eq_ascii_ci(scheme, "ldap") { return .Some("ldap") }
+    if eq_ascii_ci(scheme, "ldaps") { return .Some("ldaps") }
+    if eq_ascii_ci(scheme, "s3") { return .Some("s3") }
+    if eq_ascii_ci(scheme, "gs") { return .Some("gs") }
+    if eq_ascii_ci(scheme, "az") { return .Some("az") }
+    if eq_ascii_ci(scheme, "file") { return .Some("file") }
+    if eq_ascii_ci(scheme, "tcp") { return .Some("tcp") }
+    if eq_ascii_ci(scheme, "udp") { return .Some("udp") }
+    if eq_ascii_ci(scheme, "unix") { return .Some("unix") }
+    if eq_ascii_ci(scheme, "http+unix") { return .Some("http+unix") }
+    if eq_ascii_ci(scheme, "clickhouse") { return .Some("clickhouse") }
+    if eq_ascii_ci(scheme, "mssql") { return .Some("mssql") }
+    if eq_ascii_ci(scheme, "cockroachdb") { return .Some("cockroachdb") }
+    .None
+}
+
+/// Checks if `bs` is a URL with an allowlisted scheme. Returns `(scheme_literal, has_userinfo)`.
+priv fn detect_url(bs: [u8]) -> Option<(str, bool)> {
+    if bs.len < 5 {
+        return .None
+    }
+    let sep: u64 = bs.len
+    for i in 0..bs.len {
+        let b = bs[i]
+        if is_ascii_ws(b) {
+            return .None
+        }
+        if sep == bs.len && b == ':' && i + 2 < bs.len && bs[i + 1] == '/' && bs[i + 2] == '/' {
+            sep = i
+        }
+    }
+    if sep == 0 || sep >= bs.len || sep + 3 >= bs.len {
+        return .None
+    }
+    let .Some(scheme) = static_url_scheme(bs[0..sep]) else {
+        return .None
+    }
+    let auth_start = sep + 3
+    let auth_end = bs.len
+    for j in auth_start..bs.len {
+        let b = bs[j]
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = j
+            break
+        }
+    }
+    let has_userinfo = for j in auth_start..auth_end {
+        if bs[j] == '@' {
+            break true
+        }
+    } else {
+        false
+    }
+    .Some((scheme, has_userinfo))
+}
+
+priv fn is_bool_bytes(bs: [u8]) -> bool {
+    eq_ascii_ci(bs, "true")
+        || eq_ascii_ci(bs, "false")
+        || eq_ascii_ci(bs, "yes")
+        || eq_ascii_ci(bs, "no")
+        || eq_ascii_ci(bs, "on")
+        || eq_ascii_ci(bs, "off")
+}
+
+/// Returns `.Some(Shape.Port)` for unsigned decimal integers in `1..=65535`, `.Some(Shape.Int)`
+/// for other signed/unsigned decimal integers, or `.None` for non-integers.
+priv fn detect_int_or_port(bs: [u8]) -> Option<Shape> {
+    if bs.len == 0 {
+        return .None
+    }
+    let start: u64 = 0
+    let signed = false
+    if bs[0] == '-' || bs[0] == '+' {
+        signed = true
+        start = 1
+    }
+    if start >= bs.len {
+        return .None
+    }
+    for i in start..bs.len {
+        if !std.text.is_ascii_digit(bs[i]) {
+            return .None
+        }
+    }
+    let digits = bs.len - start
+    if !signed && digits <= 5 && !(digits > 1 && bs[start] == '0') {
+        let acc: u64 = 0
+        for i in start..bs.len {
+            acc = acc * 10 + (bs[i] - '0').to_u64()
+        }
+        if acc >= 1 && acc <= 65535 {
+            return .Some(.Port)
+        }
+    }
+    .Some(.Int)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_path_safe_byte(b: u8) -> bool {
+    is_ascii_alpha(b)
+        || std.text.is_ascii_digit(b)
+        || b == '.'
+        || b == '_'
+        || b == '-'
+        || b == '/'
+}
+
+priv fn detect_path(bs: [u8]) -> Option<Shape> {
+    if bs.len == 0 {
+        return .None
+    }
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == '\n' || b == '\r' || b == 0u8 {
+            return .None
+        }
+    }
+    if contains_ascii_ci(bs, "://") {
+        return .None
+    }
+    if bs[0] == '/' {
+        return .Some(.AbsPath)
+    }
+    if bs.len >= 3 && is_ascii_alpha(bs[0]) && bs[1] == ':' && (bs[2] == '\\' || bs[2] == '/') {
+        return .Some(.AbsPath)
+    }
+    if (bs.len >= 2 && bs[0] == '.' && bs[1] == '/')
+        || (bs.len >= 3 && bs[0] == '.' && bs[1] == '.' && bs[2] == '/')
+    {
+        return .Some(.RelPath)
+    }
+    if bs.len >= 3 && bs[0] != '/' && bs[bs.len - 1] != '/' {
+        let has_slash = std.bytes.find_byte(bs, 0, bs.len, '/') < bs.len
+        let all_ok = for i in 0..bs.len {
+            if !is_path_safe_byte(bs[i]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if has_slash && all_ok {
+            return .Some(.RelPath)
+        }
+    }
+    .None
+}
+
+/// Classifies `raw` into safe structural metadata only. No slice or substring of `raw` is stored.
+pub fn classify_value(raw: str, hints: RawHints) -> ValueMeta {
+    let bs: [u8] = raw
+    let byte_len = bs.len
+    let warnings: Vec<str> = []
+    if hints.unquoted_spaces {
+        warnings.push("unquoted_spaces")
+    }
+    let has_trailing = hints.trailing_whitespace
+    if !has_trailing && byte_len > 0 {
+        let last = bs[byte_len - 1]
+        if is_hspace(last) {
+            let any_non_ws = for i in 0..byte_len {
+                if !is_ascii_ws(bs[i]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if any_non_ws {
+                has_trailing = true
+            }
+        }
+    }
+    if has_trailing {
+        warnings.push("trailing_whitespace")
+    }
+    if hints.duplicate_key {
+        warnings.push("duplicate_key")
+    }
+
+    if byte_len == 0 {
+        return ValueMeta {
+            shape: .Empty,
+            url_scheme: .None,
+            has_userinfo_warning: false,
+            byte_len,
+            warnings: move warnings,
+        }
+    }
+
+    let (st, en) = trim_ascii_bounds(bs)
+    if st == en {
+        return ValueMeta {
+            shape: .Whitespace,
+            url_scheme: .None,
+            has_userinfo_warning: false,
+            byte_len,
+            warnings: move warnings,
+        }
+    }
+    let trimmed = bs[st..en]
+
+    if is_placeholder_bytes(trimmed) {
+        warnings.push("placeholder_value")
+        return ValueMeta {
+            shape: .Placeholder,
+            url_scheme: .None,
+            has_userinfo_warning: false,
+            byte_len,
+            warnings: move warnings,
+        }
+    }
+
+    if detect_url(trimmed) is .Some((scheme, has_userinfo)) {
+        if contains_ascii_ci(trimmed, "changeme") || contains_ascii_ci(trimmed, "replace_me") {
+            warnings.push("placeholder_value")
+        }
+        return ValueMeta {
+            shape: .Url,
+            url_scheme: .Some(scheme),
+            has_userinfo_warning: has_userinfo,
+            byte_len,
+            warnings: move warnings,
+        }
+    }
+
+    if is_bool_bytes(trimmed) {
+        return ValueMeta {
+            shape: .Bool,
+            url_scheme: .None,
+            has_userinfo_warning: false,
+            byte_len,
+            warnings: move warnings,
+        }
+    }
+
+    if detect_int_or_port(trimmed) is .Some(num_shape) {
+        return ValueMeta {
+            shape: num_shape,
+            url_scheme: .None,
+            has_userinfo_warning: false,
+            byte_len,
+            warnings: move warnings,
+        }
+    }
+
+    if detect_path(trimmed) is .Some(path_shape) {
+        return ValueMeta {
+            shape: path_shape,
+            url_scheme: .None,
+            has_userinfo_warning: false,
+            byte_len,
+            warnings: move warnings,
+        }
+    }
+
+    ValueMeta {
+        shape: .Opaque,
+        url_scheme: .None,
+        has_userinfo_warning: false,
+        byte_len,
+        warnings: move warnings,
+    }
+}
+
+/// Builds 0-based byte start offsets for each 1-based line in `bytes`.
+pub fn build_line_starts(bytes: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let nl = std.bytes.find_byte(bytes, pos, bytes.len, '\n')
+        if nl >= bytes.len {
+            break
+        }
+        starts.push(nl + 1)
+        pos = nl + 1
+    }
+    starts
+}
+
+/// Maps a 0-based byte offset to a 1-based line number using `line_starts`.
+pub fn line_of_offset(line_starts: [u64], offset: u64) -> u64 {
+    if line_starts.len == 0 {
+        return 1
+    }
+    let lo: u64 = 0
+    let hi: u64 = line_starts.len
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if line_starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo + 1
+}
+
+/// Scans a single valid `.env` line to detect `(unquoted_spaces, trailing_whitespace)`
+/// without retaining or echoing any bytes of the line.
+pub fn raw_dotenv_line_hints(text: str, line_starts: [u64], line_no: u64) -> (bool, bool) {
+    if line_no == 0 || line_no > line_starts.len {
+        return (false, false)
+    }
+    let bs: [u8] = text
+    let st = line_starts[line_no - 1]
+    let en = if line_no < line_starts.len { line_starts[line_no] } else { bs.len }
+    if en > st && bs[en - 1] == '\n' {
+        en -= 1
+    }
+    if en > st && bs[en - 1] == '\r' {
+        en -= 1
+    }
+    let eq = std.bytes.find_byte(bs, st, en, '=')
+    if eq >= en {
+        return (false, false)
+    }
+    let p = eq + 1
+    while p < en && is_hspace(bs[p]) {
+        p += 1
+    }
+    if p >= en {
+        let trailing_empty = en > eq + 1
+        return (false, trailing_empty)
+    }
+    if bs[p] == '"' || bs[p] == '\'' {
+        return (false, false)
+    }
+    if bs[p] == '#' {
+        return (false, false)
+    }
+    // Unquoted value: find inline comment (` #` or `\t#`) if any.
+    let comment_at = en
+    let j = p
+    while j < en {
+        if bs[j] == '#' && j > eq + 1 && is_hspace(bs[j - 1]) {
+            comment_at = j
+            break
+        }
+        j += 1
+    }
+    let val_end = comment_at
+    while val_end > p && is_hspace(bs[val_end - 1]) {
+        val_end -= 1
+    }
+    let trailing_ws = comment_at == en && val_end < en
+    let unquoted_spaces = for k in p..val_end {
+        if is_hspace(bs[k]) {
+            break true
+        }
+    } else {
+        false
+    }
+    (unquoted_spaces, trailing_ws)
+}

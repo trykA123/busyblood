@@ -1,0 +1,29 @@
+/// Unit tests for `libs/bseed` proving live OS seeding and fail-closed Errno behavior.
+namespace bseed
+
+test "random_sip_key and secure_map succeed under live OS randomness" {
+    provide { std.sys.Random.Live } {
+        let _ = random_sip_key()?
+        let m1: std.SecureMap<str, u64> = secure_map()?
+        m1.insert("alpha", 1)
+        assert m1.get_cloned_str("alpha") == .Some(1)
+
+        let m2: std.SecureMap<str, u64> = secure_map_with_capacity(16)?
+        m2.insert("beta", 2)
+        assert m2.get_cloned_str("beta") == .Some(2)
+    }
+}
+
+test "random_sip_key and secure_map fail closed under btest.FailingRandom" {
+    provide { btest.FailingRandom } {
+        let r_key = try random_sip_key()
+        assert r_key.is_err()
+
+        let r_map: Result<std.SecureMap<str, u64>, std.os.Errno> = try secure_map()
+        assert r_map.is_err()
+
+        let r_cap: Result<std.SecureMap<str, u64>, std.os.Errno> = try secure_map_with_capacity(8)
+        assert r_cap.is_err()
+    }
+    assert format_random_error(std.os.Errno { code: 5i32 }) == "OS randomness unavailable (errno 5)"
+}

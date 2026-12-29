@@ -1,0 +1,255 @@
+/// bpdf: PDF metadata inspector, page-range text extractor, grep, split, and merge CLI.
+namespace bpdf
+
+priv const USAGE: str = """
+bpdf - pure-Blood PDF inspector, text extractor, grep, split, and merge CLI
+
+Usage:
+  bpdf info FILE... [--json]
+  bpdf text FILE [--pages SPEC] [--json]
+  bpdf grep PATTERN FILE... [-i] [--json]
+  bpdf split FILE --pages SPEC -o OUT.pdf [--json]
+  bpdf merge -o OUT.pdf FILE1.pdf FILE2.pdf... [--json]
+
+Options:
+  --pages SPEC, -p SPEC   1-based page range spec (e.g. 1-3,5, 2-, 1-z)
+  -o OUT, --output OUT    Output PDF path for split or merge
+  -i, --ignore-case       ASCII case-insensitive match for grep
+  --json                  Emit compact JSON output
+  -h, --help              Show this help message
+"""
+
+@derive(Copy, Eq)
+priv enum Subcmd {
+    Info,
+    Text,
+    Grep,
+    Split,
+    Merge,
+}
+
+priv struct SubcmdOpts {
+    priv help: bool,
+    priv as_json: bool,
+    priv ignore_case: bool,
+    priv pages_spec: Option<str>,
+    priv out_opt: Option<str>,
+    priv pos: Vec<str>,
+}
+
+priv fn subcmd_name(c: Subcmd) -> str {
+    match c {
+        .Info => "info",
+        .Text => "text",
+        .Grep => "grep",
+        .Split => "split",
+        .Merge => "merge",
+    }
+}
+
+priv fn write_help() -> u8 needs { std.sys.Stdio } {
+    bstdio.write_stdout("bpdf", "$USAGE\n")
+}
+
+priv fn fail_usage(msg: str) -> u8 needs { std.sys.Stdio } {
+    bstdio.fail_usage("bpdf", msg)
+}
+
+priv fn parse_subcmd_opts(cmd: Subcmd, args: [str]) -> SubcmdOpts fails { bcore.UsageError } {
+    let cur = bcore.ArgCursor.from_slice(args)
+    let as_json = false
+    let ignore_case = false
+    let pages_spec: Option<str> = .None
+    let out_opt: Option<str> = .None
+    let pos: Vec<str> = []
+
+    let allow_pages = (cmd is .Text) || (cmd is .Split)
+    let allow_out = (cmd is .Split) || (cmd is .Merge)
+    let allow_ci = cmd is .Grep
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    return SubcmdOpts { help: true, as_json: false, ignore_case: false, pages_spec: .None, out_opt: .None, pos: [] }
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if allow_ci && (name == "-i" || name == "--ignore-case") {
+                    ignore_case = bcore.parse_bool_flag(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if allow_pages && (name == "--pages" || name == "-p") {
+                    let v = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    pages_spec = .Some(v)
+                } else if allow_out && (name == "-o" || name == "--output") {
+                    let v = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    out_opt = .Some(v)
+                } else {
+                    fail bcore.UsageError { msg: "unknown option '$name' for ${subcmd_name(cmd)}" }
+                }
+            },
+            .Pos { value, after_dd: _ } => {
+                pos.push(move value)
+            },
+        }
+    }
+
+    SubcmdOpts {
+        help: false,
+        as_json,
+        ignore_case,
+        pages_spec: move pages_spec,
+        out_opt: move out_opt,
+        pos: move pos,
+    }
+}
+
+priv fn report_io_err(e: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bpdf: ${bcore.format_io_error(e)}")
+    1
+}
+
+priv fn report_pdf_err(path: str, e: pdf.Error) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bpdf: $path: ${pdf.format_pdf_error(e)}")
+    1
+}
+
+priv fn execute_subcmd(cmd: Subcmd, opts: SubcmdOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match cmd {
+        .Info => {
+            if opts.pos.is_empty() { return fail_usage("info requires at least one FILE") }
+            let records: Vec<InfoRecord> = Vec.with_capacity(opts.pos.len())
+            for i in 0..opts.pos.len() {
+                let path = opts.pos[i]
+                let rec = try {
+                    let rmap = bfile.open_ro_map(path)?
+                    defer bcore.close_read_map_quiet(move rmap)
+                    inspect_pdf(path, rmap.view_of())?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
+                    e => return report_pdf_err(path, e),
+                }
+                records.push(rec)
+            }
+            bstdio.write_stdout("bpdf", format_info_output(records, opts.as_json))
+        },
+        .Text => {
+            if opts.pos.is_empty() { return fail_usage("text requires FILE") }
+            if opts.pos.len() > 1 { return fail_usage("text accepts only one FILE") }
+            let path = opts.pos[0]
+            let res = try {
+                let rmap = bfile.open_ro_map(path)?
+                defer bcore.close_read_map_quiet(move rmap)
+                extract_pages_text(path, rmap.view_of(), opts.pages_spec)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
+                e => return report_pdf_err(path, e),
+            }
+            bstdio.write_stdout("bpdf", format_text_output(res, opts.as_json))
+        },
+        .Grep => {
+            if opts.pos.len() < 2 { return fail_usage("grep requires PATTERN and at least one FILE") }
+            let pattern = opts.pos[0]
+            if pattern.is_empty() { return fail_usage("grep PATTERN must not be empty") }
+            let all_hits: Vec<GrepHit> = []
+            for i in 1..opts.pos.len() {
+                let path = opts.pos[i]
+                let file_hits = try {
+                    let rmap = bfile.open_ro_map(path)?
+                    defer bcore.close_read_map_quiet(move rmap)
+                    grep_pdf_pages(path, rmap.view_of(), pattern, opts.ignore_case)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
+                    e => return report_pdf_err(path, e),
+                }
+                all_hits.append_move(move file_hits)
+            }
+            bstdio.write_stdout("bpdf", format_grep_output(all_hits, opts.as_json))
+        },
+        .Split => {
+            if opts.pos.is_empty() { return fail_usage("split requires input FILE") }
+            if opts.pos.len() > 1 { return fail_usage("split accepts only one input FILE") }
+            let .Some(spec) = opts.pages_spec else { return fail_usage("split requires --pages SPEC") }
+            let .Some(out_path) = opts.out_opt else { return fail_usage("split requires -o OUT.pdf") }
+            let path = opts.pos[0]
+            let (pages_written, byte_count) = try {
+                let res = {
+                    let rmap = bfile.open_ro_map(path)?
+                    defer bcore.close_read_map_quiet(move rmap)
+                    split_pdf_bytes(rmap.view_of(), spec)?
+                }
+                let n_pages = res.pages
+                let n_bytes = res.bytes.len()
+                std.sys.Fs.write_atomic(out_path, res.bytes.view_of())?
+                (n_pages, n_bytes)
+            } catch {
+                std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
+                e => return report_pdf_err(path, e),
+            }
+            bstdio.write_stdout("bpdf", format_split_output(path, out_path, pages_written, byte_count, opts.as_json))
+        },
+        .Merge => {
+            let .Some(out_path) = opts.out_opt else { return fail_usage("merge requires -o OUT.pdf") }
+            if opts.pos.is_empty() { return fail_usage("merge requires at least one input PDF") }
+            let merger = PdfMerger.new(16_384)
+            for j in 0..opts.pos.len() {
+                let path = opts.pos[j]
+                try {
+                    let rmap = bfile.open_ro_map(path)?
+                    defer bcore.close_read_map_quiet(move rmap)
+                    merger.append(rmap.view_of())?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
+                    e => return report_pdf_err(path, e),
+                }
+            }
+            let (in_count, page_count, byte_count) = try {
+                let res = PdfMerger.finish(move merger)?
+                let n_in = res.inputs
+                let n_pages = res.pages
+                let n_bytes = res.bytes.len()
+                std.sys.Fs.write_atomic(out_path, res.bytes.view_of())?
+                (n_in, n_pages, n_bytes)
+            } catch {
+                std.sys.IoError { kind, path: ep } => return report_io_err(std.sys.IoError { kind, path: ep }),
+                e => return report_pdf_err(out_path, e),
+            }
+            bstdio.write_stdout("bpdf", format_merge_output(out_path, in_count, page_count, byte_count, opts.as_json))
+        },
+    }
+}
+
+/// Runs the `bpdf` CLI with explicit argv (excluding program name).
+pub fn run_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let first = args[0]
+    if first == "-h" || first == "--help" || first == "help" {
+        return write_help()
+    }
+    let cmd: Subcmd = match first {
+        "info" => .Info,
+        "text" => .Text,
+        "grep" => .Grep,
+        "split" => .Split,
+        "merge" => .Merge,
+        _ => return fail_usage("unknown subcommand '$first'"),
+    }
+    let opts = try {
+        parse_subcmd_opts(cmd, args[1..args.len()])?
+    } catch {
+        bcore.UsageError { msg } => return fail_usage(msg),
+    }
+    if opts.help {
+        return write_help()
+    }
+    execute_subcmd(cmd, opts)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let args = std.os.args()
+        run_args(args.view_of())
+    }
+}

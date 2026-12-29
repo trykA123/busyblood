@@ -1,0 +1,682 @@
+/// Zero-copy Central-Directory ZIP inspector and security auditor over `pread` or `[u8]`.
+///
+/// Reads ONLY the archive tail (EOCD + optional ZIP64 EOCD) and Central Directory (plus tiny
+/// local payloads for Unix symlinks during `audit`), keeping peak RSS <= 4 MiB even on multi-GiB
+/// ZIP files while surfacing duplicates, NUL-byte member names, overlapping spans, and symlink
+/// escapes as structured `audit` findings instead of opaque parse failures.
+namespace barc
+
+priv const ZIP_SIG_LOCAL: u32 = 0x0403_4b50u32
+priv const ZIP_SIG_CENTRAL: u32 = 0x0201_4b50u32
+priv const ZIP_SIG_DD: u32 = 0x0807_4b50u32
+priv const ZIP_SIG_EOCD: u32 = 0x0605_4b50u32
+priv const ZIP_SIG_Z64_EOCD: u32 = 0x0606_4b50u32
+priv const ZIP_SIG_Z64_LOC: u32 = 0x0706_4b50u32
+priv const ZIP_EOCD_SCAN_MAX: u64 = 65_557u64
+priv const ZIP_SENTINEL_U16: u64 = 0xffffu64
+priv const ZIP_SENTINEL_U32: u64 = 0xffff_ffffu64
+priv const ZIP_MAX_CD_BYTES: u64 = 67_108_864u64
+priv const ZIP_MAX_SYMLINK_COMP: u64 = 16_384u64
+priv const ZIP_MAX_SYMLINK_PLAIN: u64 = 8_192u64
+
+@derive(Copy)
+priv struct ZipDirInfo {
+    pub count: u64,
+    pub cd_offset: u64,
+    pub cd_size: u64,
+    pub eocd_end: u64,
+    pub has_nonzero_tail: bool,
+}
+
+@derive(Copy)
+priv struct ZipSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Concrete random-access reader avoiding generic closure monomorphization.
+pub struct RangeSource {
+    pub use_mem: bool,
+    pub mem: [u8],
+    pub fd: Option<view std.os.Fd>,
+    pub path: str,
+    pub total_len: u64,
+}
+
+/// Reads up to `len` bytes starting at `off` from `src` into `into`.
+pub fn range_read(src: RangeSource, off: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    if src.use_mem {
+        if off >= src.mem.len { return 0 }
+        let avail = src.mem.len - off
+        let take = if avail < len { avail } else { len }
+        into.push_bytes(src.mem[off..off + take])
+        return take
+    }
+    let .Some(fd) = src.fd else { return 0 }
+    std.sys.Fs.read_at(fd, off, len, mut into) catch {
+        e => fail .Io { msg: bcore.format_io_error_with_path(e, src.path) }
+    }
+}
+
+priv fn parse_zip64_extra(
+    extra: [u8],
+    mut uncomp: u64,
+    mut comp: u64,
+    mut local_off: u64,
+    disk_start_u16: u16,
+) -> bool {
+    let need_u = uncomp == ZIP_SENTINEL_U32
+    let need_c = comp == ZIP_SENTINEL_U32
+    let need_o = local_off == ZIP_SENTINEL_U32
+    let need_d = disk_start_u16.to_u64() == ZIP_SENTINEL_U16
+    if !need_u && !need_c && !need_o && !need_d { return true }
+    let pos: u64 = 0
+    while pos + 4 <= extra.len {
+        let tag = std.bytes.load_u16_le(extra, pos)
+        let sz = std.bytes.load_u16_le(extra, pos + 2).to_u64()
+        if sz > extra.len - pos - 4 { return false }
+        if tag == 1u16 {
+            let cur = pos + 4
+            let end = cur + sz
+            if need_u {
+                if cur + 8 > end { return false }
+                uncomp = std.bytes.load_u64_le(extra, cur)
+                cur += 8
+            }
+            if need_c {
+                if cur + 8 > end { return false }
+                comp = std.bytes.load_u64_le(extra, cur)
+                cur += 8
+            }
+            if need_o {
+                if cur + 8 > end { return false }
+                local_off = std.bytes.load_u64_le(extra, cur)
+                cur += 8
+            }
+            if need_d {
+                if cur + 4 > end { return false }
+                let disk_no = std.bytes.load_u32_le(extra, cur)
+                if disk_no != 0u32 { return false }
+            }
+            return true
+        }
+        pos += 4 + sz
+    }
+    false
+}
+
+priv fn parse_local_zip64_sizes(extra: [u8], mut uncomp: u64, mut comp: u64) -> bool {
+    let need_u = uncomp == ZIP_SENTINEL_U32
+    let need_c = comp == ZIP_SENTINEL_U32
+    if !need_u && !need_c { return true }
+    let pos: u64 = 0
+    while pos + 4 <= extra.len {
+        let tag = std.bytes.load_u16_le(extra, pos)
+        let sz = std.bytes.load_u16_le(extra, pos + 2).to_u64()
+        if sz > extra.len - pos - 4 { return false }
+        if tag == 1u16 {
+            let cur = pos + 4
+            let end = cur + sz
+            if cur + 16 > end { return false }
+            if need_u { uncomp = std.bytes.load_u64_le(extra, cur) }
+            if need_c { comp = std.bytes.load_u64_le(extra, cur + 8) }
+            return true
+        }
+        pos += 4 + sz
+    }
+    false
+}
+
+priv fn classify_zip_kind(name: [u8], version_made_by: u16, ext_attrs: u32) -> EntryKind {
+    let creator = version_made_by >> 8u16
+    if creator == 3u16 || creator == 19u16 {
+        let mode = (ext_attrs >> 16u32) & 0xf000u32
+        if mode == 0xa000u32 { return .Symlink }
+        if mode == 0x4000u32 { return .Dir }
+        if mode == 0x8000u32 { return .File }
+    }
+    if name.len > 0 && name[name.len - 1] == '/' {
+        .Dir
+    } else {
+        .File
+    }
+}
+
+priv fn parse_zip_method(code: u16) -> Option<zip.Method> {
+    if code == 0u16 { .Some(.Stored) }
+    else if code == 8u16 { .Some(.Deflated) }
+    else { .None }
+}
+
+/// Inflates a raw DEFLATE ZIP symlink payload by wrapping it in an RFC 1952 GZIP frame with the
+/// entry's Central-Directory CRC-32 and ISIZE, reusing `std.compress.gzip` (zero duplicate deflate code).
+priv fn inflate_zip_symlink_via_gzip(comp: [u8], crc32: u32, uncomp_size: u64) -> Option<Vec<u8>> {
+    let wrapped = std.bytes.Bytes.with_capacity(comp.len + 18)
+    wrapped.push_bytes([0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xffu8])
+    wrapped.push_bytes(comp)
+    wrapped.push_u32_le(crc32)
+    wrapped.push_u32_le((uncomp_size & 0xffff_ffffu64).to_u32())
+    let plain = std.compress.gzip.decompress(wrapped.view_of(), ZIP_MAX_SYMLINK_PLAIN) catch {
+        std.compress.gzip.Error.BadMagic
+        | std.compress.gzip.Error.Corrupt
+        | std.compress.gzip.Error.Truncated
+        | std.compress.gzip.Error.ChecksumMismatch
+        | std.compress.gzip.Error.OutputTooLarge => return .None,
+    }
+    .Some(plain)
+}
+
+priv fn locate_zip_dir(src: RangeSource) -> ZipDirInfo needs { std.sys.Fs } fails { Error } {
+    let total_len = src.total_len
+    if total_len < 22 {
+        fail .Malformed { msg: "truncated ZIP archive (< 22 bytes)" }
+    }
+    let tail_len = if total_len > ZIP_EOCD_SCAN_MAX { ZIP_EOCD_SCAN_MAX } else { total_len }
+    let tail_off = total_len - tail_len
+    let tail = std.bytes.Bytes.with_capacity(tail_len)
+    let got = range_read(src, tail_off, tail_len, mut tail)?
+    if got < 22 {
+        fail .Malformed { msg: "truncated ZIP EOCD tail" }
+    }
+    let tb = tail.view_of()
+
+    let best_pos: u64 = std.u64.MAX
+    let best_end: u64 = 0
+    let best_nonzero_tail = false
+    let pos: u64 = got - 22
+    loop {
+        if std.bytes.load_u32_le(tb, pos) == ZIP_SIG_EOCD {
+            let clen = std.bytes.load_u16_le(tb, pos + 20).to_u64()
+            if pos + 22 + clen <= got {
+                let end_rel = pos + 22 + clen
+                let nz = for k in end_rel..got {
+                    if tb[k] != 0u8 { break true }
+                } else { false }
+                if !nz {
+                    best_pos = pos
+                    best_end = tail_off + end_rel
+                    best_nonzero_tail = false
+                    break
+                } else if best_pos == std.u64.MAX {
+                    best_pos = pos
+                    best_end = tail_off + end_rel
+                    best_nonzero_tail = true
+                }
+            }
+        }
+        if pos == 0 { break }
+        pos -= 1
+    }
+    if best_pos == std.u64.MAX {
+        fail .Malformed { msg: "ZIP end-of-central-directory signature not found" }
+    }
+
+    let disk_no = std.bytes.load_u16_le(tb, best_pos + 4).to_u64()
+    let cd_disk = std.bytes.load_u16_le(tb, best_pos + 6).to_u64()
+    let count = std.bytes.load_u16_le(tb, best_pos + 10).to_u64()
+    let cd_size = std.bytes.load_u32_le(tb, best_pos + 12).to_u64()
+    let cd_off = std.bytes.load_u32_le(tb, best_pos + 16).to_u64()
+
+    let need_z64 = count == ZIP_SENTINEL_U16
+        || cd_size == ZIP_SENTINEL_U32
+        || cd_off == ZIP_SENTINEL_U32
+        || disk_no == ZIP_SENTINEL_U16
+        || cd_disk == ZIP_SENTINEL_U16
+
+    if need_z64 || best_pos >= 20 {
+        if best_pos >= 20 && std.bytes.load_u32_le(tb, best_pos - 20) == ZIP_SIG_Z64_LOC {
+            let loc_rel = best_pos - 20
+            let z64_off = std.bytes.load_u64_le(tb, loc_rel + 8)
+            if z64_off > total_len || total_len - z64_off < 56 {
+                if need_z64 {
+                    fail .Malformed { msg: "ZIP64 EOCD offset out of bounds" }
+                }
+            } else {
+                let z64_buf = std.bytes.Bytes.with_capacity(56)
+                let zg = range_read(src, z64_off, 56, mut z64_buf)?
+                if zg == 56 && std.bytes.load_u32_le(z64_buf.view_of(), 0) == ZIP_SIG_Z64_EOCD {
+                    let zb = z64_buf.view_of()
+                    let z_disk = std.bytes.load_u32_le(zb, 16)
+                    let z_cd_disk = std.bytes.load_u32_le(zb, 20)
+                    if z_disk != 0u32 || z_cd_disk != 0u32 {
+                        fail .Malformed { msg: "multi-disk ZIP64 archive is unsupported" }
+                    }
+                    count = std.bytes.load_u64_le(zb, 32)
+                    cd_size = std.bytes.load_u64_le(zb, 40)
+                    cd_off = std.bytes.load_u64_le(zb, 48)
+                } else if need_z64 {
+                    fail .Malformed { msg: "missing ZIP64 EOCD record" }
+                }
+            }
+        } else if need_z64 {
+            fail .Malformed { msg: "ZIP64 sentinel present without ZIP64 locator" }
+        }
+    }
+
+    if !need_z64 && (disk_no != 0 || cd_disk != 0) {
+        fail .Malformed { msg: "multi-disk ZIP archive is unsupported" }
+    }
+    if cd_off > total_len || cd_size > total_len - cd_off {
+        fail .Malformed { msg: "ZIP central directory exceeds archive bounds" }
+    }
+    if cd_size > ZIP_MAX_CD_BYTES {
+        fail .Malformed { msg: "ZIP central directory exceeds 64 MiB streaming cap" }
+    }
+    if count > zip.DEFAULT_MAX_ENTRIES * 64 && count > cd_size / 46 {
+        fail .Malformed { msg: "ZIP entry count impossible for central directory size" }
+    }
+    ZipDirInfo {
+        count,
+        cd_offset: cd_off,
+        cd_size,
+        eocd_end: best_end,
+        has_nonzero_tail: best_nonzero_tail,
+    }
+}
+
+priv fn read_zip_symlink_target(
+    src: RangeSource,
+    local_off: u64,
+    crc32: u32,
+    comp_size: u64,
+    uncomp_size: u64,
+    method_code: u16,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let total_len = src.total_len
+    if comp_size > ZIP_MAX_SYMLINK_COMP || uncomp_size > ZIP_MAX_SYMLINK_PLAIN {
+        return .None
+    }
+    if local_off > total_len || total_len - local_off < 30 {
+        return .None
+    }
+    let lh = std.bytes.Bytes.with_capacity(30)
+    let lg = range_read(src, local_off, 30, mut lh)?
+    if lg < 30 { return .None }
+    let lb = lh.view_of()
+    if std.bytes.load_u32_le(lb, 0) != ZIP_SIG_LOCAL {
+        return .None
+    }
+    let nlen = std.bytes.load_u16_le(lb, 26).to_u64()
+    let elen = std.bytes.load_u16_le(lb, 28).to_u64()
+    let pay_off = sat_add(sat_add(local_off, 30), sat_add(nlen, elen))
+    if pay_off > total_len || comp_size > total_len - pay_off {
+        return .None
+    }
+    if comp_size == 0 {
+        return .Some(Vec.new<u8>())
+    }
+    let payload = std.bytes.Bytes.with_capacity(comp_size)
+    let pg = range_read(src, pay_off, comp_size, mut payload)?
+    if pg != comp_size { return .None }
+    match parse_zip_method(method_code) {
+        .Some(.Stored) => .Some(std.bytes.Bytes.into_vec(move payload)),
+        .Some(.Deflated) => inflate_zip_symlink_via_gzip(payload.view_of(), crc32, uncomp_size),
+        .None => .None,
+    }
+}
+
+priv fn span_less(a: ZipSpan, b: ZipSpan) -> bool {
+    a.start < b.start || (a.start == b.start && a.end < b.end)
+}
+
+/// Compact O(n log n) heapsort for ZIP local-header spans.
+priv fn sort_zip_spans(mut v: Vec<ZipSpan>) {
+    let n = v.len()
+    if n <= 1 { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= n { break }
+            let best = root
+            if span_less(v[best], v[child]) { best = child }
+            if child + 1 < n && span_less(v[best], v[child + 1]) { best = child + 1 }
+            if best == root { break }
+            let tmp = v[root]; v[root] = v[best]; v[best] = tmp
+            root = best
+        }
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = v[0]; v[0] = v[end]; v[end] = tmp
+        let root: u64 = 0
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            let best = root
+            if span_less(v[best], v[child]) { best = child }
+            if child + 1 < end && span_less(v[best], v[child + 1]) { best = child + 1 }
+            if best == root { break }
+            let sw = v[root]; v[root] = v[best]; v[best] = sw
+            root = best
+        }
+    }
+}
+
+/// Inspects a ZIP archive using zero-copy Central-Directory range reads.
+pub fn inspect_zip(
+    src: RangeSource,
+    opts: InspectOpts,
+    key: std.crypto.SipKey,
+) -> InspectReport needs { std.sys.Fs } fails { Error } {
+    let dir = locate_zip_dir(src)?
+    let acc = InspectAcc.new(.Zip, src.path, opts, key)
+    acc.archive_bytes = src.total_len
+
+    let cd = std.bytes.Bytes.with_capacity(dir.cd_size)
+    if dir.cd_size > 0 {
+        let cg = range_read(src, dir.cd_offset, dir.cd_size, mut cd)?
+        if cg != dir.cd_size {
+            fail .Malformed { msg: "truncated ZIP central directory" }
+        }
+    }
+    let cb = cd.view_of()
+    let p: u64 = 0
+    for _ in 0..dir.count {
+        if dir.cd_size - p < 46 || std.bytes.load_u32_le(cb, p) != ZIP_SIG_CENTRAL {
+            fail .Malformed { msg: "invalid ZIP central directory header" }
+        }
+        let made = std.bytes.load_u16_le(cb, p + 4)
+        let comp = std.bytes.load_u32_le(cb, p + 20).to_u64()
+        let uncomp = std.bytes.load_u32_le(cb, p + 24).to_u64()
+        let nlen = std.bytes.load_u16_le(cb, p + 28).to_u64()
+        let elen = std.bytes.load_u16_le(cb, p + 30).to_u64()
+        let clen = std.bytes.load_u16_le(cb, p + 32).to_u64()
+        let disk_start = std.bytes.load_u16_le(cb, p + 34)
+        let ext_attrs = std.bytes.load_u32_le(cb, p + 38)
+        let local_off = std.bytes.load_u32_le(cb, p + 42).to_u64()
+        let step = 46 + nlen + elen + clen
+        if step > dir.cd_size - p {
+            fail .Malformed { msg: "truncated ZIP central directory entry" }
+        }
+        let name_bytes = cb[p + 46..p + 46 + nlen]
+        let extra_bytes = cb[p + 46 + nlen..p + 46 + nlen + elen]
+        let z64_ok = parse_zip64_extra(extra_bytes, mut uncomp, mut comp, mut local_off, disk_start)
+        if !z64_ok {
+            fail .Malformed { msg: "unresolved ZIP64 sentinel without valid ZIP64 extra field" }
+        }
+        let comp_opt: Option<u64> = .Some(comp)
+        let kind = classify_zip_kind(name_bytes, made, ext_attrs)
+        let path_str = sanitize_path_bytes(name_bytes)
+        acc.record(path_str, kind, uncomp, comp_opt)
+        p += step
+    }
+    if p != dir.cd_size {
+        fail .Malformed { msg: "trailing bytes inside ZIP central directory" }
+    }
+    acc.finish()
+}
+
+/// Validates a ZIP local file header against its central-directory record and returns the exact
+/// checked data span end offset (`local_off + 30 + l_nlen + l_elen + comp`).
+priv fn validate_zip_local_header(
+    src: RangeSource,
+    cd_offset: u64,
+    local_off: u64,
+    name_bytes: [u8],
+    cd_flags: u16,
+    cd_method: u16,
+    cd_crc32: u32,
+    cd_comp: u64,
+    cd_uncomp: u64,
+    mut st: AuditState,
+    mut lh_buf: std.bytes.Bytes,
+    mut var_buf: std.bytes.Bytes,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let disp = sanitize_path_bytes(name_bytes)
+    if local_off > cd_offset || cd_offset - local_off < 30 {
+        st.add_finding(.LocalHeaderMismatch, disp, "local file header offset ($local_off) outside pre-central-directory bounds ($cd_offset)")
+        return .None
+    }
+    lh_buf.clear()
+    let lg = range_read(src, local_off, 30, mut lh_buf)?
+    if lg != 30 {
+        st.add_finding(.LocalHeaderMismatch, disp, "truncated ZIP local file header at offset $local_off")
+        return .None
+    }
+    let lb = lh_buf.view_of()
+    if std.bytes.load_u32_le(lb, 0) != ZIP_SIG_LOCAL {
+        st.add_finding(.LocalHeaderMismatch, disp, "invalid ZIP local file header signature at offset $local_off")
+        return .None
+    }
+    let l_flags = std.bytes.load_u16_le(lb, 6)
+    let l_dd = (l_flags & 0x0008u16) != 0u16
+    let c_dd = (cd_flags & 0x0008u16) != 0u16
+    let l_method = std.bytes.load_u16_le(lb, 8)
+    let l_crc32 = std.bytes.load_u32_le(lb, 14)
+    let l_comp = std.bytes.load_u32_le(lb, 18).to_u64()
+    let l_uncomp = std.bytes.load_u32_le(lb, 22).to_u64()
+    let l_nlen = std.bytes.load_u16_le(lb, 26).to_u64()
+    let l_elen = std.bytes.load_u16_le(lb, 28).to_u64()
+
+    let avail_after_fixed = cd_offset - local_off - 30
+    if l_nlen > avail_after_fixed || l_elen > avail_after_fixed - l_nlen {
+        st.add_finding(.LocalHeaderMismatch, disp, "local file header name/extra fields extend into central directory")
+        return .None
+    }
+    let var_total = l_nlen + l_elen
+    let pay_off = local_off + 30 + var_total
+    if cd_comp > cd_offset - pay_off {
+        st.add_finding(.ZipOverlap, disp, "local entry payload extends into central directory (end > $cd_offset)")
+        return .None
+    }
+    let actual_end = pay_off + cd_comp
+
+    if l_method != cd_method {
+        st.add_finding(.LocalHeaderMismatch, disp, "local compression method ($l_method) differs from central directory ($cd_method)")
+    }
+    if l_nlen != name_bytes.len {
+        st.add_finding(.LocalHeaderMismatch, disp, "local filename length ($l_nlen) differs from central directory (${name_bytes.len})")
+    }
+
+    var_buf.clear()
+    if var_total > 0 {
+        let vg = range_read(src, local_off + 30, var_total, mut var_buf)?
+        if vg != var_total {
+            st.add_finding(.LocalHeaderMismatch, disp, "truncated local filename/extra bytes at offset $local_off")
+            return .None
+        }
+        let vb = var_buf.view_of()
+        if l_nlen == name_bytes.len && !std.bytes.eq(vb[0..l_nlen], name_bytes) {
+            st.add_finding(.LocalHeaderMismatch, disp, "local filename bytes differ from central directory entry")
+        }
+        if !l_dd {
+            let l_extra = vb[l_nlen..var_total]
+            let lz64_ok = parse_local_zip64_sizes(l_extra, mut l_uncomp, mut l_comp)
+            if !lz64_ok {
+                st.add_finding(.LocalHeaderMismatch, disp, "unresolved ZIP64 sentinel in local file header")
+            } else if l_crc32 != cd_crc32 || l_comp != cd_comp || l_uncomp != cd_uncomp {
+                st.add_finding(.LocalHeaderMismatch, disp, "local header crc/size metadata disagrees with central directory")
+            }
+        }
+    } else if !l_dd {
+        if l_comp == ZIP_SENTINEL_U32 || l_uncomp == ZIP_SENTINEL_U32 {
+            st.add_finding(.LocalHeaderMismatch, disp, "unresolved ZIP64 sentinel in local file header without extra field")
+        } else if l_crc32 != cd_crc32 || l_comp != cd_comp || l_uncomp != cd_uncomp {
+            st.add_finding(.LocalHeaderMismatch, disp, "local header crc/size metadata disagrees with central directory")
+        }
+    }
+    if l_dd {
+        // With bit 3 set, local crc/sizes must be zero placeholders (or ZIP64 sentinels) or match the central record.
+        let crc_ok = l_crc32 == 0u32 || l_crc32 == cd_crc32
+        let comp_ok = l_comp == 0 || l_comp == ZIP_SENTINEL_U32 || l_comp == cd_comp
+        let uncomp_ok = l_uncomp == 0 || l_uncomp == ZIP_SENTINEL_U32 || l_uncomp == cd_uncomp
+        if !crc_ok || !comp_ok || !uncomp_ok {
+            st.add_finding(.LocalHeaderMismatch, disp, "local header crc/size placeholders disagree with central directory")
+        }
+    }
+    if l_dd != c_dd {
+        st.complete = false
+        st.add_finding(.LocalHeaderMismatch, disp, "data-descriptor flag (bit 3) differs between local header and central directory")
+    }
+
+    let span_end = actual_end
+    if l_dd || c_dd {
+        match validate_zip_data_descriptor(src, cd_offset, actual_end, cd_crc32, cd_comp, cd_uncomp, mut lh_buf)? {
+            .Some(dd_len) => span_end = actual_end + dd_len,
+            .None => {
+                st.complete = false
+                st.add_finding(.LocalHeaderMismatch, disp, "declared ZIP data descriptor missing or inconsistent with central directory")
+            },
+        }
+    }
+    .Some(span_end)
+}
+
+/// Parses the ZIP data descriptor at `at` (optional `0x08074b50` signature, 32-bit or ZIP64 sizes),
+/// requiring CRC and sizes to match the central record. Returns the descriptor byte length.
+priv fn validate_zip_data_descriptor(
+    src: RangeSource,
+    cd_offset: u64,
+    at: u64,
+    crc32: u32,
+    comp: u64,
+    uncomp: u64,
+    mut buf: std.bytes.Bytes,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if at > cd_offset { return .None }
+    let avail = cd_offset - at
+    let want = if avail < 24 { avail } else { 24 }
+    if want < 12 { return .None }
+    buf.clear()
+    let n = range_read(src, at, want, mut buf)?
+    let b = buf.view_of()
+    let bases: Vec<u64> = if n >= 4 && std.bytes.load_u32_le(b, 0) == ZIP_SIG_DD { [4, 0] } else { [0] }
+    for base in bases {
+        if base + 12 <= n
+            && std.bytes.load_u32_le(b, base) == crc32
+            && std.bytes.load_u32_le(b, base + 4).to_u64() == comp
+            && std.bytes.load_u32_le(b, base + 8).to_u64() == uncomp
+        {
+            return .Some(base + 12)
+        }
+        if base + 20 <= n
+            && std.bytes.load_u32_le(b, base) == crc32
+            && std.bytes.load_u64_le(b, base + 4) == comp
+            && std.bytes.load_u64_le(b, base + 12) == uncomp
+        {
+            return .Some(base + 20)
+        }
+    }
+    .None
+}
+
+/// Audits a ZIP archive for Zip-Slip, absolute paths, NUL bytes, escaping symlinks,
+/// duplicates, local-header mismatches, overlapping spans, ratio bombs, size caps, and trailing junk.
+pub fn audit_zip(
+    src: RangeSource,
+    opts: AuditOpts,
+    key: std.crypto.SipKey,
+) -> AuditReport needs { std.sys.Fs } fails { Error } {
+    let dir = locate_zip_dir(src)?
+    let st = AuditState.new(.Zip, src.path, opts, key)
+    st.archive_bytes = src.total_len
+
+    if dir.has_nonzero_tail {
+        st.add_finding(.TruncatedTrailer, "", "non-zero trailing bytes after ZIP EOCD comment")
+    }
+
+    let cd = std.bytes.Bytes.with_capacity(dir.cd_size)
+    if dir.cd_size > 0 {
+        let cg = range_read(src, dir.cd_offset, dir.cd_size, mut cd)?
+        if cg != dir.cd_size {
+            fail .Malformed { msg: "truncated ZIP central directory" }
+        }
+    }
+    let cb = cd.view_of()
+    let p: u64 = 0
+    let sum_comp: u64 = 0
+    let spans: Vec<ZipSpan> = Vec.with_capacity<ZipSpan>(if dir.count > 65_536 { 65_536 } else { dir.count })
+    let track_spans = dir.count <= 262_144
+    if !track_spans {
+        st.mark_budget_exceeded("", "ZIP entry count (${dir.count}) exceeds 262,144 overlap-tracking limit; audit incomplete")
+    }
+    let prev_end: u64 = 0
+    let in_order = true
+    let lh_buf = std.bytes.Bytes.with_capacity(30)
+    let var_buf = std.bytes.Bytes.with_capacity(256)
+
+    for _ in 0..dir.count {
+        if dir.cd_size - p < 46 || std.bytes.load_u32_le(cb, p) != ZIP_SIG_CENTRAL {
+            fail .Malformed { msg: "invalid ZIP central directory header" }
+        }
+        let made = std.bytes.load_u16_le(cb, p + 4)
+        let cd_flags = std.bytes.load_u16_le(cb, p + 8)
+        let method_code = std.bytes.load_u16_le(cb, p + 10)
+        let crc32 = std.bytes.load_u32_le(cb, p + 16)
+        let comp = std.bytes.load_u32_le(cb, p + 20).to_u64()
+        let uncomp = std.bytes.load_u32_le(cb, p + 24).to_u64()
+        let nlen = std.bytes.load_u16_le(cb, p + 28).to_u64()
+        let elen = std.bytes.load_u16_le(cb, p + 30).to_u64()
+        let clen = std.bytes.load_u16_le(cb, p + 32).to_u64()
+        let disk_start = std.bytes.load_u16_le(cb, p + 34)
+        let ext_attrs = std.bytes.load_u32_le(cb, p + 38)
+        let local_off = std.bytes.load_u32_le(cb, p + 42).to_u64()
+        let step = 46 + nlen + elen + clen
+        if step > dir.cd_size - p {
+            fail .Malformed { msg: "truncated ZIP central directory entry" }
+        }
+        let name_bytes = cb[p + 46..p + 46 + nlen]
+        let extra_bytes = cb[p + 46 + nlen..p + 46 + nlen + elen]
+        let z64_ok = parse_zip64_extra(extra_bytes, mut uncomp, mut comp, mut local_off, disk_start)
+        if !z64_ok {
+            fail .Malformed { msg: "unresolved ZIP64 sentinel without valid ZIP64 extra field" }
+        }
+
+        sum_comp = sat_add(sum_comp, comp)
+        if validate_zip_local_header(
+            src,
+            dir.cd_offset,
+            local_off,
+            name_bytes,
+            cd_flags,
+            method_code,
+            crc32,
+            comp,
+            uncomp,
+            mut st,
+            mut lh_buf,
+            mut var_buf,
+        )? is .Some(actual_end) {
+            if track_spans {
+                if local_off < prev_end { in_order = false }
+                prev_end = actual_end
+                spans.push(ZipSpan { start: local_off, end: actual_end })
+            }
+        }
+
+        let kind = classify_zip_kind(name_bytes, made, ext_attrs)
+        if kind is .Symlink {
+            let tgt_opt = read_zip_symlink_target(src, local_off, crc32, comp, uncomp, method_code)?
+            match tgt_opt {
+                .Some(tgt) => st.audit_member(name_bytes, .Symlink, tgt.view_of(), false, uncomp, .Some(comp)),
+                .None => {
+                    st.audit_member(name_bytes, .Symlink, b"", false, uncomp, .Some(comp))
+                    st.add_finding(.SymlinkEscape, sanitize_path_bytes(name_bytes), "unreadable or oversized ZIP symlink target")
+                },
+            }
+        } else {
+            st.audit_member(name_bytes, kind, b"", false, uncomp, .Some(comp))
+        }
+        p += step
+    }
+    if p != dir.cd_size {
+        fail .Malformed { msg: "trailing bytes inside ZIP central directory" }
+    }
+
+    if !in_order && spans.len() > 1 {
+        sort_zip_spans(mut spans)
+        for i in 1..spans.len() {
+            if spans[i].start < spans[i - 1].end {
+                st.add_finding(.ZipOverlap, "", "overlapping local ZIP entry regions detected (offset ${spans[i].start} < ${spans[i - 1].end})")
+                break
+            }
+        }
+    }
+
+    st.total_compressed_bytes = .Some(sum_comp)
+    st.finish()
+}

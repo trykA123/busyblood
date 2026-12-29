@@ -1,0 +1,53 @@
+/// Unit tests for `libs/bfile` (`caps: [.Fs]`).
+namespace bfile
+
+test "open_ro_map maps regular and empty files and rejects directories" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/hello.txt", "abc123")?
+        std.sys.write_text("/empty.txt", "")?
+        std.sys.Fs.make_dir_all("/mydir")?
+
+        let m1 = open_ro_map("/hello.txt")?
+        defer bcore.close_read_map_quiet(move m1)
+        assert std.text.from_utf8_slice(m1.view_of())? == "abc123"
+
+        let m2 = open_ro_map("/empty.txt")?
+        defer bcore.close_read_map_quiet(move m2)
+        assert m2.view_of().is_empty()
+
+        let dir_is_dir = match try open_ro_map("/mydir") {
+            .Ok(m) => {
+                bcore.close_read_map_quiet(move m)
+                false
+            },
+            .Err(e) => e.kind is .IsDir,
+        }
+        assert dir_is_dir
+    }
+}
+
+test "open_ro_map_bounded reads zero-size Linux pseudo-files and enforces stream cap" {
+    provide { std.sys.SystemFs } {
+        if std.sys.Fs.exists("/proc/version")? {
+            let m1 = open_ro_map("/proc/version")?
+            defer bcore.close_read_map_quiet(move m1)
+            assert !m1.view_of().is_empty()
+
+            let m2 = open_ro_map_bounded("/proc/version", 65_536)?
+            defer bcore.close_read_map_quiet(move m2)
+            assert m2.view_of().len() == m1.view_of().len()
+        }
+
+        if std.sys.Fs.exists("/dev/zero")? {
+            let hit_limit = try {
+                let m = open_ro_map_bounded("/dev/zero", 1024)?
+                bcore.close_read_map_quiet(move m)
+                false
+            } catch {
+                bcore.StreamLimitError { max_bytes } => max_bytes == 1024,
+                std.sys.IoError { .. } => false,
+            }
+            assert hit_limit
+        }
+    }
+}

@@ -1,0 +1,17 @@
+/// bparq: Apache Parquet schema, row-group metadata, column stats, and sum inspector.
+Package {
+    name: "bparq"
+    src: "."
+    entry: "bparq.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bstdio", source: .Path { path: "../../libs/bstdio" }, caps: [.Stdio] }
+        Dep { name: "bfile", source: .Path { path: "../../libs/bfile" }, caps: [.Fs] }
+        Dep { name: "parquet", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../../libs/btest" }, caps: [] }
+    ]
+}

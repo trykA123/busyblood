@@ -1,0 +1,947 @@
+/// Unit and CLI integration tests for `blog`.
+namespace blog
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    btest.test_sip_key()
+}
+
+/// Pure helper verifying zero heap allocations on the duplicate-line hot path
+/// (normalization, classification, JSONL cursor probing, and SecureMap slice lookup).
+@budget(max_heap_allocs: 0)
+priv fn hot_path_zero_alloc_step(
+    plain_line: [u8],
+    json_line: [u8],
+    groups: std.SecureMap<Vec<u8>, GroupMeta>,
+    mut msg_scratch: std.bytes.Bytes,
+    mut key_buf: std.bytes.Bytes,
+) -> (Option<u64>, Option<u64>) {
+    key_buf.clear()
+    key_buf.push_byte('I')
+    key_buf.push_byte(':')
+    let sev1 = normalize_and_classify_into(plain_line, true, mut key_buf)
+    key_buf.set(0, severity_prefix_byte(sev1))
+    let hit1 = groups.index_of_slice_opt(key_buf.view_of())
+
+    let probe = probe_json_line(json_line, mut msg_scratch)
+    key_buf.clear()
+    key_buf.push_byte('I')
+    key_buf.push_byte(':')
+    let sev2: Severity = match probe {
+        .NotJson => normalize_and_classify_into(json_line, true, mut key_buf),
+        .JsonObj { sev_known, sev, use_scratch, slice_lo, slice_hi } => {
+            let mb: [u8] = if use_scratch { msg_scratch.view_of() } else { json_line[slice_lo..slice_hi] }
+            if sev_known {
+                let _ = normalize_and_classify_into(mb, false, mut key_buf)
+                sev
+            } else {
+                normalize_and_classify_into(mb, true, mut key_buf)
+            }
+        },
+    }
+    key_buf.set(0, severity_prefix_byte(sev2))
+    let hit2 = groups.index_of_slice_opt(key_buf.view_of())
+    (hit1, hit2)
+}
+
+test "strip_ansi_str removes SGR, 256-color, and OSC sequences" {
+    let colored = "\x1b[1;31mERROR\x1b[0m: \x1b[38;5;208mdisk full\x1b[0m \x1b]8;;https://example.com\x07docs\x1b]8;;\x07"
+    let clean = strip_ansi_str(colored)
+    assert clean == "ERROR: disk full docs"
+}
+
+test "normalize_line replaces timestamps, UUIDs, IPv4, hex, and numbers" {
+    let s1 = "2026-12-28T10:06:12.123Z req 550e8400-e29b-41d4-a716-446655440000 from 192.168.1.42:8080 hash=deadbeef01 ptr=0x7fff1234 took 45.2ms status=500"
+    let n1 = normalize_line(s1)
+    assert n1 == "<TS> req <UUID> from <IP>:<NUM> hash=<HEX> ptr=<HEX> took <NUM>ms status=<NUM>"
+
+    // Preserve identifier suffixes like http2/utf8 and keep pure decimal numbers as <NUM>.
+    let s2 = "http2 utf8 epoch=1735380000 retries=3"
+    let n2 = normalize_line(s2)
+    assert n2 == "http2 utf8 epoch=<NUM> retries=<NUM>"
+}
+
+test "normalize_line handles regex edge cases with exact parity" {
+    // Timestamp with timezone offset, comma fractional seconds, and backtracking before word chars.
+    assert normalize_line("2026-12-28 10:06:12,456+02:00 ok") == "<TS> ok"
+    assert normalize_line("2026-12-28T10:06:12.123foo") == "<TS>.<NUM>foo"
+    assert normalize_line("2026-12-28T10:06:12.1234567890Z") == "<TS>.<NUM>Z"
+    assert normalize_line("2026-12-28T10:06:12Zfoo") == "<NUM>-<NUM>-<NUM>T10:<NUM>:<NUM>Zfoo"
+
+    // IPv4 boundary validation (leading zeros, >255, chained octets).
+    assert normalize_line("0.0.0.0 255.255.255.255 1.2.3.4.5") == "<IP> <IP> <IP>.<NUM>"
+    assert normalize_line("256.1.1.1 01.2.3.4 1.2.3.4a") == "<NUM>.<NUM> <NUM>.<NUM> <NUM>.<NUM>a"
+
+    // Higher-priority token after decimal dot (`123.0x12`, `123.4567890a`, `999.1.2.3.4`).
+    assert normalize_line("123.0x12") == "<NUM>.<HEX>"
+    assert normalize_line("123.4567890a") == "<NUM>.<HEX>"
+    assert normalize_line("999.1.2.3.4") == "<NUM>.<IP>"
+    assert normalize_line("0x123g 0x a_123 _123") == "<NUM>x123g <NUM>x a_123 _123"
+}
+
+test "triage_text deduplicates plain and ANSI logs and prioritizes error > warn > info" {
+    let logs = "\x1b[32m2026-12-28T10:00:01Z INFO server started on 127.0.0.1:8080\x1b[0m\n"
+        .concat("2026-12-28T10:00:02Z WARN cache miss key=deadbeef01 latency=12ms\n")
+        .concat("\x1b[31m2026-12-28T10:00:03Z ERROR db timeout after 250ms req=550e8400-e29b-41d4-a716-446655440000\x1b[0m\n")
+        .concat("2026-12-28T10:00:04Z WARN cache miss key=cafebabe02 latency=18ms\n")
+        .concat("2026-12-28T10:00:05Z ERROR db timeout after 310ms req=11111111-2222-3333-4444-555555555555\n")
+        .concat("\n")
+        .concat("2026-12-28T10:00:06Z WARN cache miss key=a1b2c3d4 latency=25ms\n")
+
+    let report = provide { std.sys.Random.Live, std.tasks.Tasks.Deterministic } { triage_text(logs, TriageOptions {})? }
+    assert report.summary.lines == 7
+    assert report.summary.non_empty == 6
+    assert report.summary.unique == 3
+    assert report.summary.errors == 2
+    assert report.summary.warns == 3
+    assert report.summary.reduction_pct == 50
+    assert report.groups.len() == 3
+
+    // Highest severity first: error (count 2), then warn (count 3), then info (count 1).
+    assert report.groups[0].severity == .Error
+    assert report.groups[0].count == 2
+    assert report.groups[0].first_line == 3
+    assert report.groups[0].last_line == 5
+    assert report.groups[0].template == "<TS> ERROR db timeout after <NUM>ms req=<UUID>"
+
+    assert report.groups[1].severity == .Warn
+    assert report.groups[1].count == 3
+    assert report.groups[1].first_line == 2
+    assert report.groups[1].last_line == 7
+
+    assert report.groups[2].severity == .Info
+    assert report.groups[2].count == 1
+    assert report.groups[2].first_line == 1
+}
+
+test "triage_text detects JSONL objects and deduplicates by extracted message" {
+    let logs = "{\"ts\":\"2026-12-28T10:00:01Z\",\"level\":\"error\",\"msg\":\"upstream failed\",\"error\":\"dial tcp 10.0.0.1:5432 refused\"}\n"
+        .concat("{\"ts\":\"2026-12-28T10:00:02Z\",\"level\":\"ERROR\",\"msg\":\"upstream failed\",\"error\":\"dial tcp 10.0.0.2:5432 refused\"}\n")
+        .concat("{\"level\":40,\"message\":\"slow query 120ms\"}\n")
+        .concat("{\"level\":\"info\",\"msg\":\"0 errors observed\"}\n")
+        .concat("NullPointerException: missing id 99\n")
+
+    let report = provide { std.sys.Random.Live, std.tasks.Tasks.Deterministic } { triage_text(logs, TriageOptions {})? }
+    assert report.summary.non_empty == 5
+    assert report.summary.unique == 4
+    assert report.summary.errors == 3
+    assert report.summary.warns == 1
+
+    // First group is the 2x JSONL error.
+    assert report.groups[0].severity == .Error
+    assert report.groups[0].count == 2
+    assert report.groups[0].template == "upstream failed: dial tcp <IP>:<NUM> refused"
+
+    // Second group is NullPointerException (1x error).
+    assert report.groups[1].severity == .Error
+    assert report.groups[1].count == 1
+
+    // Third group is numeric level 40 warn.
+    assert report.groups[2].severity == .Warn
+    assert report.groups[2].count == 1
+    assert report.groups[2].template == "slow query <NUM>ms"
+
+    // Fourth group respects explicit JSONL info level despite "errors" in msg.
+    assert report.groups[3].severity == .Info
+    assert report.groups[3].count == 1
+}
+
+test "triage_text handles HTTP 4xx/5xx JSONL status, priority keys, escapes, and duplicate keys" {
+    let logs = "{\"status\":503,\"msg\":\"gateway timeout\"}\n"
+        .concat("{\"status_code\":429,\"message\":\"rate limited\"}\n")
+        .concat("{\"statusCode\":500,\"event\":\"crash on 10.1.2.3\"}\n")
+        .concat("{\"http_status\":404,\"detail\":\"not found\"}\n")
+        .concat("{\"message\":\"low priority\",\"msg\":\"high priority\",\"level\":\"info\"}\n")
+        .concat("{\"msg\":\"quoted \\\"val\\\"\",\"level\":\"warn\"}\n")
+        .concat("{\"msg\":\"first\",\"msg\":\"second\",\"level\":\"info\"}\n")
+        .concat("{not valid json error}\n")
+
+    let report = provide { std.sys.Random.Live, std.tasks.Tasks.Deterministic } { triage_text(logs, TriageOptions {})? }
+    assert report.summary.non_empty == 8
+    assert report.summary.errors == 3
+    assert report.summary.warns == 3
+
+    // Verify msg priority and duplicate-key last-wins semantics.
+    let found_high: bool = false
+    let found_escaped: bool = false
+    let found_second: bool = false
+    for g in report.groups {
+        if g.template == "high priority" {
+            found_high = true
+            assert g.severity == .Info
+        }
+        if g.template == "quoted \"val\"" {
+            found_escaped = true
+            assert g.severity == .Warn
+        }
+        if g.template == "second" {
+            found_second = true
+            assert g.severity == .Info
+        }
+    }
+    assert found_high
+    assert found_escaped
+    assert found_second
+}
+
+test "triage_text filters by min_level and top and honors keep_ansi" {
+    let logs = "\x1b[31mERROR boom 1\x1b[0m\nWARN care 2\nINFO ok 3\nFATAL crash 4\n"
+    let err_only = provide { std.sys.Random.Live, std.tasks.Tasks.Deterministic } { triage_text(logs, TriageOptions { top: 1, min_level: .Error, keep_ansi: false })? }
+    assert err_only.summary.unique == 4
+    assert err_only.summary.matched == 2
+    assert err_only.summary.shown == 1
+    assert err_only.groups.len() == 1
+    assert err_only.groups[0].severity == .Error
+
+    let kept = provide { std.sys.Random.Live, std.tasks.Tasks.Deterministic } { triage_text("\x1b[31mERROR red\x1b[0m\n", TriageOptions { top: 10, min_level: .Info, keep_ansi: true })? }
+    assert kept.groups.len() == 1
+    assert kept.groups[0].sample.contains("\x1b[31m")
+}
+
+test "format_report_json escapes quotes, backslashes, and control characters" {
+    let logs = "ERROR path=\"C:\\tmp\\a\"\tbad\n"
+    let report = provide { std.sys.Random.Live, std.tasks.Tasks.Deterministic } { triage_text(logs, TriageOptions {})? }
+    let json = format_report_json(report)
+    let val = std.json.Value.parse(json)?
+    assert val.is_object()
+    let .Some(summary) = val.get_view("summary") else { assert false; return }
+    let .Some(err_v) = summary.get_view("errors") else { assert false; return }
+    assert err_v.as_u64() == .Some(1)
+    let .Some(groups) = val.get_view("groups") else { assert false; return }
+    assert groups.len() == 1
+    let .Some(g0) = groups.at_view(0) else { assert false; return }
+    let .Some(sev_v) = g0.get_view("severity") else { assert false; return }
+    assert sev_v.as_str() == .Some("error")
+    let .Some(sample_v) = g0.get_view("sample") else { assert false; return }
+    let .Some(sample) = sample_v.as_str() else { assert false; return }
+    assert sample.contains("C:\\tmp\\a")
+}
+
+test "cap_sample respects UTF-8 boundaries" {
+    let long_s = std.text.repeat("a", 176).concat("éééé")
+    let capped = cap_sample(long_s)
+    assert capped.len() <= 180
+    assert capped.ends_with("...")
+}
+
+test "run_cli supports triage, strip, --json, --help, -- separator, and TTY rejection" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        std.sys.Stdio.Capture.feed_text("\x1b[31mERROR fail 1\x1b[0m\n\x1b[31mERROR fail 2\x1b[0m\n")
+        let rc = run_cli(["--json"])
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let val = std.json.Value.parse(out)?
+        let .Some(summary) = val.get_view("summary") else { assert false; return }
+        let .Some(err_v) = summary.get_view("errors") else { assert false; return }
+        assert err_v.as_u64() == .Some(2)
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        std.sys.Stdio.Capture.feed_text("\x1b[33mhello\x1b[0m\n")
+        let rc = run_cli(["strip"])
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "hello\n"
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        let rc = run_cli(["--help"])
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("USAGE:")
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let rc = run_cli([])
+        assert rc == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("TTY")
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("/app.log", "INFO boot\nWARN slow 12ms\nERROR crash 404\n")?
+        let rc = run_cli(["triage", "/app.log", "--min-level", "error", "--top", "5"])
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("errors=1 warns=1")
+        assert out.contains("[ERROR x1 L3-L3]")
+        assert !out.contains("[WARN")
+    }
+
+    // `--` end-of-flags separator allows filenames starting with `-`.
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("-dash.log", "ERROR dash file 1\n")?
+        let rc = run_cli(["triage", "--json", "--", "-dash.log"])
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let val = std.json.Value.parse(out)?
+        let .Some(summary) = val.get_view("summary") else { assert false; return }
+        let .Some(err_v) = summary.get_view("errors") else { assert false; return }
+        assert err_v.as_u64() == .Some(1)
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        std.sys.Stdio.Capture.feed_text("\x1b[32mok\x1b[0m\n")
+        let rc = run_cli(["strip", "--json"])
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let val = std.json.Value.parse(out)?
+        let .Some(tv) = val.get_view("text") else { assert false; return }
+        assert tv.as_str() == .Some("ok\n")
+    }
+}
+
+test "run_cli exits 0 cleanly on broken pipe for triage and strip" {
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("/bp.log", "\x1b[31mERROR broken pipe test\x1b[0m\n")?
+        let rc_triage = run_cli(["triage", "/bp.log"])
+        assert rc_triage == 0
+        let rc_strip = run_cli(["strip", "/bp.log"])
+        assert rc_strip == 0
+    }
+}
+
+test "triage_bytes handles 0-byte input, CRLF line endings, and invalid UTF-8" {
+    // 0-byte input
+    let empty: [u8] = []
+    let r_empty = triage_bytes_with_key(empty, TriageOptions {}, test_sip_key())
+    assert r_empty.summary.lines == 0
+    assert r_empty.summary.non_empty == 0
+    assert r_empty.summary.unique == 0
+    assert r_empty.groups.len() == 0
+
+    // CRLF endings with empty lines and stack folding
+    let crlf = "ERROR boom 1\r\n  at frame_a(foo.rs:10)\r\n\r\nERROR boom 2\r\n"
+    let crlf_b: [u8] = crlf
+    let r_crlf = triage_bytes_with_key(crlf_b, TriageOptions {}, test_sip_key())
+    assert r_crlf.summary.lines == 4
+    assert r_crlf.summary.non_empty == 3
+    assert r_crlf.summary.errors == 2
+    assert r_crlf.summary.folded_lines == 1
+    assert r_crlf.groups.len() == 1
+    assert r_crlf.groups[0].count == 2
+    assert r_crlf.groups[0].folded_lines == 1
+    assert r_crlf.groups[0].template == "ERROR boom <NUM>"
+
+    // Invalid UTF-8 bytes replaced cleanly with U+FFFD
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("ERROR bad ")
+    bad.push_byte(0xFFu8)
+    bad.push_byte(0xFEu8)
+    bad.push_str(" id=42\n")
+    let r_bad = triage_bytes_with_key(bad.view_of(), TriageOptions {}, test_sip_key())
+    assert r_bad.summary.errors == 1
+    assert r_bad.groups.len() == 1
+    assert r_bad.groups[0].template.contains("id=<NUM>")
+    assert r_bad.groups[0].sample.contains("\u{FFFD}")
+}
+
+test "duplicate-line hot path allocates zero heap memory under @budget" {
+    let key = test_sip_key()
+    let groups: std.SecureMap<Vec<u8>, GroupMeta> = std.SecureMap.with_key_and_capacity(key, 16)
+    let msg_scratch = std.bytes.Bytes.with_capacity(256)
+    let key_buf = std.bytes.Bytes.with_capacity(256)
+
+    let plain_seed = "2026-12-28T00:00:01Z ERROR [worker] req=550e8400-e29b-41d4-a716-100000000001 ip=10.0.0.1 ptr=0x7fff0001 batch=1"
+    let plain_dupe = "2026-12-28T00:00:09Z ERROR [worker] req=11111111-2222-3333-4444-555555555555 ip=10.0.0.9 ptr=0x7fff0009 batch=9"
+    let json_dupe = "{\"ts\":\"2026-12-28T00:00:02Z\",\"level\":\"INFO\",\"msg\":\"handled latency=99ms\"}"
+
+    // Seed both groups once.
+    key_buf.clear()
+    key_buf.push_byte('E')
+    key_buf.push_byte(':')
+    let ps_b: [u8] = plain_seed
+    let _ = normalize_and_classify_into(ps_b, false, mut key_buf)
+    let kb1 = std.bytes.Bytes.with_capacity(key_buf.len())
+    kb1.push_bytes(key_buf.view_of())
+    let _ = groups.put(std.bytes.Bytes.into_vec(move kb1), GroupMeta {
+        severity: .Error, count: 1, first_line: 1, last_line: 1, folded_lines: 0,
+        sample_start: 0, sample_end: 0, sample_pending: .None,
+    })
+
+    key_buf.clear()
+    key_buf.push_byte('I')
+    key_buf.push_byte(':')
+    let js_msg: [u8] = "handled latency=5ms"
+    let _ = normalize_and_classify_into(js_msg, false, mut key_buf)
+    let kb2 = std.bytes.Bytes.with_capacity(key_buf.len())
+    kb2.push_bytes(key_buf.view_of())
+    let _ = groups.put(std.bytes.Bytes.into_vec(move kb2), GroupMeta {
+        severity: .Info, count: 1, first_line: 2, last_line: 2, folded_lines: 0,
+        sample_start: 0, sample_end: 0, sample_pending: .None,
+    })
+
+    let pd_b: [u8] = plain_dupe
+    let jd_b: [u8] = json_dupe
+    let (h1, h2) = hot_path_zero_alloc_step(pd_b, jd_b, groups, mut msg_scratch, mut key_buf)
+    assert h1 == .Some(0)
+    assert h2 == .Some(1)
+}
+
+test "triage_bytes_with_key handles high-cardinality HashDoS stress with exact top-K order" {
+    let buf = std.bytes.Bytes.with_capacity(128 * 1024)
+    // Emit 1500 unique error signatures plus one repeated error (count 3) near the end.
+    for i in 0..1500 {
+        buf.push_str("ERROR 2026-12-28T00:00:00Z key_")
+        buf.push_u64(i)
+        buf.push_str("_uniq_sig failed at step ")
+        buf.push_u64(i)
+        buf.push_byte('\n')
+    }
+    buf.push_str("ERROR 2026-12-28T00:00:01Z hot_repeated_failure id=1\n")
+    buf.push_str("ERROR 2026-12-28T00:00:02Z hot_repeated_failure id=2\n")
+    buf.push_str("ERROR 2026-12-28T00:00:03Z hot_repeated_failure id=3\n")
+
+    let report = triage_bytes_with_key(
+        buf.view_of(),
+        TriageOptions { top: 10, min_level: .Info, keep_ansi: false },
+        test_sip_key(),
+    )
+    assert report.summary.lines == 1503
+    assert report.summary.unique == 1501
+    assert report.summary.matched == 1501
+    assert report.summary.shown == 10
+    assert report.groups.len() == 10
+
+    // The 3x repeated error must rank #1 despite appearing at lines 1501-1503.
+    assert report.groups[0].count == 3
+    assert report.groups[0].first_line == 1501
+    assert report.groups[0].last_line == 1503
+    assert report.groups[0].template == "ERROR <TS> hot_repeated_failure id=<NUM>"
+
+    // Remaining 9 slots must be lines 1..9 in exact ascending first_line tie-break order.
+    for j in 1..10 {
+        assert report.groups[j].count == 1
+        assert report.groups[j].first_line == j
+    }
+}
+
+test "classify_text_severity distinguishes error, warn, and info" {
+    assert classify_text_severity("FATAL: out of memory") == .Error
+    assert classify_text_severity("thread 'main' panicked at foo.rs:10") == .Error
+    assert classify_text_severity("ERR_CONNECTION_REFUSED") == .Error
+    assert classify_text_severity("123fooerror") == .Error
+    assert classify_text_severity("_fooexception") == .Error
+    assert classify_text_severity("123error _error err_") == .Info
+    assert classify_text_severity("WARNING: retrying in 5s") == .Warn
+    assert classify_text_severity("INFO redirected stderr to /dev/null") == .Info
+}
+
+test "triage_text folds Rust panic backtrace and Python traceback frames into preceding error" {
+    let rust_panic = "thread 'main' panicked at src/main.rs:42:9:\n"
+        .concat("index out of bounds: the len is 3 but the index is 5\n")
+        .concat("stack backtrace:\n")
+        .concat("0: rust_begin_unwind\n")
+        .concat("             at /rustc/abcdef12/library/std/src/panicking.rs:645:5\n")
+        .concat("   1: core::panicking::panic_fmt\n")
+        .concat("             at /rustc/abcdef12/library/core/src/panicking.rs:72:14\n")
+        .concat("   2: myapp::run\n")
+        .concat("             at ./src/main.rs:42:9\n")
+        .concat("note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n")
+        .concat("2026-12-28T10:00:09Z INFO supervisor restarting worker\n")
+
+    let rust_report = provide { std.sys.Random.Live, std.tasks.Tasks.Deterministic } { triage_text(rust_panic, TriageOptions {})? }
+    assert rust_report.summary.lines == 11
+    assert rust_report.summary.non_empty == 11
+    assert rust_report.summary.unique == 2
+    assert rust_report.summary.errors == 1
+    assert rust_report.summary.folded_lines == 9
+    assert rust_report.groups.len() == 2
+    assert rust_report.groups[0].severity == .Error
+    assert rust_report.groups[0].count == 1
+    assert rust_report.groups[0].first_line == 1
+    assert rust_report.groups[0].last_line == 10
+    assert rust_report.groups[0].folded_lines == 9
+    assert rust_report.groups[1].severity == .Info
+    assert rust_report.groups[1].sample.contains("supervisor restarting worker")
+    let rust_text = format_report_text(rust_report)
+    assert rust_text.contains("folded=9")
+    assert rust_text.contains("+9f]")
+    let rust_json = format_report_json(rust_report)
+    let rval = std.json.Value.parse(rust_json)?
+    let .Some(rsum) = rval.get_view("summary") else { assert false; return }
+    let .Some(rfold) = rsum.get_view("folded_lines") else { assert false; return }
+    assert rfold.as_u64() == .Some(9)
+
+    let py_trace = "2026-12-28T10:00:01Z INFO request received\n"
+        .concat("Traceback (most recent call last):\n")
+        .concat("  File \"/app/server.py\", line 42, in handle\n")
+        .concat("    result = process(data)\n")
+        .concat("  File \"/app/worker.py\", line 18, in process\n")
+        .concat("    return 1 / 0\n")
+        .concat("ZeroDivisionError: division by zero\n")
+        .concat("2026-12-28T10:00:02Z INFO request finished\n")
+
+    let py_report = provide { std.sys.Random.Live, std.tasks.Tasks.Deterministic } { triage_text(py_trace, TriageOptions {})? }
+    assert py_report.summary.lines == 8
+    assert py_report.summary.non_empty == 8
+    assert py_report.summary.errors == 2
+    assert py_report.summary.folded_lines == 4
+    assert py_report.summary.unique == 4
+    assert py_report.groups.len() == 4
+    for g in py_report.groups {
+        if g.severity == .Info {
+            assert !g.sample.contains("File ")
+            assert !g.sample.contains("process(data)")
+            assert !g.sample.contains("return 1 / 0")
+        }
+    }
+
+    // Warn continuations, tab frames, and Caused by fold; indented timestamps and JSON objects do NOT fold.
+    let mixed = "WARN retrying request\n"
+        .concat("\tat com.example.Client.call(Client.java:14)\n")
+        .concat("Caused by: timeout waiting on socket\n")
+        .concat("  2026-12-28T10:00:05Z INFO standalone timestamped line\n")
+        .concat("  {\"level\":\"info\",\"msg\":\"standalone json object\"}\n")
+
+    let mixed_report = provide { std.sys.Random.Live, std.tasks.Tasks.Deterministic } { triage_text(mixed, TriageOptions {})? }
+    assert mixed_report.summary.warns == 1
+    assert mixed_report.summary.folded_lines == 2
+    assert mixed_report.summary.unique == 3
+    assert mixed_report.groups[0].severity == .Warn
+    assert mixed_report.groups[0].folded_lines == 2
+    assert mixed_report.groups[1].severity == .Info
+    assert mixed_report.groups[2].severity == .Info
+}
+
+test "parallel chunked triage matches sequential triage bit-for-bit" {
+    let buf = std.bytes.Bytes.with_capacity(600 * 1024)
+    for i in 0..5000 {
+        let mod = i % 5
+        if mod == 0 {
+            buf.push_str("2026-12-28T00:00:01.001Z ERROR [worker] req=550e8400-e29b-41d4-a716-100000000001 ip=10.0.0.1 batch=")
+            buf.push_u64(i)
+            buf.push_byte('\n')
+            buf.push_str("  at worker::handle(src/worker.rs:42)\n")
+        } else if mod == 1 {
+            buf.push_str("2026-12-28T00:00:02.002Z WARN [cache] miss key=deadbeef01 ms=")
+            buf.push_u64(i)
+            buf.push_byte('\n')
+        } else if mod == 2 {
+            buf.push_str("{\"ts\":\"2026-12-28T00:00:03Z\",\"level\":\"info\",\"msg\":\"ok latency=")
+            buf.push_u64(i)
+            buf.push_str("ms\"}\n")
+        } else {
+            buf.push_str("2026-12-28T00:00:04.004Z INFO [router] ok id=")
+            buf.push_u64(i)
+            buf.push_byte('\n')
+        }
+    }
+    let key = test_sip_key()
+    let opts = TriageOptions { top: 20, min_level: .Info, keep_ansi: false }
+    let seq = triage_bytes_with_key(buf.view_of(), opts, key)
+    let par = provide { std.tasks.PoolTasks } {
+        triage_bytes_parallel_with_key(buf.view_of(), opts, key)
+    }
+    assert format_report_json(seq) == format_report_json(par)
+    assert format_report_text(seq) == format_report_text(par)
+}
+
+test "blog fails closed under btest.FailingRandom and honors CLI flag contracts" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, btest.FailingRandom, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("/app.log", "ERROR boom\n")?
+        let rc = run_cli(["/app.log"])
+        assert rc == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("randomness")
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("/app.log", "ERROR boom\n")?
+        assert run_cli(["--", "--help"]) == 1u8
+        assert run_cli(["--json=false", "/app.log"]) == 0u8
+        assert !std.sys.Stdio.Capture.stdout_text()?.starts_with("{")
+        assert run_cli(["--json=maybe", "/app.log"]) == 2u8
+        assert run_cli(["--format", "cargo", "/app.log"]) == 2u8
+        assert run_cli(["diagnostics", "--format", "bogus", "/app.log"]) == 2u8
+        assert run_cli(["diagnostics", "--min-level", "bogus", "/app.log"]) == 2u8
+        assert run_cli(["diagnostics", "--keep-ansi", "/app.log"]) == 2u8
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, btest.FailingRandom, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("/diag.ndjson", "{\"reason\":\"build-finished\",\"success\":true}\n")?
+        let rc = run_cli(["diagnostics", "/diag.ndjson"])
+        assert rc == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("randomness")
+    }
+}
+
+/// Build one synthetic Cargo `compiler-message` NDJSON line for diagnostics tests.
+priv fn make_cargo_diag_line(code: str, level: str, msg: str, file: str, line: u64, col: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("reason", "compiler-message")
+    w.key("message")
+    w.begin_object()
+    w.field_str("level", level)
+    w.field_str("message", msg)
+    w.key("code")
+    w.begin_object()
+    w.field_str("code", code)
+    w.end_object()
+    w.key("spans")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("file_name", file)
+    w.field_u64("line_start", line)
+    w.field_u64("column_start", col)
+    w.field_bool("is_primary", true)
+    w.field_str("label", "expected `u32`, found `&str`")
+    w.end_object()
+    w.end_array()
+    w.key("children")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+test "blog diagnostics preserves nested Cargo E0308, distinct spans, multi-spans, macro sites, and bounded notes" {
+    let stream = std.bytes.Bytes.new()
+    // Skipped non-diagnostic Cargo records
+    stream.push_str("{\"reason\":\"compiler-artifact\",\"package_id\":\"demo\"}\n")
+    stream.push_str("{\"reason\":\"build-script-executed\",\"package_id\":\"demo\"}\n")
+    // Two identical E0308 at DIFFERENT primary file:line spans (Invariant 2: MUST NOT merge!)
+    stream.push_str(make_cargo_diag_line("E0308", "error", "mismatched types", "src/lib.rs", 10, 5))
+    stream.push_byte('\n')
+    stream.push_str(make_cargo_diag_line("E0308", "error", "mismatched types", "src/lib.rs", 14, 5))
+    stream.push_byte('\n')
+    // Exact duplicate of line 10:5 -> occurrences must become 2
+    stream.push_str(make_cargo_diag_line("E0308", "error", "mismatched types", "src/lib.rs", 10, 5))
+    stream.push_byte('\n')
+    // Multi-span + macro expansion + 7 child notes (bounded to 5, suppressed_notes=2) + NESTED E0308 error inside children (Invariant 1!)
+    stream.push_str("\x1b[31m{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"incompatible match arms\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/match.rs\",\"line_start\":20,\"column_start\":9,\"is_primary\":true,\"label\":\"arm 1\",\"expansion\":{\"macro_decl_name\":\"my_mac!\",\"span\":{\"file_name\":\"src/call.rs\",\"line_start\":42,\"column_start\":5,\"expansion\":null}}},{\"file_name\":\"src/match.rs\",\"line_start\":21,\"column_start\":9,\"is_primary\":true,\"label\":\"arm 2\",\"expansion\":null}],\"children\":[{\"level\":\"note\",\"message\":\"note 1\",\"spans\":[],\"children\":[{\"level\":\"error\",\"message\":\"deeply nested type mismatch\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/deep.rs\",\"line_start\":99,\"column_start\":3,\"is_primary\":true,\"label\":null,\"expansion\":null}],\"children\":[]}]},{\"level\":\"help\",\"message\":\"help 2\",\"spans\":[{\"file_name\":\"src/match.rs\",\"line_start\":21,\"column_start\":9,\"is_primary\":true,\"suggested_replacement\":\".into()\"}],\"children\":[]},{\"level\":\"note\",\"message\":\"note 3\",\"spans\":[],\"children\":[]},{\"level\":\"note\",\"message\":\"note 4\",\"spans\":[],\"children\":[]},{\"level\":\"note\",\"message\":\"note 5\",\"spans\":[],\"children\":[]},{\"level\":\"note\",\"message\":\"note 6\",\"spans\":[],\"children\":[]},{\"level\":\"note\",\"message\":\"note 7\",\"spans\":[],\"children\":[]},{\"level\":\"error\",\"message\":\"direct nested child E0308\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/child.rs\",\"line_start\":77,\"column_start\":1,\"is_primary\":true,\"label\":null,\"expansion\":null}],\"children\":[]}]}}\x1b[0m\n")
+    // ICE and warning
+    stream.push_str("{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error: internal compiler error\",\"message\":\"unexpected panic in mir\",\"code\":null,\"spans\":[{\"file_name\":\"src/ice.rs\",\"line_start\":1,\"column_start\":1,\"is_primary\":true}],\"children\":[]}}\n")
+    stream.push_str(make_cargo_diag_line("unused_variables", "warning", "unused variable `x`", "src/lib.rs", 2, 9))
+    stream.push_byte('\n')
+    stream.push_str("{\"reason\":\"build-finished\",\"success\":false}\n")
+
+    let report = diagnostics_bytes_with_key(
+        stream.view_of(),
+        DiagOptions { format: .Auto, min_level: .Help, top: 50 },
+        test_sip_key(),
+    )
+    assert report.format == "cargo"
+    assert report.complete
+    assert !report.truncated
+    assert report.malformed_lines == 0
+    assert report.skipped_records == 3
+    // 8 total diagnostic occurrences: line 10:5 (x2), line 14:5 (x1), multi-span (x1), deep nested E0308 (x1), direct nested E0308 (x1), ICE (x1), warn (x1)
+    assert report.summary.total_diagnostics == 8
+    assert report.summary.unique == 7
+    assert report.summary.ice == 1
+    assert report.summary.errors == 6
+    assert report.summary.warnings == 1
+
+    // Highest priority must be ICE
+    assert report.diagnostics[0].level == .Ice
+
+    let saw_l10 = false
+    let saw_l14 = false
+    let saw_multi = false
+    let saw_deep = false
+    let saw_child = false
+    for d in report.diagnostics {
+        if d.code == "E0308" && d.primary_spans.len() == 1 && d.primary_spans[0].file == "src/lib.rs" && d.primary_spans[0].line == 10 {
+            saw_l10 = true
+            assert d.occurrences == 2
+        }
+        if d.code == "E0308" && d.primary_spans.len() == 1 && d.primary_spans[0].file == "src/lib.rs" && d.primary_spans[0].line == 14 {
+            saw_l14 = true
+            assert d.occurrences == 1
+        }
+        if d.code == "E0308" && d.primary_spans.len() == 2 {
+            saw_multi = true
+            assert d.primary_spans[0].location_eq("src/match.rs:20:9")
+            assert d.primary_spans[0].expansion == "my_mac!@src/call.rs:42:5"
+            assert d.primary_spans[1].location_eq("src/match.rs:21:9")
+            assert d.notes.len() == 5
+            assert d.suppressed_notes == 2
+        }
+        if d.code == "E0308" && d.primary_spans.len() == 1 && d.primary_spans[0].file == "src/deep.rs" && d.primary_spans[0].line == 99 {
+            saw_deep = true
+        }
+        if d.code == "E0308" && d.primary_spans.len() == 1 && d.primary_spans[0].file == "src/child.rs" && d.primary_spans[0].line == 77 {
+            saw_child = true
+        }
+    }
+    assert saw_l10 && saw_l14 && saw_multi && saw_deep && saw_child
+
+    // Verify JSON output round-trips cleanly via std.json.Cursor
+    let j = format_diag_json(report)
+    let cur = std.json.Cursor.new(j)
+    assert cur.field("complete")?.as_bool()? == true
+    assert cur.field("malformed_lines")?.as_u64()? == 0
+    assert cur.field("summary")?.field("unique")?.as_u64()? == 7
+}
+
+priv fn DiagSpan.location_eq(sp: DiagSpan, want: str) -> bool {
+    format_span_location(sp) == want
+}
+
+test "blog diagnostics corpus >= 50 Cargo + >= 25 Blood records with --min-level and --top" {
+    // 55 Cargo diagnostic records: 30 distinct E0308 lines (each at unique line), 10 repeated E0308 on line 1,
+    // 10 warnings at distinct lines, 5 notes.
+    let cargo_buf = std.bytes.Bytes.with_capacity(32 * 1024)
+    cargo_buf.push_str("{\"reason\":\"compiler-artifact\",\"package_id\":\"pkg-a\"}\n")
+    for i in 1u64..31u64 {
+        cargo_buf.push_str(make_cargo_diag_line("E0308", "error", "mismatched types", "src/mod.rs", i, 5))
+        cargo_buf.push_byte('\n')
+    }
+    for _ in 0u64..10u64 {
+        cargo_buf.push_str(make_cargo_diag_line("E0308", "error", "mismatched types", "src/mod.rs", 1, 5))
+        cargo_buf.push_byte('\n')
+    }
+    for i in 1u64..11u64 {
+        cargo_buf.push_str(make_cargo_diag_line("dead_code", "warning", "function is never used", "src/warn.rs", i * 10, 1))
+        cargo_buf.push_byte('\n')
+    }
+    for i in 1u64..6u64 {
+        cargo_buf.push_str(make_cargo_diag_line("info_note", "note", "extra detail", "src/note.rs", i, 1))
+        cargo_buf.push_byte('\n')
+    }
+    cargo_buf.push_str("{\"reason\":\"build-finished\",\"success\":false}\n")
+
+    let cr = diagnostics_bytes_with_key(
+        cargo_buf.view_of(),
+        DiagOptions { format: .Cargo, min_level: .Error, top: 20 },
+        test_sip_key(),
+    )
+    assert cr.format == "cargo"
+    assert cr.malformed_lines == 0
+    assert cr.skipped_records == 2
+    assert cr.summary.total_diagnostics == 55
+    assert cr.summary.unique == 45
+    assert cr.summary.matched == 30
+    assert cr.summary.shown == 20
+    assert cr.summary.suppressed == 25
+    assert cr.truncated
+    assert !cr.complete
+    assert cr.diagnostics[0].occurrences == 11
+    assert cr.diagnostics[0].primary_spans[0].line == 1
+
+    // 28 Blood diagnostic records across check, lint, test, and structured objects
+    let blood_buf = std.bytes.Bytes.with_capacity(16 * 1024)
+    // 10 check diagnostics inside a query-v2 envelope (8 distinct + 2 duplicates)
+    let wchk = std.json.Writer.new()
+    wchk.begin_object()
+    wchk.field_str("route", "query-v2")
+    wchk.field_str("stage", "check")
+    wchk.field_bool("ok", false)
+    wchk.key("diagnostics")
+    wchk.begin_array()
+    for i in 1u64..9u64 {
+        wchk.str("[check] rejected type_mismatch: expected `u64`, found `str` (demo.fn_${i}) at src/main.blood:${i}:5 (expr 0)\n --> src/main.blood:${i}:5\n  |\n${i} |     x")
+    }
+    wchk.str("[check] rejected type_mismatch: expected `u64`, found `str` (demo.fn_1) at src/main.blood:1:5 (expr 0)\n --> src/main.blood:1:5")
+    wchk.str("[load] rejected syntax_error: expected expr (src/parse.blood) at src/parse.blood:4:1\n --> src/parse.blood:4:1\n  note: check trailing operator")
+    wchk.end_array()
+    wchk.end_object()
+    blood_buf.push_str(wchk.finish())
+    blood_buf.push_byte('\n')
+
+    // 10 lint findings inside a blood --json lint envelope
+    let wlint = std.json.Writer.new()
+    wlint.begin_object()
+    wlint.field_u64("schema_version", 1)
+    wlint.field_u64("count", 10)
+    wlint.key("findings")
+    wlint.begin_array()
+    for i in 1u64..11u64 {
+        wlint.begin_object()
+        wlint.field_str("rule", "unused_local")
+        wlint.field_str("severity", "warning")
+        wlint.field_str("message", "local binding `v${i}` is never read")
+        wlint.field_str("suggestion", "prefix with `_`")
+        wlint.key("span")
+        wlint.begin_object()
+        wlint.field_str("file", "src/lint.blood")
+        wlint.field_u64("line", i * 3)
+        wlint.field_u64("col", 5)
+        wlint.end_object()
+        wlint.end_object()
+    }
+    wlint.end_array()
+    wlint.end_object()
+    blood_buf.push_str(wlint.finish())
+    blood_buf.push_byte('\n')
+
+    // 8 blood --json test failures & refusals (2 refusals + 6 failed choices + 2 passing choices)
+    let wtest = std.json.Writer.new()
+    wtest.begin_object()
+    wtest.field_str("route", "query-v2")
+    wtest.field_str("scope", "Workspace")
+    wtest.key("refusals")
+    wtest.begin_array()
+    for i in 1u64..3u64 {
+        wtest.begin_object()
+        wtest.field_str("name", "demo.refused_${i}")
+        wtest.field_str("why", "[check] rejected untyped_literal: annotate literal (demo.refused_${i}) at src/test.blood:${i}:12\n --> src/test.blood:${i}:12")
+        wtest.end_object()
+    }
+    wtest.end_array()
+    wtest.key("choices")
+    wtest.begin_array()
+    for i in 1u64..7u64 {
+        wtest.begin_object()
+        wtest.field_str("name", "demo.fail_${i}")
+        wtest.field_str("path", "src/test.blood")
+        wtest.field_str("refusal", "")
+        wtest.key("observation")
+        wtest.begin_object()
+        wtest.field_str("stop", "Failed")
+        wtest.field_str("detail", "blood failure: assert failed in demo:demo.fail_${i} (src/test.blood:${i + 20})\n1 != 2\n")
+        wtest.field_str("rerun", "blood test 'demo.fail_${i}'")
+        wtest.end_object()
+        wtest.end_object()
+    }
+    // Passing test emits 0 diagnostics
+    wtest.begin_object()
+    wtest.field_str("name", "demo.pass_ok")
+    wtest.field_str("path", "src/test.blood")
+    wtest.field_str("refusal", "")
+    wtest.key("observation")
+    wtest.begin_object()
+    wtest.field_str("stop", "Complete")
+    wtest.field_str("detail", "")
+    wtest.field_str("rerun", "")
+    wtest.end_object()
+    wtest.end_object()
+    wtest.end_array()
+    wtest.end_object()
+    blood_buf.push_str(wtest.finish())
+    blood_buf.push_byte('\n')
+
+    let br = diagnostics_bytes_with_key(
+        blood_buf.view_of(),
+        DiagOptions { format: .Blood, min_level: .Warning, top: 50 },
+        test_sip_key(),
+    )
+    assert br.format == "blood"
+    assert br.complete
+    assert br.malformed_lines == 0
+    // 10 check + 10 lint + 2 refusals + 6 failed tests = 28 total diagnostic records
+    assert br.summary.total_diagnostics == 28
+    assert br.summary.unique == 27
+    assert br.summary.errors == 18
+    assert br.summary.warnings == 10
+    assert br.summary.shown == 27
+    assert br.summary.suppressed == 0
+    // Duplicate check diagnostic at src/main.blood:1:5 must have occurrences == 2
+    assert br.diagnostics[0].code == "type_mismatch"
+    assert br.diagnostics[0].occurrences == 2
+    assert br.diagnostics[0].primary_spans[0].location_eq("src/main.blood:1:5")
+}
+
+test "blog diagnostics fails closed on malformed JSON, non-JSON noise, and format mismatches" {
+    // Explicit --format cargo with non-JSON noise & truncated JSON
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        let mixed = "Compiling foo v0.1.0\n"
+            .concat(make_cargo_diag_line("E0308", "error", "mismatched types", "src/a.rs", 5, 1))
+            .concat("\n{\"reason\":\"compiler-message\",\"message\":{TRUNCATED\n")
+        std.sys.write_text("/bad_cargo.ndjson", mixed)?
+        let rc = run_cli(["diagnostics", "/bad_cargo.ndjson", "--format", "cargo", "--json"])
+        assert rc == 1u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let cur = std.json.Cursor.new(out)
+        assert cur.field("complete")?.as_bool()? == false
+        assert cur.field("malformed_lines")?.as_u64()? == 2
+        assert cur.field("summary")?.field("errors")?.as_u64()? == 1
+        assert cur.field("malformed_samples")?.index(0)?.field("line")?.as_u64()? == 1
+        assert cur.field("malformed_samples")?.index(1)?.field("line")?.as_u64()? == 3
+    }
+
+    // Explicit --format blood fed a Cargo record MUST fail closed
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        let cargo_only = make_cargo_diag_line("E0308", "error", "mismatched types", "src/a.rs", 5, 1).concat("\n")
+        std.sys.write_text("/cargo_as_blood.ndjson", cargo_only)?
+        let rc = run_cli(["diagnostics", "/cargo_as_blood.ndjson", "--format", "blood", "--json"])
+        assert rc == 1u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let cur = std.json.Cursor.new(out)
+        assert cur.field("complete")?.as_bool()? == false
+        assert cur.field("malformed_lines")?.as_u64()? == 1
+    }
+
+    // --format auto fed plain non-JSON garbage MUST fail closed
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("/garbage.txt", "not json at all\n[1, 2, 3]\n{\"unrelated\":true}\n")?
+        let rc = run_cli(["diagnostics", "/garbage.txt", "--json"])
+        assert rc == 1u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let cur = std.json.Cursor.new(out)
+        assert cur.field("complete")?.as_bool()? == false
+        assert cur.field("malformed_lines")?.as_u64()? == 3
+    }
+
+    // Text output smoke test on clean Cargo stream exits 0
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        let clean = make_cargo_diag_line("E0308", "error", "mismatched types", "src/a.rs", 9, 3).concat("\n")
+        std.sys.write_text("/clean.ndjson", clean)?
+        let rc = run_cli(["diagnostics", "/clean.ndjson", "--format=cargo"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("format=cargo complete=true")
+        assert out.contains("[ERROR E0308 x1] src/a.rs:9:3: mismatched types")
+    }
+}
+
+test "regression: diagnostics preserves end_line/end_col/byte offsets and validates Blood envelopes atomically" {
+    // 1. P2 #10: Two Cargo diagnostics with identical start (x.rs:2:3) and distinct end_col (4 vs 8) must NOT merge!
+    let span_stream = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/x.rs\",\"line_start\":2,\"column_start\":3,\"line_end\":2,\"column_end\":4,\"byte_start\":10,\"byte_end\":11,\"is_primary\":true}],\"children\":[]}}\n"
+        .concat("{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/x.rs\",\"line_start\":2,\"column_start\":3,\"line_end\":2,\"column_end\":8,\"byte_start\":10,\"byte_end\":15,\"is_primary\":true}],\"children\":[]}}\n")
+        // Multi-span within one record sharing start 2:3 with distinct end_col 4 and 9
+        .concat("{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"two ranges\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/x.rs\",\"line_start\":2,\"column_start\":3,\"line_end\":2,\"column_end\":4,\"byte_start\":10,\"byte_end\":11,\"is_primary\":true},{\"file_name\":\"src/x.rs\",\"line_start\":2,\"column_start\":3,\"line_end\":2,\"column_end\":9,\"byte_start\":10,\"byte_end\":16,\"is_primary\":true}],\"children\":[]}}\n")
+    let sr = diagnostics_bytes_with_key(
+        span_stream,
+        DiagOptions { format: .Cargo, min_level: .Help, top: 20 },
+        test_sip_key(),
+    )
+    assert sr.complete
+    assert sr.summary.total_diagnostics == 3
+    assert sr.summary.unique == 3
+    let sj = format_diag_json(sr)
+    assert sj.contains("\"end_col\":4")
+    assert sj.contains("\"end_col\":8")
+    assert sj.contains("\"byte_start\":10")
+    assert sj.contains("\"byte_end\":15")
+
+    // Verify within-record multi-span preserved BOTH spans!
+    let saw_two = false
+    for d in sr.diagnostics {
+        if d.message == "two ranges" {
+            assert d.primary_spans.len() == 2
+            assert d.primary_spans[0].end_col == 4
+            assert d.primary_spans[1].end_col == 9
+            saw_two = true
+        }
+    }
+    assert saw_two
+
+    // 2. P2 #11: Wrong-typed Blood envelopes fail malformed AND commit 0 partial diagnostics!
+    let bad_blood = "{\"diagnostics\":{},\"findings\":[]}\n"
+        .concat("{\"diagnostics\":[],\"refusals\":[42]}\n")
+        .concat("{\"dead\":{\"dead\":\"not_an_array\"}}\n")
+        // Valid diagnostic followed by invalid non-string element in same Blood envelope -> MUST stage atomically and commit 0!
+        .concat("{\"diagnostics\":[\"[check] rejected type_mismatch: expected u64 (demo.f) at src/a.blood:1:1\", 42]}\n")
+    let br = diagnostics_bytes_with_key(
+        bad_blood,
+        DiagOptions { format: .Blood, min_level: .Help, top: 20 },
+        test_sip_key(),
+    )
+    assert !br.complete
+    assert br.malformed_lines == 4
+    assert br.summary.total_diagnostics == 0
+    assert br.summary.unique == 0
+}
+
+test "regression r2: malformed nested refusal 'why' rejects the whole Blood record atomically" {
+    let bad = "{\"refusals\":[{\"why\":42}],\"choices\":[{\"refusal\":\"[check] rejected type_mismatch: expected u64 (demo.f) at x.blood:1:1\"}]}\n"
+    let r = diagnostics_bytes_with_key(bad, DiagOptions { format: .Blood, min_level: .Help, top: 20 }, test_sip_key())
+    assert !r.complete
+    assert r.malformed_lines == 1
+    assert r.summary.total_diagnostics == 0
+
+    let good = "{\"choices\":[{\"refusal\":\"[check] rejected type_mismatch: expected u64 (demo.f) at x.blood:1:1\"}]}\n"
+    let g = diagnostics_bytes_with_key(good, DiagOptions { format: .Blood, min_level: .Help, top: 20 }, test_sip_key())
+    assert g.malformed_lines == 0
+    assert g.summary.total_diagnostics == 1
+}

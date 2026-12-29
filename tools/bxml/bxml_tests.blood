@@ -1,0 +1,382 @@
+/// Unit and CLI tests for `bxml`: AndroidManifest, MediaCore `.nfo`, entities, queries, text, stats.
+namespace bxml
+
+priv fn stream_stats(raw: [u8]) -> XmlStats fails { ToolError } {
+    stream_stats_with_key(raw, btest.test_sip_key())?
+}
+
+priv fn compute_stats(doc: XmlDoc) -> XmlStats {
+    compute_stats_with_key(doc, btest.test_sip_key())
+}
+
+priv const ANDROID_MANIFEST: str = """
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.demo">
+  <!-- Required network and storage permissions -->
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <application android:label="Demo &amp; Tools">
+    <activity android:name=".MainActivity" android:exported="true" />
+  </application>
+</manifest>
+"""
+
+priv const MOVIE_NFO: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>Blade Runner &amp; 2049 &lt;Final&gt;</title>
+  <year>2017</year>
+  <plot><![CDATA[A blade runner uncovers a secret < 2049 & beyond.]]></plot>
+  <actor>
+    <name>Ryan &#71;osling</name>
+    <role>Officer K</role>
+  </actor>
+  <actor>
+    <name>Harrison &#x46;ord</name>
+    <role>Rick Deckard</role>
+  </actor>
+</movie>
+"""
+
+test "bxml json omits empty attrs, text, and children and supports pretty" {
+    let doc = parse_xml(ANDROID_MANIFEST)?
+    let compact = to_json(doc, false)
+    let cur = std.json.Cursor.new(compact)
+    assert cur.field("tag")?.as_str()? == "manifest"
+    assert cur.field("attrs")?.field("package")?.as_str()? == "com.example.demo"
+    assert cur.get_field("text")?.is_none()
+
+    let kids = cur.field("children")?
+    let p0 = kids.index(0)?
+    assert p0.field("tag")?.as_str()? == "uses-permission"
+    assert p0.field("attrs")?.field("android:name")?.as_str()? == "android.permission.INTERNET"
+    assert p0.get_field("text")?.is_none()
+    assert p0.get_field("children")?.is_none()
+
+    let app = kids.index(2)?
+    assert app.field("tag")?.as_str()? == "application"
+    assert app.field("attrs")?.field("android:label")?.as_str()? == "Demo & Tools"
+
+    let pretty = to_json(doc, true)
+    assert pretty.contains("\n  \"tag\": \"manifest\"")
+}
+
+test "bxml entity decoding covers named, decimal, hex, and CDATA" {
+    let doc = parse_xml(MOVIE_NFO)?
+    let titles = query_nodes(doc, "title")?
+    assert titles.len() == 1
+    assert doc.nodes[titles[0]].text == "Blade Runner & 2049 <Final>"
+
+    let plots = query_nodes(doc, "movie/plot")?
+    assert plots.len() == 1
+    assert doc.nodes[plots[0]].text == "A blade runner uncovers a secret < 2049 & beyond."
+
+    let names = query_nodes(doc, "movie/actor/name")?
+    assert names.len() == 2
+    assert doc.nodes[names[0]].text == "Ryan Gosling"
+    assert doc.nodes[names[1]].text == "Harrison Ford"
+}
+
+test "bxml query supports simple tag, slash path, anchored path, and --attr" {
+    let doc = parse_xml(ANDROID_MANIFEST)?
+
+    let perms = query_nodes(doc, "manifest/uses-permission")?
+    assert perms.len() == 2
+    let attr_lines = format_query_output(doc, perms, .Some("android:name"), false)
+    assert attr_lines == "android.permission.INTERNET\nandroid.permission.ACCESS_NETWORK_STATE\n"
+
+    // Local attribute fallback works when unprefixed name is requested
+    let attr_json = format_query_output(doc, perms, .Some("name"), true)
+    let cur = std.json.Cursor.new(attr_json)
+    assert cur.index(0)?.as_str()? == "android.permission.INTERNET"
+    assert cur.index(1)?.as_str()? == "android.permission.ACCESS_NETWORK_STATE"
+
+    // Simple tag query matches deeply nested activity
+    let acts = query_nodes(doc, "activity")?
+    assert acts.len() == 1
+    let act_compact = format_query_output(doc, acts, .None, false)
+    assert act_compact == "activity android:name=\".MainActivity\" android:exported=\"true\"\n"
+
+    // Anchored path only matches from root
+    let anchored_miss = query_nodes(doc, "/application/activity")?
+    assert anchored_miss.is_empty()
+    let anchored_hit = query_nodes(doc, "/manifest/application/activity")?
+    assert anchored_hit.len() == 1
+}
+
+test "bxml text decodes entities and collapses whitespace cleanly" {
+    let plain = extract_text(MOVIE_NFO)?
+    assert plain == "Blade Runner & 2049 <Final>\n2017\nA blade runner uncovers a secret < 2049 & beyond.\nRyan Gosling\nOfficer K\nHarrison Ford\nRick Deckard"
+
+    let inline = extract_text("<p>Hello   <b>world &amp; friends</b>!</p>")?
+    assert inline == "Hello world & friends!"
+
+    let minified = extract_text("<movie><title>Dune &amp; Part 2</title><actor><name>Chalamet</name></actor></movie>")?
+    assert minified == "Dune & Part 2\nChalamet"
+}
+
+test "bxml stats counts elements, attributes, max depth, and sorted histogram" {
+    let doc = parse_xml(MOVIE_NFO)?
+    let st = compute_stats(doc)
+    assert st.elements == 10
+    assert st.unique_tags == 7
+    assert st.attributes == 0
+    assert st.max_depth == 3
+    // Top 3 tags have count 2, sorted alphabetically: actor, name, role
+    assert st.tags[0].tag == "actor"
+    assert st.tags[0].count == 2
+    assert st.tags[1].tag == "name"
+    assert st.tags[1].count == 2
+    assert st.tags[2].tag == "role"
+    assert st.tags[2].count == 2
+
+    let man_doc = parse_xml(ANDROID_MANIFEST)?
+    let man_st = compute_stats(man_doc)
+    assert man_st.elements == 5
+    assert man_st.attributes == 7
+    assert man_st.max_depth == 3
+    assert man_st.tags[0].tag == "uses-permission"
+    assert man_st.tags[0].count == 2
+
+    let json_out = format_stats_output(man_st, true)
+    let cur = std.json.Cursor.new(json_out)
+    assert cur.field("elements")?.as_u64()? == 5
+    assert cur.field("attributes")?.as_u64()? == 7
+    assert cur.field("max_depth")?.as_u64()? == 3
+    assert cur.field("tags")?.index(0)?.field("tag")?.as_str()? == "uses-permission"
+    assert cur.field("tags")?.index(0)?.field("count")?.as_u64()? == 2
+}
+
+test "bxml rejects malformed, mismatched, and unclosed XML" {
+    let r1 = try parse_xml("<a><b></a>")
+    assert r1.is_err()
+
+    let r2 = try parse_xml("<a><b></b>")
+    assert r2.is_err()
+
+    let r3 = try parse_xml("</a>")
+    assert r3.is_err()
+
+    let r4 = try parse_xml("<!-- only a comment -->")
+    assert r4.is_err()
+}
+
+test "bxml strips leading UTF-8 BOM" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+    raw.push_str("<root><item>ok</item></root>")
+    let doc = parse_xml(raw.view_of())?
+    let items = query_nodes(doc, "root/item")?
+    assert items.len() == 1
+    assert doc.nodes[items[0]].text == "ok"
+}
+
+test "bxml CLI works end-to-end with files and stdin" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Fs.write("AndroidManifest.xml", std.bytes.of_str(ANDROID_MANIFEST))?
+        std.sys.Fs.write("movie.nfo", std.bytes.of_str(MOVIE_NFO))?
+
+        assert run_args(["--help"]) == 0
+        let help_out = std.sys.Stdio.Capture.stdout_text()?
+        assert help_out.contains("bxml query")
+        assert help_out.ends_with("\n")
+        assert !help_out.ends_with("\n\n")
+
+        // Implicit json subcommand on file
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_args(["movie.nfo"]) == 0
+        let jcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert jcur.field("tag")?.as_str()? == "movie"
+
+        // Query with --attr on file
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_args(["query", "uses-permission", "AndroidManifest.xml", "--attr", "android:name"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "android.permission.INTERNET\nandroid.permission.ACCESS_NETWORK_STATE\n"
+
+        // Query with --json from stdin
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(MOVIE_NFO)
+        assert run_args(["query", "movie/actor/name", "-", "--json"]) == 0
+        let qcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert qcur.index(0)?.field("text")?.as_str()? == "Ryan Gosling"
+        assert qcur.index(1)?.field("text")?.as_str()? == "Harrison Ford"
+
+        // Text subcommand from stdin (implicit)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("<doc><a/>Hello &amp; <b>world</b></doc>")
+        assert run_args(["text"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Hello & world\n"
+
+        // Stats subcommand with --json
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_args(["stats", "movie.nfo", "--json"]) == 0
+        let scur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert scur.field("elements")?.as_u64()? == 10
+
+        // JUnit XML failure attribute & nested query
+        let junit = "<testsuite name=\"core\"><testcase name=\"t1\"><failure message=\"got &lt;0&gt; &amp; &quot;err&quot;\">trace</failure></testcase></testsuite>"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(junit)
+        assert run_args(["query", "testsuite/testcase/failure", "-", "--attr", "message"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "got <0> & \"err\"\n"
+
+        // Error exits non-zero cleanly
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_args(["json", "nope.xml"]) == 1
+        assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert run_args(["query"]) == 2
+
+        // Help flag before '--' succeeds even with excess positionals
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_args(["query", "a", "b", "c", "--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == help_out
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_args(["query", "a", "b", "c", "-h"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == help_out
+
+        assert run_args(["query", "a", "b", "c", "--", "--help"]) == 2
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_args(["json", "a", "b", "--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == help_out
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_args(["text", "a", "b", "--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == help_out
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_args(["stats", "a", "b", "--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == help_out
+
+        // Valid element with 2,000-byte ASCII attribute via stdin
+        let long_val = std.bytes.Bytes.new()
+        for _ in 0..2000 { long_val.push_byte('a') }
+        let long_val_str = long_val.to_str()?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("<root><item data=\"$long_val_str\">ok</item></root>")
+        assert run_args(["json"]) == 0
+        let lcur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert lcur.field("children")?.index(0)?.field("attrs")?.field("data")?.as_str()? == long_val_str
+    }
+}
+
+test "bxml enforces 512-depth limit, handles 0-byte, invalid UTF-8, and TTY without hanging" {
+    // 1. 512 depth succeeds, 513 depth fails cleanly across streaming stats, json, query, and text.
+    let ok_deep = std.bytes.Bytes.new()
+    for _ in 0..512 { ok_deep.push_str("<a>") }
+    for _ in 0..512 { ok_deep.push_str("</a>") }
+    let ok_st = stream_stats(ok_deep.view_of())?
+    assert ok_st.max_depth == 512
+    assert ok_st.elements == 512
+
+    let too_deep = std.bytes.Bytes.new()
+    for _ in 0..513 { too_deep.push_str("<a>") }
+    for _ in 0..513 { too_deep.push_str("</a>") }
+    let r_st = try stream_stats(too_deep.view_of())
+    assert r_st.is_err()
+    let r_js = try stream_to_json(too_deep.view_of(), false)
+    assert r_js.is_err()
+    let r_q = try stream_query(too_deep.view_of(), "a", .None, false)
+    assert r_q.is_err()
+    let r_t = try extract_text(too_deep.view_of())
+    assert r_t.is_err()
+
+    // 2. 0-byte input fails cleanly with EmptyDocument.
+    let empty: [u8] = []
+    assert (try stream_stats(empty)).is_err()
+    assert (try stream_to_json(empty, false)).is_err()
+    assert (try stream_query(empty, "a", .None, false)).is_err()
+    assert (try extract_text(empty)).is_err()
+
+    // 3. Invalid UTF-8 rejected cleanly.
+    let bad_utf8: [u8; 8] = ['<', 'a', '>', 0xFFu8, '<', '/', 'a', '>']
+    assert (try stream_stats(bad_utf8)).is_err()
+    assert (try stream_to_json(bad_utf8, false)).is_err()
+
+    // 4. Bare `bxml` on TTY prints usage and exits 0 instead of hanging; `bxml stats` on TTY exits 2.
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert run_args([]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage:")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_args(["stats"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("TTY")
+    }
+}
+
+test "bxml handles HashDoS tags, 64 KiB chunk boundary splits, and streaming parity" {
+    // 1. HashDoS / high-cardinality unique tags.
+    let many = std.bytes.Bytes.new()
+    many.push_str("<root>")
+    for i in 0..500 {
+        many.push_str("<t_${i} a=\"1\"/>")
+    }
+    many.push_str("</root>")
+    let st_stream = stream_stats(many.view_of())?
+    let st_dom = compute_stats(parse_xml(many.view_of())?)
+    assert format_stats_output(st_stream, true) == format_stats_output(st_dom, true)
+    assert st_stream.elements == 501
+    assert st_stream.unique_tags == 501
+    assert st_stream.attributes == 500
+
+    // 2. 64 KiB chunk-boundary split across tags, entities, and CDATA.
+    let chunked = std.bytes.Bytes.new()
+    chunked.push_str("<root><pad>")
+    for _ in 0..65_510 {
+        chunked.push_byte('x')
+    }
+    chunked.push_str("</pad><boundary id=\"ok &amp; fine\">hello &lt;world&gt;<![CDATA[ & raw ]]></boundary></root>")
+    let c_doc = parse_xml(chunked.view_of())?
+    assert stream_to_json(chunked.view_of(), false)? == to_json(c_doc, false)
+    assert stream_to_json(chunked.view_of(), true)? == to_json(c_doc, true)
+    let c_st = stream_stats(chunked.view_of())?
+    assert format_stats_output(c_st, true) == format_stats_output(compute_stats(c_doc), true)
+    assert stream_query(chunked.view_of(), "root/boundary", .Some("id"), false)? == "ok & fine\n"
+    assert stream_query(chunked.view_of(), "root/boundary", .None, true)? == format_query_output(c_doc, query_nodes(c_doc, "root/boundary")?, .None, true)
+
+    // 3. Mixed content, nested matching tags, and multi-root parity (compact & pretty).
+    let mixed = "<p id=\"1\">Hello <b>world</b>!</p>"
+    let m_doc = parse_xml(mixed)?
+    assert stream_to_json(mixed, false)? == to_json(m_doc, false)
+    assert stream_to_json(mixed, true)? == to_json(m_doc, true)
+    let ref_pretty = std.json.format_pretty(to_json(m_doc, false).trim())?
+    assert stream_to_json(mixed, true)? == "$ref_pretty\n"
+
+    let nested_match = "<root><item id=\"1\">outer<item id=\"2\">inner</item>tail</item><item id=\"3\"/></root>"
+    let nm_doc = parse_xml(nested_match)?
+    let nm_matches = query_nodes(nm_doc, "item")?
+    assert stream_query(nested_match, "item", .None, false)? == format_query_output(nm_doc, nm_matches, .None, false)
+    assert stream_query(nested_match, "item", .None, true)? == format_query_output(nm_doc, nm_matches, .None, true)
+    assert stream_query(nested_match, "item", .Some("id"), false)? == format_query_output(nm_doc, nm_matches, .Some("id"), false)
+    assert stream_query(nested_match, "item", .Some("id"), true)? == format_query_output(nm_doc, nm_matches, .Some("id"), true)
+
+    let multi = "<a id=\"1\">x</a><b/>"
+    let mr_doc = parse_xml(multi)?
+    assert stream_to_json(multi, false)? == to_json(mr_doc, false)
+    assert stream_to_json(multi, true)? == to_json(mr_doc, true)
+}
+
+test "bxml stats fails closed under btest.FailingRandom and honors CLI flag contracts" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, btest.FailingRandom } {
+        std.sys.write_text("/in.xml", "<root><a/></root>")?
+        let rc = run_args(["stats", "/in.xml"])
+        assert rc == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("randomness")
+    }
+
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.write_text("/in.xml", "<root><a/></root>")?
+        // -- --help treats --help as file operand (missing -> rc=1), NOT help (rc=0)
+        let rc_dd = run_args(["--", "--help"])
+        assert rc_dd == 1u8
+        // --json=false disables JSON; --json=xyz fails with rc=2
+        let rc_false = run_args(["stats", "--json=false", "/in.xml"])
+        assert rc_false == 0u8
+        let out_false = std.sys.Stdio.Capture.stdout_text()?
+        assert !out_false.starts_with("{")
+        let rc_bad = run_args(["stats", "--json=xyz", "/in.xml"])
+        assert rc_bad == 2u8
+    }
+}

@@ -1,0 +1,6 @@
+/// busyblood: 16 capability-confined native CLI tools and 7 workspace libraries in pure Blood.
+Workspace {
+    toolchain: "0.0.26"
+    members: ["libs/*", "tools/*"]
+    grants: []
+}

@@ -1,0 +1,332 @@
+/// Core diff, stat, binary detection, unified rendering, and JSON formatting for `bdiff`.
+namespace bdiff
+
+/// Maximum leading bytes scanned for NUL-byte binary detection (matches Git/GNU diff).
+pub const BINARY_PROBE_BYTES: u64 = 8192
+
+/// Compact diff summary between two byte slices.
+@derive(Copy, Eq, Show)
+pub struct DiffSummary {
+    pub identical: bool
+    pub binary: bool
+    pub old_bytes: u64
+    pub new_bytes: u64
+    pub added: u64
+    pub removed: u64
+    pub hunk_count: u64
+}
+
+/// Returns true when `data` contains a NUL byte in its first `BINARY_PROBE_BYTES`.
+@inline
+pub fn is_binary(data: [u8]) -> bool {
+    let probe = std.num.min(data.len, BINARY_PROBE_BYTES)
+    if probe == 0 { return false }
+    std.bytes.find_byte(data, 0, probe, 0u8) < probe
+}
+
+/// Fast byte-equality check between two buffers.
+@inline
+pub fn bytes_identical(a: [u8], b: [u8]) -> bool {
+    a.len == b.len && std.bytes.eq(a, b)
+}
+
+/// Summarizes `(added, removed, hunk_count)` from `c` using the exact same
+/// `c.next(...)` hunk-section boundaries used by unified diff rendering.
+priv fn summarize_comparison(c: diff.Comparison, a: [u8], b: [u8], context: u64) -> (u64, u64, u64) {
+    let added: u64 = 0
+    let removed: u64 = 0
+    let hunks: u64 = 0
+    let at: u64 = 0
+    while c.next(a, b, context, mut at) is .Some(sec) {
+        hunks += 1
+        for k in sec.from..sec.to {
+            let e = c.edits[k]
+            match e.op {
+                .Insert => added += e.b_len,
+                .Delete => removed += e.a_len,
+                .Equal => {},
+            }
+        }
+    }
+    (added, removed, hunks)
+}
+
+/// Computes summary stats (identical, binary, byte sizes, added/removed lines, hunk count)
+/// from the exact same `diff.compare()` and hunk-section boundaries used by unified diff output.
+pub fn compute_summary(a: [u8], b: [u8], context: u64) -> DiffSummary {
+    let same = bytes_identical(a, b)
+    let bin = is_binary(a) || (!same && is_binary(b))
+    if same || bin {
+        return DiffSummary {
+            identical: same,
+            binary: bin,
+            old_bytes: a.len,
+            new_bytes: b.len,
+            added: 0,
+            removed: 0,
+            hunk_count: 0,
+        }
+    }
+    let c = diff.compare(a, b, diff.Options {}, context)
+    let (added, removed, hunks) = summarize_comparison(c, a, b, context)
+    DiffSummary {
+        identical: false,
+        binary: false,
+        old_bytes: a.len,
+        new_bytes: b.len,
+        added,
+        removed,
+        hunk_count: hunks,
+    }
+}
+
+/// Appends `raw` as a quoted JSON string via `bjson.push_json_bytes_lossy`.
+@inline
+pub fn push_json_bytes(mut out: std.bytes.Bytes, raw: [u8]) {
+    bjson.push_json_bytes_lossy(mut out, raw)
+}
+
+/// Appends a UTF-8 `str` as a JSON string literal via `bjson.push_json_str_lossy`.
+@inline
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    bjson.push_json_str_lossy(mut out, s)
+}
+
+/// Renders compact human-readable stat output.
+pub fn format_stat_text(old_label: str, new_label: str, s: DiffSummary) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + 96)
+    if s.identical {
+        out.push_str(old_label)
+        out.push_str(" -> ")
+        out.push_str(new_label)
+        out.push_str(": identical (0 additions, 0 deletions, 0 hunks)\n")
+        return out
+    }
+    if s.binary {
+        out.push_str(old_label)
+        out.push_str(" -> ")
+        out.push_str(new_label)
+        out.push_str(": binary files differ (")
+        out.push_u64(s.old_bytes)
+        out.push_str(" -> ")
+        out.push_u64(s.new_bytes)
+        out.push_str(" bytes)\n")
+        return out
+    }
+    out.push_str(old_label)
+    out.push_str(" -> ")
+    out.push_str(new_label)
+    out.push_str(": +")
+    out.push_u64(s.added)
+    out.push_str(" -")
+    out.push_u64(s.removed)
+    out.push_str(" (")
+    out.push_u64(s.hunk_count)
+    if s.hunk_count == 1 {
+        out.push_str(" hunk)\n")
+    } else {
+        out.push_str(" hunks)\n")
+    }
+    out
+}
+
+/// Renders deterministic compact JSON for `stat` (and `diff --stat --json`).
+pub fn format_stat_json(old_label: str, new_label: str, s: DiffSummary) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + 192)
+    out.push_str("{\"old\":")
+    push_json_str(mut out, old_label)
+    out.push_str(",\"new\":")
+    push_json_str(mut out, new_label)
+    out.push_str(",\"identical\":")
+    out.push_str(if s.identical { "true" } else { "false" })
+    out.push_str(",\"binary\":")
+    out.push_str(if s.binary { "true" } else { "false" })
+    out.push_str(",\"old_bytes\":")
+    out.push_u64(s.old_bytes)
+    out.push_str(",\"new_bytes\":")
+    out.push_u64(s.new_bytes)
+    out.push_str(",\"added\":")
+    out.push_u64(s.added)
+    out.push_str(",\"removed\":")
+    out.push_u64(s.removed)
+    out.push_str(",\"hunk_count\":")
+    out.push_u64(s.hunk_count)
+    out.push_str("}\n")
+    out
+}
+
+/// Renders unified diff output (plain fast path via `format_unified_raw`, or ANSI color via `Unified`).
+pub fn format_diff_text(a: [u8], b: [u8], old_label: str, new_label: str, context: u64, color: bool) -> std.bytes.Bytes {
+    if bytes_identical(a, b) {
+        return std.bytes.Bytes.with_capacity(0)
+    }
+    if is_binary(a) || is_binary(b) {
+        let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + 32)
+        out.push_str("Binary files ")
+        out.push_str(old_label)
+        out.push_str(" and ")
+        out.push_str(new_label)
+        out.push_str(" differ\n")
+        return out
+    }
+    let la: [u8] = old_label
+    let lb: [u8] = new_label
+    if !color {
+        return diff.format_unified_raw(a, b, la, lb, context)
+    }
+    let c = diff.compare(a, b, diff.Options {}, context)
+    let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + 256)
+    diff.push_title(mut out, "--- ", la, true)
+    diff.push_title(mut out, "+++ ", lb, true)
+    let pres = diff.Presentation { color: true }
+    let at: u64 = 0
+    while c.next(a, b, context, mut at) is .Some(sec) {
+        let u = diff.Unified.new()
+        let _ = u.push(mut out, a, b, c, sec, 0, pres, std.u64.MAX)
+    }
+    out
+}
+
+/// Strips a single trailing `\n` from `line`, returning `(content, has_newline)`.
+@inline
+priv fn strip_lf(line: [u8]) -> ([u8], bool) {
+    if line.len > 0 && line[line.len - 1] == '\n' {
+        (line[0..line.len - 1], true)
+    } else {
+        (line, false)
+    }
+}
+
+/// Appends one JSON line entry inside a hunk's `lines` array.
+priv fn push_json_hunk_line(
+    mut out: std.bytes.Bytes,
+    first: bool,
+    op: str,
+    old_line: Option<u64>,
+    new_line: Option<u64>,
+    raw_line: [u8],
+) {
+    if !first { out.push_byte(',') }
+    let (body, has_nl) = strip_lf(raw_line)
+    out.push_str("{\"op\":\"")
+    out.push_str(op)
+    out.push_str("\",\"old_line\":")
+    match old_line {
+        .Some(v) => out.push_u64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"new_line\":")
+    match new_line {
+        .Some(v) => out.push_u64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"text\":")
+    push_json_bytes(mut out, body)
+    if !has_nl {
+        out.push_str(",\"no_newline\":true")
+    }
+    out.push_byte('}')
+}
+
+/// Renders structured deterministic JSON for `bdiff diff --json`.
+pub fn format_diff_json(a: [u8], b: [u8], old_label: str, new_label: str, context: u64) -> std.bytes.Bytes {
+    let same = bytes_identical(a, b)
+    let bin = is_binary(a) || (!same && is_binary(b))
+    if same || bin {
+        let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + 200)
+        out.push_str("{\"old\":")
+        push_json_str(mut out, old_label)
+        out.push_str(",\"new\":")
+        push_json_str(mut out, new_label)
+        out.push_str(",\"identical\":")
+        out.push_str(if same { "true" } else { "false" })
+        out.push_str(",\"binary\":")
+        out.push_str(if bin { "true" } else { "false" })
+        out.push_str(",\"old_bytes\":")
+        out.push_u64(a.len)
+        out.push_str(",\"new_bytes\":")
+        out.push_u64(b.len)
+        out.push_str(",\"added\":0,\"removed\":0,\"hunk_count\":0,\"hunks\":[]}\n")
+        return out
+    }
+    let c = diff.compare(a, b, diff.Options {}, context)
+    let added: u64 = 0
+    let removed: u64 = 0
+    let hunks_buf = std.bytes.Bytes.with_capacity(512)
+    let hunk_count: u64 = 0
+    let at: u64 = 0
+    while c.next(a, b, context, mut at) is .Some(sec) {
+        if hunk_count > 0 { hunks_buf.push_byte(',') }
+        hunk_count += 1
+        let a_count = sec.a1 - sec.a0
+        let b_count = sec.b1 - sec.b0
+        let a_start = if a_count == 0 { sec.a0 } else { sec.a0 + 1 }
+        let b_start = if b_count == 0 { sec.b0 } else { sec.b0 + 1 }
+        hunks_buf.push_str("{\"old_start\":")
+        hunks_buf.push_u64(a_start)
+        hunks_buf.push_str(",\"old_count\":")
+        hunks_buf.push_u64(a_count)
+        hunks_buf.push_str(",\"new_start\":")
+        hunks_buf.push_u64(b_start)
+        hunks_buf.push_str(",\"new_count\":")
+        hunks_buf.push_u64(b_count)
+        hunks_buf.push_str(",\"lines\":[")
+        let first_line = true
+        let parts = sec.parts()
+        for k in 0..parts {
+            let e = sec.part(c.edits.view_of(), k)
+            match e.op {
+                .Equal => {
+                    for j in 0..e.a_len {
+                        let ai = e.a_start + j
+                        let bi = e.b_start + j
+                        let lo = c.left[ai]
+                        let hi = c.left[ai + 1]
+                        push_json_hunk_line(mut hunks_buf, first_line, "context", .Some(ai + 1), .Some(bi + 1), a[lo..hi])
+                        first_line = false
+                    }
+                },
+                .Delete => {
+                    removed += e.a_len
+                    for j in 0..e.a_len {
+                        let ai = e.a_start + j
+                        let lo = c.left[ai]
+                        let hi = c.left[ai + 1]
+                        push_json_hunk_line(mut hunks_buf, first_line, "delete", .Some(ai + 1), .None, a[lo..hi])
+                        first_line = false
+                    }
+                },
+                .Insert => {
+                    added += e.b_len
+                    for j in 0..e.b_len {
+                        let bi = e.b_start + j
+                        let lo = c.right[bi]
+                        let hi = c.right[bi + 1]
+                        push_json_hunk_line(mut hunks_buf, first_line, "insert", .None, .Some(bi + 1), b[lo..hi])
+                        first_line = false
+                    }
+                },
+            }
+        }
+        hunks_buf.push_str("]}")
+    }
+    let out = std.bytes.Bytes.with_capacity(old_label.len() + new_label.len() + hunks_buf.len() + 200)
+    out.push_str("{\"old\":")
+    push_json_str(mut out, old_label)
+    out.push_str(",\"new\":")
+    push_json_str(mut out, new_label)
+    out.push_str(",\"identical\":false,\"binary\":false,\"old_bytes\":")
+    out.push_u64(a.len)
+    out.push_str(",\"new_bytes\":")
+    out.push_u64(b.len)
+    out.push_str(",\"added\":")
+    out.push_u64(added)
+    out.push_str(",\"removed\":")
+    out.push_u64(removed)
+    out.push_str(",\"hunk_count\":")
+    out.push_u64(hunk_count)
+    out.push_str(",\"hunks\":[")
+    out.push_bytes(hunks_buf.view_of())
+    out.push_str("]}\n")
+    out
+}

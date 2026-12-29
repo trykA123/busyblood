@@ -1,0 +1,318 @@
+/// CLI entry point for `byq`: YAML 1.2.2 query, JSON converter, and validator.
+namespace byq
+
+priv const MAX_STDIN_BYTES: u64 = 134_217_728
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Json,
+    Get,
+    Keys,
+    Docs,
+    Check,
+    Services,
+    Help,
+}
+
+priv struct CliConfig {
+    priv mode: Mode,
+    priv pos_args: Vec<str>,
+    priv pretty: bool,
+    priv raw: bool,
+    priv as_json: bool,
+    priv ndjson: bool,
+    priv strict: bool,
+    priv port_filter: Option<str>,
+    priv depends_on_filter: Option<str>,
+}
+
+priv fn help_config() -> CliConfig {
+    CliConfig {
+        mode: .Help,
+        pos_args: [],
+        pretty: false,
+        raw: false,
+        as_json: false,
+        ndjson: false,
+        strict: false,
+        port_filter: .None,
+        depends_on_filter: .None,
+    }
+}
+
+priv fn help_text() -> str {
+    "byq - YAML 1.2.2 query, JSON converter, and validator\n\nUSAGE:\n  byq [json] [FILE|-] [--pretty]\n  byq get <PATH> [FILE|-] [--raw] [--pretty]\n  byq keys [PATH] [FILE|-] [--json] [--pretty]\n  byq docs [FILE|-] [--ndjson] [--pretty]\n  byq check [FILE|-] [--strict] [--json]\n  byq services [FILE|-] [--port P] [--depends-on SVC] [--json] [--pretty]\n\nOPTIONS:\n  --pretty            Pretty-print JSON output with 2-space indentation\n  --raw               Print string scalars without JSON quotes (get)\n  --json              Emit structured JSON output (keys, check, services)\n  --ndjson            Emit one compact JSON document per line (docs)\n  --strict            Reject duplicate keys and undefined aliases (check)\n  --port P            Filter services by published or target port (services)\n  --depends-on SVC    Filter services depending on SVC (services)\n  -h, --help          Show this help message\n\nINPUT:\n  Pass a file path, '-' for stdin, or pipe YAML directly on stdin.\n"
+}
+
+priv fn match_mode(word: str) -> Option<Mode> {
+    if word == "json" { return .Some(.Json) }
+    if word == "get" { return .Some(.Get) }
+    if word == "keys" { return .Some(.Keys) }
+    if word == "docs" { return .Some(.Docs) }
+    if word == "check" { return .Some(.Check) }
+    if word == "services" { return .Some(.Services) }
+    if word == "help" { return .Some(.Help) }
+    .None
+}
+
+priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.UsageError } {
+    let cur = bcore.ArgCursor.new(args)
+    let mode: Mode = .Json
+    let mode_set = false
+    let pos_args: Vec<str> = []
+    let pretty = false
+    let raw = false
+    let as_json = false
+    let ndjson = false
+    let strict = false
+    let port_filter: Option<str> = .None
+    let depends_on_filter: Option<str> = .None
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    return help_config()
+                } else if name == "--pretty" {
+                    pretty = bcore.parse_bool_flag("--pretty", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--raw" || name == "-r" {
+                    raw = bcore.parse_bool_flag(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--ndjson" {
+                    ndjson = bcore.parse_bool_flag("--ndjson", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--strict" {
+                    strict = bcore.parse_bool_flag("--strict", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--port" {
+                    let val = cur.take_value("--port", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    if val.trim().is_empty() {
+                        fail bcore.UsageError { msg: "invalid --port value: expected non-empty port" }
+                    }
+                    port_filter = .Some(val.trim())
+                } else if name == "--depends-on" {
+                    let val = cur.take_value("--depends-on", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    if val.trim().is_empty() {
+                        fail bcore.UsageError { msg: "invalid --depends-on value: expected non-empty service name" }
+                    }
+                    depends_on_filter = .Some(val.trim())
+                } else {
+                    fail bcore.UsageError { msg: "unknown option: $name" }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && !mode_set && pos_args.is_empty() {
+                    if match_mode(value) is .Some(m) {
+                        if m is .Help {
+                            return help_config()
+                        }
+                        mode = m
+                        mode_set = true
+                        continue
+                    }
+                }
+                pos_args.push(move value)
+            },
+        }
+    }
+
+    if !(mode is .Services) {
+        if port_filter.is_some() {
+            fail bcore.UsageError { msg: "--port is only supported with 'byq services'" }
+        }
+        if depends_on_filter.is_some() {
+            fail bcore.UsageError { msg: "--depends-on is only supported with 'byq services'" }
+        }
+    }
+
+    CliConfig {
+        mode,
+        pos_args: move pos_args,
+        pretty,
+        raw,
+        as_json,
+        ndjson,
+        strict,
+        port_filter: move port_filter,
+        depends_on_filter: move depends_on_filter,
+    }
+}
+
+priv fn format_yaml_error(e: yaml.Error) -> str {
+    let kind_name = yaml_error_kind_name(e.kind)
+    "YAML error ($kind_name) at line ${e.line}, col ${e.col}: ${e.msg}"
+}
+
+priv fn open_yaml_map(path_opt: Option<str>) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio } fails { bcore.UsageError, std.sys.IoError } {
+    binput.open_input_map(path_opt, MAX_STDIN_BYTES) catch {
+        bcore.TtyInputError {} => {
+            fail bcore.UsageError { msg: "no input file and stdin is a TTY (pass a file, '-', or pipe stdin; use --help)" }
+        },
+        e => fail e,
+    }
+}
+
+/// Disambiguate `byq keys [PATH] [FILE|-]` positional arguments cleanly without swallowing I/O errors.
+priv fn resolve_keys_args(pos: Vec<str>) -> (str, Option<str>) needs { std.sys.Fs, std.sys.Stdio } fails { bcore.UsageError, std.sys.IoError } {
+    let n = pos.len()
+    if n == 0 { return (".", .None) }
+    if n == 2 { return (pos[0].clone(), .Some(pos[1].clone())) }
+    if n > 2 {
+        fail bcore.UsageError { msg: "too many arguments for keys (usage: byq keys [PATH] [FILE|-])" }
+    }
+    let only = pos[0]
+    if only == "-" { return (".", .Some("-")) }
+    if only.starts_with(".") || only.starts_with("[") {
+        return (only.clone(), .None)
+    }
+    let exists = try {
+        std.sys.Fs.exists(only)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound | .NotDir { false } else { fail std.sys.IoError { kind, path: move path } }
+        },
+    }
+    if exists { return (".", .Some(only.clone())) }
+    if !std.sys.Stdio.is_tty(0) { return (only.clone(), .None) }
+    (".", .Some(only.clone()))
+}
+
+priv fn resolve_operands(cfg: CliConfig) -> (str, Option<str>) needs { std.sys.Fs, std.sys.Stdio } fails { bcore.UsageError, std.sys.IoError } {
+    match cfg.mode {
+        .Get => {
+            if cfg.pos_args.is_empty() {
+                fail bcore.UsageError { msg: "missing <PATH> argument (usage: byq get <PATH> [FILE|-] [--raw] [--pretty])" }
+            }
+            if cfg.pos_args.len() > 2 {
+                fail bcore.UsageError { msg: "too many arguments for get" }
+            }
+            let file_opt: Option<str> = if cfg.pos_args.len() == 2 { .Some(cfg.pos_args[1].clone()) } else { .None }
+            (cfg.pos_args[0].clone(), move file_opt)
+        },
+        .Keys => resolve_keys_args(cfg.pos_args)?,
+        .Json | .Docs | .Check | .Services => {
+            if cfg.pos_args.len() > 1 {
+                fail bcore.UsageError { msg: "too many arguments (run 'byq --help' for usage)" }
+            }
+            let file_opt: Option<str> = if cfg.pos_args.len() == 1 { .Some(cfg.pos_args[0].clone()) } else { .None }
+            ("", move file_opt)
+        },
+        .Help => ("", .None),
+    }
+}
+
+priv fn execute_query_mode(
+    cfg: CliConfig,
+    query_path: str,
+    input: [u8],
+    sip_key: std.crypto.SipKey,
+) -> std.bytes.Bytes fails { yaml.Error, QueryError } {
+    match cfg.mode {
+        .Json => doc_first_to_json_bytes_with_key(input, cfg.pretty, true, sip_key)?,
+        .Get => doc_get_bytes_with_key(input, query_path, GetOptions { raw: cfg.raw, pretty: cfg.pretty }, true, sip_key)?,
+        .Keys => {
+            let keys = doc_keys_with_key(input, query_path, sip_key)?
+            format_keys_bytes(keys, KeysFormat { as_json: cfg.as_json, pretty: cfg.pretty })
+        },
+        .Docs => doc_all_to_json_bytes_with_key(input, DocsOptions { ndjson: cfg.ndjson, pretty: cfg.pretty }, sip_key)?,
+        .Services => doc_services_bytes_with_key(
+            input,
+            ServicesOptions {
+                as_json: cfg.as_json,
+                pretty: cfg.pretty,
+                port_filter: cfg.port_filter.clone(),
+                depends_on_filter: cfg.depends_on_filter.clone(),
+            },
+            sip_key,
+        )?,
+        .Check | .Help => std.bytes.Bytes.new(),
+    }
+}
+
+/// Run the `byq` CLI with explicit arguments (testable under virtual `Fs`/`Stdio`/`Random` layers).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let cfg = try {
+        parse_args(args)?
+    } catch {
+        bcore.UsageError { msg } => {
+            std.sys.Stdio.eprintln("byq: $msg")
+            return 2
+        },
+    }
+
+    if cfg.mode is .Help {
+        return bstdio.write_stdout("byq", help_text())
+    }
+
+    let (query_path, file_opt) = try {
+        resolve_operands(cfg)?
+    } catch {
+        bcore.UsageError { msg } => {
+            std.sys.Stdio.eprintln("byq: $msg")
+            return 2
+        },
+        e => {
+            std.sys.Stdio.eprintln("byq: ${bcore.format_io_error(e)}")
+            return 1
+        },
+    }
+
+    let rmap = try {
+        open_yaml_map(file_opt)?
+    } catch {
+        bcore.UsageError { msg } => {
+            std.sys.Stdio.eprintln("byq: $msg")
+            return 2
+        },
+        e => {
+            std.sys.Stdio.eprintln("byq: ${bcore.format_io_error(e)}")
+            return 1
+        },
+    }
+    defer bcore.close_read_map_quiet(move rmap)
+
+    if cfg.mode is .Check {
+        let res = check_yaml(rmap.view_of(), cfg.strict)
+        if cfg.as_json {
+            let rc = bstdio.write_stdout("byq", format_check_json(res))
+            if rc != 0 { return rc }
+            return if res.ok { 0 } else { 1 }
+        }
+        if res.ok {
+            return bstdio.write_stdout("byq", format_check_text(res))
+        }
+        let msg = format_check_text(res)
+        std.sys.Stdio.eprintln("byq: $msg")
+        return 1
+    }
+
+    let sip_key = try {
+        bseed.random_sip_key()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("byq: ${bseed.format_random_error(e)}")
+            return 1
+        },
+    }
+
+    let out = try {
+        execute_query_mode(cfg, query_path, rmap.view_of(), sip_key)?
+    } catch {
+        yaml.Error { kind, line, col, offset, msg } => {
+            let s = format_yaml_error(yaml.Error { kind, line, col, offset, msg: move msg })
+            std.sys.Stdio.eprintln("byq: $s")
+            return 1
+        },
+        QueryError { msg } => {
+            std.sys.Stdio.eprintln("byq: $msg")
+            return 1
+        },
+    }
+    bstdio.write_stdout_bytes("byq", out.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live } {
+        run_cli(std.os.args())
+    }
+}

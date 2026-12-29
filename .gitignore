@@ -1,0 +1,7 @@
+/bin/
+/target/
+*.db
+*.db-shm
+*.db-wal
+.blood/
+.scratch/

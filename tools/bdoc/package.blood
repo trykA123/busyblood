@@ -1,0 +1,17 @@
+/// bdoc: surgical GFM Markdown TOC, byte-faithful section slicer, table extractor, and offline link/task auditor.
+Package {
+    name: "bdoc"
+    src: "."
+    entry: "bdoc.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bstdio", source: .Path { path: "../../libs/bstdio" }, caps: [.Stdio] }
+        Dep { name: "bfile", source: .Path { path: "../../libs/bfile" }, caps: [.Fs] }
+        Dep { name: "md", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../../libs/btest" }, caps: [] }
+    ]
+}

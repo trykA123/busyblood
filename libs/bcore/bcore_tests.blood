@@ -1,0 +1,158 @@
+/// Pure unit tests for `libs/bcore` (`caps: []`, zero host dependencies).
+namespace bcore
+
+test "ScanStatus models Complete, Truncated, and Incomplete explicitly" {
+    let c: ScanStatus = .Complete
+    assert c.is_complete() && !c.is_truncated() && !c.is_incomplete()
+    assert c.label() == "complete"
+
+    let t: ScanStatus = .Truncated { reason: "max-files", shown: 10, matched: 11 }
+    assert !t.is_complete() && t.is_truncated() && !t.is_incomplete()
+    assert t.label() == "truncated"
+
+    let inc: ScanStatus = .Incomplete { reason: "unreadable", skipped: 2 }
+    assert !inc.is_complete() && !inc.is_truncated() && inc.is_incomplete()
+    assert inc.label() == "incomplete"
+}
+
+test "CliError and UsageError expose exit codes and clear messages" {
+    let u = UsageError { msg: "bad flag" }
+    assert u.message() == "bad flag"
+
+    let ce_u: CliError = .Usage { msg: "missing arg" }
+    assert ce_u.exit_code() == 2u8
+    assert ce_u.message() == "missing arg"
+
+    let ce_tty: CliError = .TtyInput
+    assert ce_tty.exit_code() == 2u8
+    assert ce_tty.message().contains("TTY")
+
+    let ce_io: CliError = .Io { msg: "disk full" }
+    assert ce_io.exit_code() == 1u8
+    assert ce_io.message() == "disk full"
+
+    let ce_lim: CliError = .Limit { max_bytes: 1024 }
+    assert ce_lim.exit_code() == 1u8
+    assert ce_lim.message().contains("1024")
+}
+
+test "format_io_error formats path-qualified, pathless, and fallback IoErrors cleanly" {
+    let e1 = std.sys.IoError { kind: .NotFound, path: "/tmp/missing.txt" }
+    let s1 = format_io_error(e1)
+    assert s1 == "/tmp/missing.txt: ${std.sys.IoKind.NotFound.message()}"
+
+    let e2 = std.sys.IoError { kind: .Denied, path: "" }
+    assert format_io_error(e2) == std.sys.IoKind.Denied.message()
+    assert format_io_error_with_path(e2, "secret.dat") == "secret.dat: ${std.sys.IoKind.Denied.message()}"
+
+    let e3 = std.sys.IoError { kind: .IsDir, path: "/var" }
+    assert format_io_error_with_path(e3, "ignored") == "/var: ${std.sys.IoKind.IsDir.message()}"
+}
+
+test "cli flag helpers split, take, parse_u64, and parse_bool cleanly" {
+    assert split_flag_eq("--top=25") == .Some(("--top", "25"))
+    assert split_flag_eq("--key=a=b") == .Some(("--key", "a=b"))
+    assert split_flag_eq("--json") == .None
+
+    assert strip_flag_prefix("--out=foo.pdf", "--out=") == .Some("foo.pdf")
+    assert strip_flag_prefix("--other=foo.pdf", "--out=") == .None
+
+    let args: Vec<str> = ["--top", "42", "--name=ok", "--dangling"]
+    let i: u64 = 0
+    let v1 = take_flag_value(args, mut i, "--top", .None)?
+    assert v1 == "42"
+    assert i == 1
+
+    let v2 = take_flag_value(args, mut i, "--name", .Some("ok"))?
+    assert v2 == "ok"
+    assert i == 1
+
+    let j: u64 = 3
+    let missing = try take_flag_value(args, mut j, "--dangling", .None)
+    assert missing.is_err()
+
+    assert parse_u64_flag("--top", "0")? == 0
+    assert parse_u64_flag("--top", "123456")? == 123456
+    assert (try parse_u64_flag("--top", "-5")).is_err()
+    assert (try parse_u64_flag("--top", "99999999999999999999999999999")).is_err()
+
+    assert parse_bool_flag("--json", .None)?
+    assert parse_bool_flag("--json", .Some("true"))?
+    assert !parse_bool_flag("--json", .Some("false"))?
+    assert (try parse_bool_flag("--json", .Some("yes"))).is_err()
+    assert (try parse_bool_flag("--json", .Some(""))).is_err()
+
+    reject_flag_value("--help", .None)?
+    assert (try reject_flag_value("--help", .Some("true"))).is_err()
+
+    assert strip_short_attached("-U3", "-U") == .Some("3")
+    assert strip_short_attached("-U", "-U") == .None
+
+    let j_args: Vec<str> = ["--json", "--json=false", "--", "--json"]
+    assert !prescan_json(j_args.view_of(), 0)
+    let j_args2: Vec<str> = ["--json=false", "--json=true"]
+    assert prescan_json(j_args2.view_of(), 0)
+}
+
+test "ArgCursor honors -- termination, lone dash stdin, inline flags, and peek/advance" {
+    let cur = ArgCursor.new(["sub", "--json=false", "--top", "15", "-", "--", "--help", "-"])
+    assert cur.peek() == .Some("sub")
+    cur.advance()
+    assert !cur.past_double_dash()
+
+    assert cur.next() == .Some(.Flag { name: "--json", inline: .Some("false") })
+    let top_item = cur.next()
+    assert top_item == .Some(.Flag { name: "--top", inline: .None })
+    assert cur.take_u64("--top", .None)? == 15
+
+    assert cur.next() == .Some(.Pos { value: "-", after_dd: false })
+    assert cur.next() == .Some(.Pos { value: "--help", after_dd: true })
+    assert cur.past_double_dash()
+    assert cur.next() == .Some(.Pos { value: "-", after_dd: true })
+    assert cur.next() == .None
+}
+
+test "cap_utf8 respects multi-byte UTF-8 boundaries and small max_bytes" {
+    assert cap_utf8("hello", 10) == "hello"
+    assert cap_utf8("hello", 5) == "hello"
+    assert cap_utf8("abcdefghij", 7) == "abcd..."
+    let emojis = "\u{1F680}\u{1F680}\u{1F680}"
+    let capped = cap_utf8(emojis, 10)
+    assert capped.len() <= 10
+    assert capped == "\u{1F680}..."
+    assert cap_utf8(emojis, 3) == ""
+    assert cap_utf8("abcdef", 3) == "abc"
+    assert cap_utf8("abcdef", 0) == ""
+}
+
+test "fmt_fixed2, fmt_bytes_human, fmt_duration_ms, and hex_encode work" {
+    assert fmt_fixed2(0.0) == "0.00"
+    assert fmt_fixed2(-0.001) == "0.00"
+    assert fmt_fixed2(12.0) == "12.00"
+    assert fmt_fixed2(1.05) == "1.05"
+    assert fmt_fixed2(-2.346) == "-2.35"
+    let huge = fmt_fixed2(1.0e30)
+    assert !huge.is_empty()
+    let huge_neg = fmt_fixed2(-1.0e100)
+    assert huge_neg.starts_with("-")
+    let inf = fmt_fixed2(1.0 / 0.0)
+    assert !inf.is_empty()
+
+    assert fmt_bytes_human(512) == "512 B"
+    assert fmt_bytes_human(2_048) == "2.00 KiB (2048 B)"
+    assert fmt_bytes_human(2_097_152) == "2.00 MiB (2097152 B)"
+    assert fmt_bytes_human(2_147_483_648) == "2.00 GiB (2147483648 B)"
+
+    assert fmt_duration_ms(12.5) == "12.50 ms"
+    assert fmt_duration_ms(1_500.0) == "1.50 s"
+    assert fmt_duration_ms(125_250.0) == "2m 5.25s"
+
+    let empty_b: [u8] = []
+    assert hex_encode(empty_b) == ""
+    let sample: [u8; 4] = [0x00u8, 0x0au8, 0xfeu8, 0xffu8]
+    assert hex_encode(sample) == "000afeff"
+
+    let hex_buf = std.bytes.Bytes.new()
+    push_hex(mut hex_buf, sample)
+    assert hex_buf.into_str_lossy() == "000afeff"
+}

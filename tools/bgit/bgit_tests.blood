@@ -1,0 +1,296 @@
+/// Unit tests for `bgit`: formatting, status bucketing, worktree parsing, CLI parsing,
+/// temp repository inspection, and live read-only repo smoke test.
+namespace bgit
+
+test "commit timestamp formatting with UTC and timezone offsets" {
+    assert format_commit_time(0i64, 0i32) == "1970-01-01T00:00:00Z"
+    assert format_commit_time(1700000000i64, 120i32) == "2023-11-15T00:13:20+02:00"
+    assert format_commit_time(1700000000i64, -300i32) == "2023-11-14T17:13:20-05:00"
+}
+
+test "worktree HEAD and gitdir path parsing" {
+    let (b1, h1, d1) = parse_worktree_head("ref: refs/heads/feat/demo\n")
+    assert b1 == .Some("feat/demo") && h1 == "feat/demo" && !d1
+
+    let (b2, h2, d2) = parse_worktree_head("0123456789abcdef0123456789abcdef01234567\n")
+    assert b2 is .None && h2 == "0123456" && d2
+
+    let (gd, root) = resolve_worktree_path("/repo/.git/worktrees/wt1", "/tmp/my-wt/.git\n")
+    assert gd == "/tmp/my-wt/.git" && root == "/tmp/my-wt"
+}
+
+test "status summary bucketing and max-files cap" {
+    let clean: StatusSummary = summarize_status([], 50)
+    assert clean.clean && clean.staged == 0 && clean.unstaged == 0 && clean.untracked == 0 && clean.conflicts == 0
+
+    let entries: Vec<git.status.Entry> = [
+        git.status.Entry { path: "both.rs", index: .Modified, worktree: .Modified, conflict: .None },
+        git.status.Entry { path: "added.rs", index: .Added, worktree: .Unchanged, conflict: .None },
+        git.status.Entry { path: "extra_staged.rs", index: .Deleted, worktree: .Unchanged, conflict: .None },
+        git.status.Entry { path: "new.txt", index: .Unchanged, worktree: .Untracked, conflict: .None },
+        git.status.Entry { path: "clash.rs", index: .Unchanged, worktree: .Unchanged, conflict: .BothModified },
+    ]
+    let sum: StatusSummary = summarize_status(entries, 2)
+    assert !sum.clean
+    assert sum.staged == 3 && sum.staged_files.len() == 2
+    assert sum.unstaged == 1 && sum.unstaged_files.len() == 1 && sum.unstaged_files[0] == "both.rs"
+    assert sum.untracked == 1 && sum.untracked_files[0] == "new.txt"
+    assert sum.conflicts == 1 && sum.conflict_files[0] == "clash.rs"
+}
+
+test "cli argument parsing across all subcommands and flags" {
+    let def = parse_args([])
+    assert def is .Ok(_)
+    if def is .Ok(c) {
+        assert c.cmd == .Snap && c.path == "." && c.log_n == 5 && c.max_files == 50 && !c.json
+    }
+
+    let implicit_path = parse_args(["/srv/repo", "--log", "10", "--max-files=20", "--json"])
+    assert implicit_path is .Ok(_)
+    if implicit_path is .Ok(c) {
+        assert c.cmd == .Snap && c.path == "/srv/repo" && c.log_n == 10 && c.max_files == 20 && c.json
+    }
+
+    let log_cmd = parse_args(["log", ".", "-n", "3", "--json"])
+    assert log_cmd is .Ok(_)
+    if log_cmd is .Ok(c) {
+        assert c.cmd == .Log && c.log_n == 3 && c.json
+    }
+
+    let files_cmd = parse_args(["files", "/repo", "--prefix=src/", "--json"])
+    assert files_cmd is .Ok(_)
+    if files_cmd is .Ok(c) {
+        assert c.cmd == .Files && c.path == "/repo" && c.prefix == "src/" && c.json
+    }
+
+    let br_cmd = parse_args(["branches", "--help"])
+    assert br_cmd is .Ok(_)
+    if br_cmd is .Ok(c) {
+        assert c.cmd == .Help
+    }
+
+    assert parse_args(["--nope"]) is .Err(_)
+    assert parse_args(["log", "-n", "bad"]) is .Err(_)
+    assert parse_args(["status", "a", "b"]) is .Err(_)
+    assert parse_args(["-C"]) is .Err(_)
+    assert parse_args(["-C", ""]) is .Err(_)
+
+    // -C before and after subcommand, plus attached -C<PATH>
+    let c_before = parse_args(["-C", "/some/repo", "snap", "--json"])
+    assert c_before is .Ok(_)
+    if c_before is .Ok(c) {
+        assert c.cmd == .Snap && c.path == "/some/repo" && c.json
+    }
+
+    let c_after = parse_args(["snap", "-C", "/some/repo", "--log", "2"])
+    assert c_after is .Ok(_)
+    if c_after is .Ok(c) {
+        assert c.cmd == .Snap && c.path == "/some/repo" && c.log_n == 2
+    }
+
+    let c_attached = parse_args(["-C/srv/app", "branches", "--json"])
+    assert c_attached is .Ok(_)
+    if c_attached is .Ok(c) {
+        assert c.cmd == .Branches && c.path == "/srv/app" && c.json
+    }
+
+    // P3 #19 regression: attached -C<path> containing '=' preserves the full path
+    let c_attached_eq = parse_args(["status", "-Cfoo=bar", "--json"])
+    assert c_attached_eq is .Ok(_)
+    if c_attached_eq is .Ok(c) {
+        assert c.cmd == .Status && c.path == "foo=bar" && c.json
+    }
+
+    let c_only = parse_args(["-C", "/srv/app"])
+    assert c_only is .Ok(_)
+    if c_only is .Ok(c) {
+        assert c.cmd == .Snap && c.path == "/srv/app"
+    }
+
+    assert usage_text().contains("-C PATH")
+}
+
+test "temp git repo snapshot, branches, and active vs stale worktrees" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bgit-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir: str = std.path.join(tmp.path(), "repo")
+        let git_dir: str = std.path.join(repo_dir, ".git")
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+        std.sys.Fs.write(std.path.join(git_dir, "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        let oid_hex: str = "1111111111111111111111111111111111111111\n"
+        std.sys.Fs.write(std.path.join(git_dir, "refs/heads/dev"), std.bytes.of_str(oid_hex))?
+        std.sys.Fs.write(std.path.join(repo_dir, "untracked.txt"), std.bytes.of_str("hello\n"))?
+
+        // Create one live linked worktree and one stale linked worktree
+        let live_wt: str = std.path.join(tmp.path(), "wt-live")
+        std.sys.Fs.make_dir_all(live_wt)?
+        let live_wt_git: str = std.path.join(live_wt, ".git")
+        let live_admin: str = std.path.join(git_dir, "worktrees/live")
+        std.sys.Fs.make_dir_all(live_admin)?
+        std.sys.Fs.write(live_wt_git, std.bytes.of_str("gitdir: ${live_admin}\n"))?
+        std.sys.Fs.write(std.path.join(live_admin, "gitdir"), std.bytes.of_str("${live_wt_git}\n"))?
+        std.sys.Fs.write(std.path.join(live_admin, "HEAD"), std.bytes.of_str("ref: refs/heads/dev\n"))?
+
+        let stale_admin: str = std.path.join(git_dir, "worktrees/ghost")
+        std.sys.Fs.make_dir_all(stale_admin)?
+        let ghost_git: str = std.path.join(tmp.path(), "does-not-exist/.git")
+        std.sys.Fs.write(std.path.join(stale_admin, "gitdir"), std.bytes.of_str("${ghost_git}\n"))?
+        std.sys.Fs.write(std.path.join(stale_admin, "HEAD"), std.bytes.of_str(oid_hex))?
+
+        let snap: RepoSnap = collect_snap(repo_dir, 5, 50)?
+        assert snap.branch == .Some("main")
+        assert snap.unborn && !snap.detached
+        assert !snap.status.clean && snap.status.untracked == 1
+        assert snap.worktrees.len() == 2
+        assert snap.worktrees[0].name == "ghost" && snap.worktrees[0].stale && snap.worktrees[0].detached
+        assert snap.worktrees[1].name == "live" && !snap.worktrees[1].stale && snap.worktrees[1].branch == .Some("dev")
+
+        let br: BranchesReport = collect_branches(repo_dir)?
+        assert br.count == 1 && br.branches[0].name == "dev" && !br.branches[0].current
+
+        // Verify JSON output round-trips cleanly via Cursor
+        let rc: u8 = run(["snap", repo_dir, "--json"])
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let cur: std.json.Cursor = std.json.Cursor.new(out)
+        assert cur.field("branch")?.as_str()? == "main"
+        assert cur.field("unborn")?.as_bool()? == true
+        assert cur.field("status")?.field("untracked")?.as_u64()? == 1
+        assert cur.field("worktrees")?.index(0)?.field("stale")?.as_bool()? == true
+        assert cur.field("worktrees")?.index(1)?.field("stale")?.as_bool()? == false
+    }
+}
+
+test "non-repo directory and empty .git dir return clear not a git repository error" {
+    assert format_git_error(.RefNotFound) == "git ref not found"
+    assert format_git_error(.NotARepo) == "not a git repository"
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/empty/sub")?
+        let rc: u8 = run(["snap", "/empty/sub"])
+        assert rc == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("not a git repository")
+
+        // Stray empty `.git` dir (no HEAD / objects) must report "not a git repository",
+        // NOT "git ref not found", across snap/status/log/branches/files and -C usage.
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.make_dir_all("/fake/.git")?
+        let rc2: u8 = run(["-C", "/fake", "snap"])
+        assert rc2 == 1u8
+        let err2: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err2.contains("not a git repository")
+        assert !err2.contains("git ref not found")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3: u8 = run(["files", "-C", "/fake"])
+        assert rc3 == 1u8
+        let err3: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err3.contains("not a git repository")
+    }
+}
+
+test "live read-only smoke test on current workspace repository" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let rc: u8 = run(["snap", ".", "--log", "3", "--json"])
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let cur: std.json.Cursor = std.json.Cursor.new(out)
+        assert cur.field("root")?.as_str()?.len() > 0
+        assert cur.field("status")?.field("max_files")?.as_u64()? == 50
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["status", "."]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("repo: ")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["log", ".", "-n", "2", "--json"]) == 0u8
+        let lcur: std.json.Cursor = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert lcur.field("root")?.as_str()?.len() > 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["files", ".", "--prefix", "tools/", "--json"]) == 0u8
+        let fcur: std.json.Cursor = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert fcur.field("prefix")?.as_str()? == "tools/"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["branches", ".", "--json"]) == 0u8
+        let bcur: std.json.Cursor = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert bcur.field("root")?.as_str()?.len() > 0
+    }
+}
+
+priv fn write_loose_object(git_dir: str, kind: str, payload: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("$kind ${payload.len()}")
+    raw.push_byte(0u8)
+    raw.push_bytes(payload)
+    let digest = std.crypto.sha1(raw.view_of())
+    let hex_b = std.bytes.Bytes.with_capacity(40)
+    for i in 0..digest.len() {
+        let b = digest[i].to_u64()
+        hex_b.push_byte(std.enc.hex_digit_lower((b >> 4) & 15))
+        hex_b.push_byte(std.enc.hex_digit_lower(b & 15))
+    }
+    let hex = hex_b.to_str()?
+    let dir = std.path.join(std.path.join(git_dir, "objects"), hex[0..2].clone())
+    std.sys.Fs.make_dir_all(dir)?
+    let obj_path = std.path.join(dir, hex[2..40].clone())
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+    std.sys.Fs.write(obj_path, compressed)?
+    hex
+}
+
+test "corrupt multi-byte UTF-8 HEAD does not trap, detached HEAD in snap, and stray .git subdir consistency" {
+    // 1. Corrupt multi-byte UTF-8 straddling byte index 7 must not trap!
+    let (b_utf8, h_utf8, d_utf8) = parse_worktree_head("aaaaaa\u{1F600}tail\n")
+    assert b_utf8 is .None && d_utf8 && h_utf8 == "aaaaaa"
+
+    let (b_utf8_2, h_utf8_2, d_utf8_2) = parse_worktree_head("\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}\n")
+    assert b_utf8_2 is .None && d_utf8_2 && h_utf8_2 == "\u{00e9}\u{00e9}\u{00e9}"
+
+    // 2. Detached HEAD in snap + stray empty .git subdir consistency between snap and files
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bgit-edge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir: str = std.path.join(tmp.path(), "repo")
+        let git_dir: str = std.path.join(repo_dir, ".git")
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+
+        // Create a real loose empty tree + loose commit object so detached HEAD resolves end-to-end
+        let empty_tree: Vec<u8> = []
+        let tree_oid = write_loose_object(git_dir, "tree", empty_tree.view_of())?
+        let commit_body = "tree $tree_oid\nauthor Test <t@example.com> 1700000000 +0000\ncommitter Test <t@example.com> 1700000000 +0000\n\ninitial detached commit\n"
+        let oid = write_loose_object(git_dir, "commit", commit_body)?
+        std.sys.Fs.write(std.path.join(git_dir, "HEAD"), std.bytes.of_str("${oid}\n"))?
+
+        // Create a valid empty git index v2 (DIRC, version=2, entries=0, trailing SHA-1 checksum)
+        let idx = std.bytes.Bytes.new()
+        idx.push_str("DIRC")
+        idx.push_u32_be(2u32)
+        idx.push_u32_be(0u32)
+        let digest = std.crypto.sha1(idx.view_of())
+        idx.push_bytes(digest)
+        std.sys.Fs.write(std.path.join(git_dir, "index"), idx.into_vec())?
+
+        // Detached HEAD in snap
+        let snap: RepoSnap = collect_snap(repo_dir, 5, 50)?
+        assert snap.detached && !snap.unborn
+        assert snap.branch is .None
+        assert snap.head_oid == oid && snap.head_short == oid[0..7]
+        assert snap.commits.len() == 1
+        assert snap.commits[0].summary == "initial detached commit"
+
+        // Nested subdir with a stray empty `.git` directory
+        let nested: str = std.path.join(repo_dir, "sub")
+        std.sys.Fs.make_dir_all(std.path.join(nested, ".git"))?
+
+        let snap_nested: RepoSnap = collect_snap(nested, 5, 50)?
+        let files_nested: FilesReport = collect_files(nested, "")?
+        assert snap_nested.root == files_nested.root
+        assert files_nested.count == 0
+    }
+}

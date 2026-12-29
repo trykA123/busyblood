@@ -1,0 +1,1450 @@
+/// Core read-only SQLite 3 inspection, schema extraction, and query formatting for `bsql`.
+namespace bsql
+
+/// Output format for `bsql query`.
+@derive(Copy, Eq, Show)
+pub enum QueryFormat {
+    Tsv
+    Json
+    Ndjson
+}
+
+/// Errors returned by `bsql` operations.
+@derive(Eq, Show)
+pub enum BsqlError {
+    Io { msg: str }
+    Engine { err: bsqlite.Error }
+    NotFound { msg: str }
+    ReadOnly { msg: str }
+}
+
+/// Formats a `BsqlError` for CLI stderr output.
+pub fn format_error(e: BsqlError) -> str {
+    match e {
+        .Io { msg } => msg.clone(),
+        .Engine { err } => bsqlite.error_text(err),
+        .NotFound { msg } => msg.clone(),
+        .ReadOnly { msg } => msg.clone(),
+    }
+}
+
+/// Formats `std.sys.IoError` cleanly via `bcore.format_io_error_with_path`.
+pub fn format_io_error(e: std.sys.IoError, fallback_path: str) -> str {
+    bcore.format_io_error_with_path(e, fallback_path)
+}
+
+/// Row estimate for one user table in `bsql info`.
+@derive(Eq, Show)
+pub struct TableCount {
+    pub name: str
+    pub rows: u64
+}
+
+/// Database metadata summary returned by `bsql info`.
+@derive(Eq, Show)
+pub struct DbInfo {
+    pub path: str
+    pub file_bytes: u64
+    pub wal_bytes: u64
+    pub complete: bool
+    pub wal_stat_error: Option<str>
+    pub page_size: i64
+    pub page_count: i64
+    pub freelist_count: i64
+    pub schema_version: i64
+    pub user_version: i64
+    pub journal_mode: str
+    pub encoding: str
+    pub table_count: u64
+    pub view_count: u64
+    pub index_count: u64
+    pub trigger_count: u64
+    pub total_rows: u64
+    pub tables: Vec<TableCount>
+}
+
+/// One table or view entry returned by `bsql tables`.
+@derive(Eq, Show)
+pub struct TableEntry {
+    pub name: str
+    pub kind: str
+    pub column_count: u64
+    pub row_count: Option<u64>
+}
+
+/// Report returned by `bsql tables`.
+@derive(Eq, Show)
+pub struct TablesReport {
+    pub path: str
+    pub tables: Vec<TableEntry>
+}
+
+/// One column definition from `PRAGMA table_info`.
+@derive(Eq, Show)
+pub struct ColumnDef {
+    pub cid: i64
+    pub name: str
+    pub col_type: str
+    pub not_null: bool
+    pub default_value: Option<str>
+    pub pk: i64
+    pub hidden: i64
+}
+
+/// One schema object (table, view, index, trigger) returned by `bsql schema`.
+@derive(Eq, Show)
+pub struct SchemaObject {
+    pub kind: str
+    pub name: str
+    pub tbl_name: str
+    pub sql: str
+    pub columns: Vec<ColumnDef>
+}
+
+/// Report returned by `bsql schema`.
+@derive(Eq, Show)
+pub struct SchemaReport {
+    pub path: str
+    pub objects: Vec<SchemaObject>
+}
+
+/// Quotes a SQLite identifier with double quotes, doubling any internal `"` characters.
+pub fn quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"${escaped}\""
+}
+
+/// Appends raw bytes as a valid UTF-8 JSON string literal via `bjson.push_json_bytes_lossy`.
+@inline
+pub fn push_json_bytes(mut out: std.bytes.Bytes, raw: [u8]) {
+    bjson.push_json_bytes_lossy(mut out, raw)
+}
+
+/// Appends a UTF-8 `str` as a JSON string literal via `bjson.push_json_str_lossy`.
+@inline
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    bjson.push_json_str_lossy(mut out, s)
+}
+
+/// Lossy UTF-8 decoding for display text in `bsql`.
+priv fn bytes_to_str_lossy(raw: [u8]) -> str {
+    match (try std.text.from_utf8_slice(raw)) {
+        .Ok(s) => s,
+        .Err(_) => {
+            let s: str = ""
+            let i: u64 = 0
+            while i < raw.len {
+                let c = raw[i]
+                if c >= 0x20u8 && c < 0x7fu8 {
+                    let ch = match (try std.text.from_utf8_slice(raw[i..i + 1])) {
+                        .Ok(v) => v,
+                        .Err(_) => "?",
+                    }
+                    s.push(ch)
+                } else {
+                    s.push("?")
+                }
+                i += 1
+            }
+            s
+        },
+    }
+}
+
+/// Extracts an owned `str` from a `bsqlite.OwnedVal`.
+priv fn val_to_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "",
+        .Int(n) => std.text.show(n),
+        .Real(f) => std.text.show(f),
+        .Text(bytes) => bytes_to_str_lossy(bytes.view_of()),
+        .Blob(bytes) => {
+            let out = std.bytes.Bytes.with_capacity(bytes.len() * 2 + 3)
+            out.push_str("X'")
+            for b in bytes {
+                out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+                out.push_byte(std.enc.hex_digit_upper((b & 0x0fu8).to_u64()))
+            }
+            out.push_byte('\'')
+            out.into_str_lossy()
+        },
+    }
+}
+
+/// Appends an `OwnedVal` as a JSON value (`null`, number, string, or `{"$blob_hex":...,"bytes":...}`),
+/// optionally truncating text/blob payloads to `max_cell` bytes (`0` = unlimited).
+/// Returns `true` if this cell was truncated.
+pub fn push_json_val_capped(mut out: std.bytes.Bytes, v: bsqlite.OwnedVal, max_cell: u64) -> bool {
+    match v {
+        .Null => { out.push_str("null"); false },
+        .Int(n) => { out.push_i64(n); false },
+        .Real(f) => {
+            if f != f || f - f != 0.0 {
+                out.push_str("null")
+            } else {
+                out.push_str(std.text.show(f))
+            }
+            false
+        },
+        .Text(bytes) => {
+            if max_cell == 0 {
+                push_json_bytes(mut out, bytes.view_of())
+                false
+            } else {
+                // Repair UTF-8 (lossy U+FFFD) BEFORE measuring so emitted bytes never exceed the cap.
+                let s = std.text.from_utf8_lossy(bytes.view_of())
+                if s.len() <= max_cell {
+                    push_json_str(mut out, s)
+                    false
+                } else {
+                    push_json_str(mut out, bcore.cap_utf8(s, max_cell))
+                    true
+                }
+            }
+        },
+        .Blob(bytes) => {
+            let full_hex_len = bytes.len() * 2
+            if max_cell == 0 || full_hex_len <= max_cell {
+                out.push_str("{\"$$blob_hex\":\"")
+                bcore.push_hex(mut out, bytes.view_of())
+                out.push_str("\",\"bytes\":")
+                out.push_u64(bytes.len())
+                out.push_byte('}')
+                false
+            } else {
+                out.push_str("{\"$$blob_hex\":\"")
+                let hex_budget = if max_cell > 3 { (max_cell - 3) / 2 } else { max_cell / 2 }
+                bcore.push_hex(mut out, bytes.view_of()[0..hex_budget])
+                if max_cell > 3 { out.push_str("...") }
+                out.push_str("\",\"bytes\":")
+                out.push_u64(bytes.len())
+                out.push_str(",\"truncated\":true}")
+                true
+            }
+        },
+    }
+}
+
+/// Appends `raw` text bytes to `out` with TSV escaping of tabs, newlines, and carriage returns.
+priv fn push_tsv_escaped(mut out: std.bytes.Bytes, raw: [u8]) {
+    for b in raw {
+        if b == '\t' { out.push_str("\\t") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else { out.push_byte(b) }
+    }
+}
+
+/// Appends an `OwnedVal` formatted for TSV output (escaping tabs/newlines in text),
+/// optionally truncating text/blob payloads to `max_cell` bytes (`0` = unlimited).
+/// Returns `true` if this cell was truncated.
+pub fn push_tsv_val_capped(mut out: std.bytes.Bytes, v: bsqlite.OwnedVal, max_cell: u64) -> bool {
+    match v {
+        .Null => { out.push_str("NULL"); false },
+        .Int(n) => { out.push_i64(n); false },
+        .Real(f) => { out.push_str(std.text.show(f)); false },
+        .Text(bytes) => {
+            if max_cell == 0 {
+                push_tsv_escaped(mut out, bytes.view_of())
+                false
+            } else {
+                // Repair UTF-8 (lossy U+FFFD) BEFORE measuring so emitted bytes never exceed the cap.
+                let s = std.text.from_utf8_lossy(bytes.view_of())
+                if s.len() > max_cell {
+                    let capped = bcore.cap_utf8(s, max_cell)
+                    let cb: [u8] = capped
+                    push_tsv_escaped(mut out, cb)
+                    true
+                } else {
+                    let sb: [u8] = s
+                    push_tsv_escaped(mut out, sb)
+                    false
+                }
+            }
+        },
+        .Blob(bytes) => {
+            let full_hex_len = bytes.len() * 2
+            if max_cell == 0 || full_hex_len <= max_cell {
+                out.push_str("X'")
+                for b in bytes {
+                    out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+                    out.push_byte(std.enc.hex_digit_upper((b & 0x0fu8).to_u64()))
+                }
+                out.push_byte('\'')
+                false
+            } else {
+                out.push_str("X'")
+                let take = if max_cell > 3 { (max_cell - 3) / 2 } else { max_cell / 2 }
+                for i in 0..take {
+                    let b = bytes[i]
+                    out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+                    out.push_byte(std.enc.hex_digit_upper((b & 0x0fu8).to_u64()))
+                }
+                if max_cell > 3 { out.push_str("...") }
+                out.push_byte('\'')
+                true
+            }
+        },
+    }
+}
+
+/// Checks file existence/type, distinguishes missing `-wal` (`NotFound` -> `0`) from WAL stat
+/// errors (failing closed), acquires OS entropy fail-closed, and opens `bsqlite.Database` read-only.
+priv fn open_readonly(
+    path: str,
+) -> (bsqlite.Database, u64, u64, Option<str>, std.crypto.SipKey) needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
+    let st = std.sys.Fs.stat(path) catch {
+        e => fail .Io { msg: format_io_error(e, path) },
+    }
+    if st.kind == .Dir {
+        fail .Io { msg: "${path}: is a directory" }
+    }
+    let wal_path = "${path}-wal"
+    let wal_bytes: u64 = match (try std.sys.Fs.stat(wal_path)) {
+        .Ok(wst) => {
+            if wst.kind != .File {
+                fail .Io { msg: "${wal_path}: not a regular file" }
+            }
+            wst.len
+        },
+        .Err(e) => {
+            if e.kind is .NotFound {
+                0
+            } else {
+                fail .Io { msg: format_io_error(e, wal_path) }
+            }
+        },
+    }
+    let sip_key = bseed.random_sip_key() catch {
+        e => fail .Io { msg: bseed.format_random_error(e) },
+    }
+    let db = bsqlite.Database.open_with_key(path, sip_key) catch {
+        e => fail .Engine { err: e },
+    }
+    (move db, st.len, wal_bytes, .None, sip_key)
+}
+
+/// Runs a single-cell integer PRAGMA query, returning `fallback` on empty result.
+priv fn query_pragma_i64(mut db: bsqlite.Database, pragma_sql: str, fallback: i64) -> i64 needs { std.sys.Fs } fails { BsqlError } {
+    let rs = db.query(pragma_sql) catch { e => fail .Engine { err: e } }
+    if rs.rows.is_empty() || rs.rows[0].vals.is_empty() { return fallback }
+    match rs.rows[0].vals[0] {
+        .Int(n) => n,
+        _ => fallback,
+    }
+}
+
+/// Runs a single-cell text PRAGMA query, returning `fallback` on empty result.
+priv fn query_pragma_str(mut db: bsqlite.Database, pragma_sql: str, fallback: str) -> str needs { std.sys.Fs } fails { BsqlError } {
+    let rs = db.query(pragma_sql) catch { e => fail .Engine { err: e } }
+    if rs.rows.is_empty() || rs.rows[0].vals.is_empty() { return fallback.clone() }
+    val_to_str(rs.rows[0].vals[0])
+}
+
+/// Counts rows in `ident` via `SELECT COUNT(*) FROM "ident"`.
+priv fn count_table_rows(mut db: bsqlite.Database, name: str) -> u64 needs { std.sys.Fs } fails { BsqlError } {
+    let q = "SELECT COUNT(*) FROM ${quote_ident(name)}"
+    let rs = db.query(q) catch { e => fail .Engine { err: e } }
+    if rs.rows.is_empty() || rs.rows[0].vals.is_empty() { return 0 }
+    match rs.rows[0].vals[0] {
+        .Int(n) => if n < 0 { 0 } else { n.to_u64() },
+        _ => 0,
+    }
+}
+
+/// Queries column definitions for `name` via `PRAGMA table_info`.
+priv fn query_table_columns(mut db: bsqlite.Database, name: str) -> Vec<ColumnDef> needs { std.sys.Fs } fails { BsqlError } {
+    let q = "PRAGMA table_info(${quote_ident(name)})"
+    let rs = db.query(q) catch { e => fail .Engine { err: e } }
+    let cols: Vec<ColumnDef> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        if row.vals.len() < 6 { continue }
+        let cid: i64 = match row.vals[0] { .Int(n) => n, _ => 0 }
+        let cname = val_to_str(row.vals[1])
+        let ctype = val_to_str(row.vals[2])
+        let not_null = match row.vals[3] { .Int(n) => n != 0, _ => false }
+        let dflt: Option<str> = match row.vals[4] {
+            .Null => .None,
+            _ => .Some(val_to_str(row.vals[4])),
+        }
+        let pk: i64 = match row.vals[5] { .Int(n) => n, _ => 0 }
+        cols.push(ColumnDef {
+            cid,
+            name: cname,
+            col_type: ctype,
+            not_null,
+            default_value: dflt,
+            pk,
+            hidden: 0,
+        })
+    }
+    cols
+}
+
+/// Queries ordered column definitions (including generated/hidden columns) via `PRAGMA table_xinfo`.
+pub fn query_table_xcolumns(mut db: bsqlite.Database, name: str) -> Vec<ColumnDef> needs { std.sys.Fs } fails { BsqlError } {
+    let q = "PRAGMA table_xinfo(${quote_ident(name)})"
+    let rs = db.query(q) catch { e => fail .Engine { err: e } }
+    let cols: Vec<ColumnDef> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        if row.vals.len() < 7 { continue }
+        let cid: i64 = match row.vals[0] { .Int(n) => n, _ => 0 }
+        let dflt: Option<str> = match row.vals[4] {
+            .Null => .None,
+            _ => .Some(val_to_str(row.vals[4])),
+        }
+        cols.push(ColumnDef {
+            cid,
+            name: val_to_str(row.vals[1]),
+            col_type: val_to_str(row.vals[2]),
+            not_null: match row.vals[3] { .Int(n) => n != 0, _ => false },
+            default_value: dflt,
+            pk: match row.vals[5] { .Int(n) => n, _ => 0 },
+            hidden: match row.vals[6] { .Int(n) => n, _ => 0 },
+        })
+    }
+    cols
+}
+
+/// Finishes/cancels a `Statement` owned by `db`, consuming its linear value cleanly.
+priv fn cancel_owned_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) -> Option<bsqlite.Error> needs { std.sys.Fs } {
+    loop (cur: bsqlite.Statement = move st) {
+        match move bsqlite.Statement.cancel(move cur, mut db) {
+            .Closed => return .None,
+            .Failed(e) => return .Some(e),
+            .WrongOwner(back) => continue(move back),
+        }
+    }
+}
+
+/// Counts columns of a view via `prepare("SELECT * FROM \"name\" LIMIT 0")` if `PRAGMA table_info` returned 0.
+priv fn count_view_columns(mut db: bsqlite.Database, name: str) -> u64 needs { std.sys.Fs } {
+    let q = "SELECT * FROM ${quote_ident(name)} LIMIT 0"
+    let st = match (try db.prepare(q)) {
+        .Ok(s) => move s,
+        .Err(_) => return 0,
+    }
+    let n = st.column_count().to_u64()
+    let _ = cancel_owned_stmt(move st, mut db)
+    n
+}
+
+/// Fast-path parsed 100-byte SQLite 3 database header metadata.
+pub struct DbHeaderMeta {
+    pub page_size: i64
+    pub page_count: i64
+    pub freelist_count: i64
+    pub schema_version: i64
+    pub user_version: i64
+    pub journal_mode: str
+    pub encoding: str
+}
+
+/// Attempts zero-PRAGMA fast-path header extraction directly from bytes 0..100 when no active
+/// WAL file exists (`wal_bytes == 0`), preserving 100% field parity with SQLite PRAGMAs.
+priv fn try_read_sqlite_header_fast(path: str, file_bytes: u64, wal_bytes: u64) -> Option<DbHeaderMeta> needs { std.sys.Fs } {
+    if wal_bytes != 0 || file_bytes < 100 {
+        return .None
+    }
+    // A non-empty rollback journal may require recovery of page 1: use the engine path instead.
+    match (try std.sys.Fs.stat("${path}-journal")) {
+        .Ok(jst) => {
+            if jst.len > 0 { return .None }
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) { return .None }
+        },
+    }
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(100)
+    let got = std.sys.Fs.read_at(fd, 0, 100, mut buf) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if got < 100 { return .None }
+    let hdr = buf.view_of()
+    let magic: [u8] = b"SQLite format 3\x00"
+    if !std.bytes.eq(hdr[0..16], magic) { return .None }
+
+    let ps_raw = std.bytes.load_u16_be(hdr, 16).to_u64()
+    let page_size: u64 = if ps_raw == 1 { 65536 } else { ps_raw }
+    if page_size < 512 || page_size > 65536 || (page_size & (page_size - 1)) != 0 {
+        return .None
+    }
+    let pc_raw = std.bytes.load_u32_be(hdr, 28).to_u64()
+    if pc_raw == 0 || pc_raw * page_size != file_bytes {
+        return .None
+    }
+    let wver = hdr[18]
+    let rver = hdr[19]
+    let journal_mode = if wver == 2u8 && rver == 2u8 {
+        "wal"
+    } else if wver == 1u8 && rver == 1u8 {
+        "delete"
+    } else {
+        return .None
+    }
+    let enc_raw = std.bytes.load_u32_be(hdr, 56)
+    let encoding = if enc_raw == 1u32 {
+        "UTF-8"
+    } else if enc_raw == 2u32 {
+        "UTF-16le"
+    } else if enc_raw == 3u32 {
+        "UTF-16be"
+    } else {
+        return .None
+    }
+    let freelist_count = std.bytes.load_u32_be(hdr, 36).to_i64()
+    let sv_u32 = std.bytes.load_u32_be(hdr, 40)
+    let schema_version: i64 = if sv_u32 >= 0x8000_0000u32 {
+        sv_u32.to_i64() - 4_294_967_296i64
+    } else {
+        sv_u32.to_i64()
+    }
+    let uv_u32 = std.bytes.load_u32_be(hdr, 60)
+    let user_version: i64 = if uv_u32 >= 0x8000_0000u32 {
+        uv_u32.to_i64() - 4_294_967_296i64
+    } else {
+        uv_u32.to_i64()
+    }
+    .Some(DbHeaderMeta {
+        page_size: page_size.to_i64(),
+        page_count: pc_raw.to_i64(),
+        freelist_count,
+        schema_version,
+        user_version,
+        journal_mode,
+        encoding,
+    })
+}
+
+/// Reads SQLite header metadata via fast-path 100-byte header read when safe (`wal_bytes == 0`),
+/// falling back to exact `PRAGMA` queries when uncheckpointed WAL frames or non-standard headers exist.
+pub fn read_db_header_meta(
+    path: str,
+    file_bytes: u64,
+    wal_bytes: u64,
+    mut db: bsqlite.Database,
+    allow_fast: bool,
+) -> DbHeaderMeta needs { std.sys.Fs } fails { BsqlError } {
+    if allow_fast && try_read_sqlite_header_fast(path, file_bytes, wal_bytes) is .Some(fast) {
+        return fast
+    }
+    DbHeaderMeta {
+        page_size: query_pragma_i64(mut db, "PRAGMA page_size", 0)?,
+        page_count: query_pragma_i64(mut db, "PRAGMA page_count", 0)?,
+        freelist_count: query_pragma_i64(mut db, "PRAGMA freelist_count", 0)?,
+        schema_version: query_pragma_i64(mut db, "PRAGMA schema_version", 0)?,
+        user_version: query_pragma_i64(mut db, "PRAGMA user_version", 0)?,
+        journal_mode: query_pragma_str(mut db, "PRAGMA journal_mode", "delete")?,
+        encoding: query_pragma_str(mut db, "PRAGMA encoding", "UTF-8")?,
+    }
+}
+
+/// Collects database info for `bsql info`.
+pub fn collect_info(path: str) -> DbInfo needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
+    let (db, file_bytes, wal_bytes, wal_stat_error, _) = open_readonly(path)?
+    defer bsqlite.Database.close(move db)
+
+    let hdr = read_db_header_meta(path, file_bytes, wal_bytes, mut db, true)?
+    let page_size = hdr.page_size
+    let page_count = hdr.page_count
+    let freelist_count = hdr.freelist_count
+    let schema_version = hdr.schema_version
+    let user_version = hdr.user_version
+    let journal_mode = hdr.journal_mode
+    let encoding = hdr.encoding
+
+    let rs = db.query("SELECT type, name FROM sqlite_schema WHERE lower(substr(name, 1, 7)) != 'sqlite_' ORDER BY type, name") catch {
+        e => fail .Engine { err: e },
+    }
+    let table_count: u64 = 0
+    let view_count: u64 = 0
+    let index_count: u64 = 0
+    let trigger_count: u64 = 0
+    let table_names: Vec<str> = []
+
+    for row in rs.rows {
+        if row.vals.len() < 2 { continue }
+        let kind = val_to_str(row.vals[0])
+        let name = val_to_str(row.vals[1])
+        if kind == "table" {
+            table_count += 1
+            table_names.push(move name)
+        } else if kind == "view" {
+            view_count += 1
+        } else if kind == "index" {
+            index_count += 1
+        } else if kind == "trigger" {
+            trigger_count += 1
+        }
+    }
+
+    let tables: Vec<TableCount> = Vec.with_capacity(table_names.len())
+    let total_rows: u64 = 0
+    for name in table_names {
+        let rows = count_table_rows(mut db, name)?
+        total_rows += rows
+        tables.push(TableCount { name: name.clone(), rows })
+    }
+
+    DbInfo {
+        path: path.clone(),
+        file_bytes,
+        wal_bytes,
+        complete: wal_stat_error.is_none(),
+        wal_stat_error,
+        page_size,
+        page_count,
+        freelist_count,
+        schema_version,
+        user_version,
+        journal_mode,
+        encoding,
+        table_count,
+        view_count,
+        index_count,
+        trigger_count,
+        total_rows,
+        tables,
+    }
+}
+
+/// Collects user tables and views with column counts and row counts for `bsql tables`.
+pub fn collect_tables(path: str) -> TablesReport needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
+    let (db, _, _, _, _) = open_readonly(path)?
+    defer bsqlite.Database.close(move db)
+
+    let rs = db.query("SELECT type, name FROM sqlite_schema WHERE type IN ('table', 'view') AND lower(substr(name, 1, 7)) != 'sqlite_' ORDER BY type, name") catch {
+        e => fail .Engine { err: e },
+    }
+    let items: Vec<(str, str)> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        if row.vals.len() < 2 { continue }
+        items.push((val_to_str(row.vals[0]), val_to_str(row.vals[1])))
+    }
+
+    let tables: Vec<TableEntry> = Vec.with_capacity(items.len())
+    for pair in items {
+        let (kind, name) = pair
+        let cols: Vec<ColumnDef> = match (try query_table_columns(mut db, name)) {
+            .Ok(c) => c,
+            .Err(_) => [],
+        }
+        let col_count = if !cols.is_empty() {
+            cols.len()
+        } else if kind == "view" {
+            count_view_columns(mut db, name)
+        } else {
+            0
+        }
+        let row_count: Option<u64> = if kind == "table" {
+            match (try count_table_rows(mut db, name)) {
+                .Ok(n) => .Some(n),
+                .Err(_) => .None,
+            }
+        } else {
+            // Views have no stored row count; avoid O(N) full view scans during `tables`.
+            .None
+        }
+        tables.push(TableEntry {
+            name: name.clone(),
+            kind: kind.clone(),
+            column_count: col_count,
+            row_count,
+        })
+    }
+    TablesReport { path: path.clone(), tables }
+}
+
+/// Collects schema definitions (all user objects or filtered to one table/view) for `bsql schema`.
+pub fn collect_schema(path: str, table_opt: Option<str>) -> SchemaReport needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
+    let (db, _, _, _, _) = open_readonly(path)?
+    defer bsqlite.Database.close(move db)
+
+    let rs = match table_opt {
+        .None => {
+            db.query("SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND lower(substr(name, 1, 7)) != 'sqlite_' ORDER BY name") catch {
+                e => fail .Engine { err: e },
+            }
+        },
+        .Some(target) => {
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(target)]
+            db.query_params(
+                "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND (name = ?1 OR tbl_name = ?1) ORDER BY name",
+                params.view_of(),
+            ) catch {
+                e => fail .Engine { err: e },
+            }
+        },
+    }
+
+    if table_opt is .Some(target) && rs.rows.is_empty() {
+        fail .NotFound { msg: "table or view '${target}' not found" }
+    }
+
+    // Group in canonical order: tables, views, indexes, triggers.
+    let tables_objs: Vec<SchemaObject> = []
+    let views_objs: Vec<SchemaObject> = []
+    let indexes_objs: Vec<SchemaObject> = []
+    let triggers_objs: Vec<SchemaObject> = []
+
+    for row in rs.rows {
+        if row.vals.len() < 4 { continue }
+        let kind = val_to_str(row.vals[0])
+        let name = val_to_str(row.vals[1])
+        let tbl_name = val_to_str(row.vals[2])
+        let sql = val_to_str(row.vals[3])
+        let columns: Vec<ColumnDef> = if kind == "table" || kind == "view" {
+            match (try query_table_columns(mut db, name)) {
+                .Ok(c) => c,
+                .Err(_) => [],
+            }
+        } else {
+            []
+        }
+        let obj = SchemaObject { kind: kind.clone(), name, tbl_name, sql, columns }
+        if kind == "table" { tables_objs.push(move obj) }
+        else if kind == "view" { views_objs.push(move obj) }
+        else if kind == "index" { indexes_objs.push(move obj) }
+        else { triggers_objs.push(move obj) }
+    }
+
+    let objects: Vec<SchemaObject> = Vec.with_capacity(
+        tables_objs.len() + views_objs.len() + indexes_objs.len() + triggers_objs.len(),
+    )
+    for o in move tables_objs { objects.push(move o) }
+    for o in move views_objs { objects.push(move o) }
+    for o in move indexes_objs { objects.push(move o) }
+    for o in move triggers_objs { objects.push(move o) }
+
+    SchemaReport { path: path.clone(), objects }
+}
+
+priv const UPPER_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+@derive(Copy, Eq)
+priv enum SqlTokKind {
+    Word
+    QuotedIdent
+    StringLit
+    LParen
+    RParen
+    Comma
+    Dot
+    Eq
+    Semi
+    Other
+    Eof
+}
+
+priv struct SqlTok {
+    priv kind: SqlTokKind
+    priv text: str
+}
+
+/// Appends one ASCII byte uppercased if alphabetic (preserving `_` and digits; mapping other chars to `?` so they cannot collide with keywords).
+priv fn push_ascii_upper_ident_byte(mut out: str, raw_b: u8) {
+    let c = std.text.ascii_upper(raw_b)
+    if c >= 'A' && c <= 'Z' {
+        let idx = (c - 'A').to_u64()
+        out.push(UPPER_ALPHA[idx..idx + 1])
+    } else if c >= '0' && c <= '9' {
+        let d = (c - '0').to_u64()
+        out.push("0123456789"[d..d + 1])
+    } else if c == '_' {
+        out.push("_")
+    } else {
+        out.push("?")
+    }
+}
+
+/// Skips SQL whitespace, `-- ...` line comments, and `/* ... */` block comments.
+/// Fails with `.ReadOnly` if a block comment is not terminated before EOF.
+priv fn skip_sql_ws_and_comments(raw: [u8], mut i: u64) fails { BsqlError } {
+    let n = raw.len
+    while i < n {
+        let c = raw[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0cu8 || c == 0x0bu8 {
+            i += 1
+            continue
+        }
+        if c == '-' && i + 1 < n && raw[i + 1] == '-' {
+            i += 2
+            while i < n && raw[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && raw[i + 1] == '*' {
+            i += 2
+            let closed = false
+            while i + 1 < n {
+                if raw[i] == '*' && raw[i + 1] == '/' {
+                    i += 2
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                fail .ReadOnly { msg: "unterminated SQL block comment" }
+            }
+            continue
+        }
+        break
+    }
+}
+
+/// Reads the next SQL token at `i`, advancing `i` past it.
+priv fn next_sql_token(raw: [u8], mut i: u64) -> SqlTok fails { BsqlError } {
+    skip_sql_ws_and_comments(raw, mut i)?
+    let n = raw.len
+    if i >= n {
+        return SqlTok { kind: .Eof, text: "" }
+    }
+    let c = raw[i]
+    if c == '(' { i += 1; return SqlTok { kind: .LParen, text: "(" } }
+    if c == ')' { i += 1; return SqlTok { kind: .RParen, text: ")" } }
+    if c == ',' { i += 1; return SqlTok { kind: .Comma, text: "," } }
+    if c == '.' { i += 1; return SqlTok { kind: .Dot, text: "." } }
+    if c == '=' { i += 1; return SqlTok { kind: .Eq, text: "=" } }
+    if c == ';' { i += 1; return SqlTok { kind: .Semi, text: ";" } }
+
+    // Hex blob literal: X'...' or x'...'
+    if (c == 'X' || c == 'x') && i + 1 < n && raw[i + 1] == '\'' {
+        i += 2
+        while i < n {
+            if raw[i] == '\'' {
+                if i + 1 < n && raw[i + 1] == '\'' {
+                    i += 2
+                    continue
+                }
+                i += 1
+                break
+            }
+            i += 1
+        }
+        return SqlTok { kind: .StringLit, text: "" }
+    }
+
+    // Single-quoted string literal
+    if c == '\'' {
+        i += 1
+        while i < n {
+            if raw[i] == '\'' {
+                if i + 1 < n && raw[i + 1] == '\'' {
+                    i += 2
+                    continue
+                }
+                i += 1
+                break
+            }
+            i += 1
+        }
+        return SqlTok { kind: .StringLit, text: "" }
+    }
+
+    // Double-quoted or backtick-quoted identifier
+    if c == '"' || c == '`' {
+        let q = c
+        i += 1
+        let out: str = ""
+        while i < n {
+            if raw[i] == q {
+                if i + 1 < n && raw[i + 1] == q {
+                    i += 2
+                    continue
+                }
+                i += 1
+                break
+            }
+            push_ascii_upper_ident_byte(mut out, raw[i])
+            i += 1
+        }
+        return SqlTok { kind: .QuotedIdent, text: out }
+    }
+
+    // Bracket-quoted identifier [name]
+    if c == '[' {
+        i += 1
+        let out: str = ""
+        while i < n && raw[i] != ']' {
+            push_ascii_upper_ident_byte(mut out, raw[i])
+            i += 1
+        }
+        if i < n { i += 1 }
+        return SqlTok { kind: .QuotedIdent, text: out }
+    }
+
+    // Unquoted keyword or identifier
+    let cu = std.text.ascii_upper(c)
+    if (cu >= 'A' && cu <= 'Z') || c == '_' || c >= 0x80u8 {
+        let out: str = ""
+        while i < n {
+            let b = raw[i]
+            let bu = std.text.ascii_upper(b)
+            if (bu >= 'A' && bu <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 0x80u8 {
+                push_ascii_upper_ident_byte(mut out, b)
+                i += 1
+            } else {
+                break
+            }
+        }
+        return SqlTok { kind: .Word, text: out }
+    }
+
+    i += 1
+    SqlTok { kind: .Other, text: "" }
+}
+
+/// Skips the body of a parenthesized group after the opening `(` has already been consumed.
+priv fn skip_balanced_parens(raw: [u8], mut i: u64) fails { BsqlError } {
+    let depth: u64 = 1
+    while depth > 0 {
+        let tok = next_sql_token(raw, mut i)?
+        match tok.kind {
+            .Eof => fail .ReadOnly { msg: "unbalanced parentheses in SQL statement" },
+            .LParen => depth += 1,
+            .RParen => depth -= 1,
+            _ => {},
+        }
+    }
+}
+
+/// Verifies the remainder of the SQL text contains at most one statement (optional trailing `;`).
+priv fn check_single_statement_tail(raw: [u8], mut i: u64) fails { BsqlError } {
+    let depth: u64 = 0
+    loop {
+        let tok = next_sql_token(raw, mut i)?
+        match tok.kind {
+            .Eof => return,
+            .LParen => depth += 1,
+            .RParen => {
+                if depth > 0 { depth -= 1 }
+            },
+            .Semi => {
+                if depth == 0 {
+                    let after = next_sql_token(raw, mut i)?
+                    if after.kind != .Eof {
+                        fail .ReadOnly { msg: "read-only mode does not allow multiple SQL statements" }
+                    }
+                    return
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Returns true if `name` (uppercase) is in the explicit read-only parameterized PRAGMA allowlist.
+priv fn is_readonly_arg_pragma(name: str) -> bool {
+    name == "TABLE_INFO"
+        || name == "TABLE_XINFO"
+        || name == "INDEX_LIST"
+        || name == "INDEX_INFO"
+        || name == "INDEX_XINFO"
+        || name == "FOREIGN_KEY_LIST"
+}
+
+/// Returns true if `name` (uppercase) mutates database or connection state even without arguments.
+priv fn is_always_mutating_pragma(name: str) -> bool {
+    name == "WAL_CHECKPOINT"
+        || name == "WRITABLE_SCHEMA"
+        || name == "OPTIMIZE"
+        || name == "INCREMENTAL_VACUUM"
+}
+
+/// Validates a `PRAGMA` statement after the leading `PRAGMA` keyword has been consumed.
+priv fn check_readonly_pragma(raw: [u8], mut i: u64) fails { BsqlError } {
+    let t1 = next_sql_token(raw, mut i)?
+    if t1.kind != .Word && t1.kind != .QuotedIdent {
+        fail .ReadOnly { msg: "read-only mode blocks malformed PRAGMA statements" }
+    }
+    let pragma_name = t1.text
+    let next = next_sql_token(raw, mut i)?
+    if next.kind == .Dot {
+        let t2 = next_sql_token(raw, mut i)?
+        if t2.kind != .Word && t2.kind != .QuotedIdent {
+            fail .ReadOnly { msg: "read-only mode blocks malformed PRAGMA statements" }
+        }
+        pragma_name = t2.text
+        next = next_sql_token(raw, mut i)?
+    }
+    if is_always_mutating_pragma(pragma_name) {
+        fail .ReadOnly { msg: "read-only mode blocks mutating PRAGMA statements" }
+    }
+    if next.kind == .Eof {
+        return
+    }
+    if next.kind == .Semi {
+        let after = next_sql_token(raw, mut i)?
+        if after.kind != .Eof {
+            fail .ReadOnly { msg: "read-only mode does not allow multiple SQL statements" }
+        }
+        return
+    }
+    if next.kind == .Eq {
+        fail .ReadOnly { msg: "read-only mode blocks mutating PRAGMA statements" }
+    }
+    if next.kind == .LParen {
+        if !is_readonly_arg_pragma(pragma_name) {
+            fail .ReadOnly { msg: "read-only mode blocks mutating PRAGMA statements" }
+        }
+        skip_balanced_parens(raw, mut i)?
+        let tail = next_sql_token(raw, mut i)?
+        if tail.kind == .Eof {
+            return
+        }
+        if tail.kind == .Semi {
+            let after = next_sql_token(raw, mut i)?
+            if after.kind != .Eof {
+                fail .ReadOnly { msg: "read-only mode does not allow multiple SQL statements" }
+            }
+            return
+        }
+        fail .ReadOnly { msg: "read-only mode blocks mutating PRAGMA statements" }
+    }
+    fail .ReadOnly { msg: "read-only mode blocks mutating PRAGMA statements" }
+}
+
+/// Validates a `WITH` CTE statement after the leading `WITH` keyword has been consumed,
+/// requiring the main statement after all CTE definitions to be `SELECT` or `VALUES`.
+priv fn check_readonly_with(raw: [u8], mut i: u64) fails { BsqlError } {
+    let first = next_sql_token(raw, mut i)?
+    let cte_name = if first.kind == .Word && first.text == "RECURSIVE" {
+        next_sql_token(raw, mut i)?
+    } else {
+        first
+    }
+    let cur = cte_name
+    loop {
+        if cur.kind != .Word && cur.kind != .QuotedIdent {
+            fail .ReadOnly { msg: "read-only mode blocks malformed WITH statement" }
+        }
+        let after_name = next_sql_token(raw, mut i)?
+        let as_tok = if after_name.kind == .LParen {
+            skip_balanced_parens(raw, mut i)?
+            next_sql_token(raw, mut i)?
+        } else {
+            after_name
+        }
+        if as_tok.kind != .Word || as_tok.text != "AS" {
+            fail .ReadOnly { msg: "read-only mode blocks malformed WITH statement" }
+        }
+        let body_start = next_sql_token(raw, mut i)?
+        if body_start.kind == .Word && body_start.text == "NOT" {
+            body_start = next_sql_token(raw, mut i)?
+            if body_start.kind != .Word || body_start.text != "MATERIALIZED" {
+                fail .ReadOnly { msg: "read-only mode blocks malformed WITH statement" }
+            }
+            body_start = next_sql_token(raw, mut i)?
+        } else if body_start.kind == .Word && body_start.text == "MATERIALIZED" {
+            body_start = next_sql_token(raw, mut i)?
+        }
+        if body_start.kind != .LParen {
+            fail .ReadOnly { msg: "read-only mode blocks malformed WITH statement" }
+        }
+        skip_balanced_parens(raw, mut i)?
+        let sep = next_sql_token(raw, mut i)?
+        if sep.kind == .Comma {
+            cur = next_sql_token(raw, mut i)?
+            continue
+        }
+        if sep.kind != .Word || (sep.text != "SELECT" && sep.text != "VALUES") {
+            let got = if sep.text.is_empty() { "EOF" } else { sep.text }
+            fail .ReadOnly { msg: "read-only mode only allows SELECT or VALUES after WITH (got '${got}')" }
+        }
+        check_single_statement_tail(raw, mut i)?
+        return
+    }
+}
+
+/// Verifies `sql` is a strictly read-only statement before preparation.
+pub fn check_readonly_sql(sql: str) fails { BsqlError } {
+    let raw: [u8] = sql
+    let i: u64 = 0
+    let first = next_sql_token(raw, mut i)?
+    if first.kind != .Word || first.text.is_empty() {
+        fail .ReadOnly { msg: "empty SQL statement" }
+    }
+    let kw = first.text
+    if kw == "SELECT" || kw == "VALUES" || kw == "EXPLAIN" {
+        check_single_statement_tail(raw, mut i)?
+        return
+    }
+    if kw == "WITH" {
+        check_readonly_with(raw, mut i)?
+        return
+    }
+    if kw == "PRAGMA" {
+        check_readonly_pragma(raw, mut i)?
+        return
+    }
+    fail .ReadOnly { msg: "read-only mode only allows SELECT, WITH, VALUES, EXPLAIN, or read-only PRAGMA (got '${kw}')" }
+}
+
+/// Disambiguates duplicate column names for JSON/NDJSON object keys without colliding
+/// with any existing or already-assigned column name (e.g., `["x", "x", "x_2"]` -> `["x", "x_3", "x_2"]`),
+/// using caller-provided OS-seeded SipHash key (zero deterministic maps in production).
+pub fn disambiguate_json_keys_with_key(col_names: [str], sip_key: std.crypto.SipKey) -> Vec<str> {
+    let reserved: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    for name in col_names {
+        reserved.insert(name.clone(), true)
+    }
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let out: Vec<str> = Vec.with_capacity(col_names.len)
+    for name in col_names {
+        if seen.get_cloned_str(name).is_none() {
+            seen.insert(name.clone(), true)
+            out.push(name.clone())
+        } else {
+            let k: u64 = 2
+            loop {
+                let cand = "${name}_${k}"
+                if reserved.get_cloned_str(cand).is_none() {
+                    reserved.insert(cand.clone(), true)
+                    seen.insert(cand.clone(), true)
+                    out.push(move cand)
+                    break
+                }
+                k += 1
+            }
+        }
+    }
+    out
+}
+
+/// Executes a strictly read-only SQL query using `Database.prepare` + `Statement.step` with
+/// optional `--limit`/`--max-rows N` and `--max-cell N` (`0` = unlimited).
+pub fn execute_query(
+    path: str,
+    sql: str,
+    format: QueryFormat,
+    limit: Option<u64>,
+    max_cell: u64,
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
+    check_readonly_sql(sql)?
+    let (db, _, _, _, sip_key) = open_readonly(path)?
+    defer bsqlite.Database.close(move db)
+
+    let st = db.prepare(sql) catch { e => fail .Engine { err: e } }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let ran = try {
+        let ncols = st.column_count()
+        let col_names: Vec<str> = Vec.with_capacity(ncols.to_u64())
+        for c in 0..ncols {
+            let raw_name = st.column_name(c) catch { e => fail .Engine { err: e } }
+            col_names.push(bytes_to_str_lossy(raw_name))
+        }
+        let json_keys: Vec<str> = if format is .Tsv {
+            []
+        } else {
+            disambiguate_json_keys_with_key(col_names.view_of(), sip_key)
+        }
+
+        if format is .Tsv {
+            for c in 0..col_names.len() {
+                if c > 0 { out.push_byte('\t') }
+                out.push_str(col_names[c])
+            }
+            if !col_names.is_empty() { out.push_byte('\n') }
+        } else if format is .Json {
+            out.push_str("{\"columns\":[")
+            for c in 0..json_keys.len() {
+                if c > 0 { out.push_byte(',') }
+                push_json_str(mut out, json_keys[c])
+            }
+            out.push_str("],\"rows\":[")
+        }
+
+        let row_count: u64 = 0
+        let truncated_rows = false
+        let truncated_cells: u64 = 0
+        loop {
+            let step = st.step(mut db) catch { e => fail .Engine { err: e } }
+            if step is .Done { break }
+            if limit is .Some(cap) && row_count >= cap {
+                truncated_rows = true
+                break
+            }
+            if format is .Tsv {
+                for c in 0..ncols {
+                    if c > 0 { out.push_byte('\t') }
+                    let cell = st.column(c) catch { e => fail .Engine { err: e } }
+                    if push_tsv_val_capped(mut out, cell.to_owned(), max_cell) {
+                        truncated_cells += 1
+                    }
+                }
+                out.push_byte('\n')
+            } else if format is .Json {
+                if row_count > 0 { out.push_byte(',') }
+                out.push_byte('{')
+                for c in 0..ncols {
+                    if c > 0 { out.push_byte(',') }
+                    push_json_str(mut out, json_keys[c.to_u64()])
+                    out.push_byte(':')
+                    let cell = st.column(c) catch { e => fail .Engine { err: e } }
+                    if push_json_val_capped(mut out, cell.to_owned(), max_cell) {
+                        truncated_cells += 1
+                    }
+                }
+                out.push_byte('}')
+            } else {
+                // Ndjson: one compact JSON object per line
+                out.push_byte('{')
+                for c in 0..ncols {
+                    if c > 0 { out.push_byte(',') }
+                    push_json_str(mut out, json_keys[c.to_u64()])
+                    out.push_byte(':')
+                    let cell = st.column(c) catch { e => fail .Engine { err: e } }
+                    if push_json_val_capped(mut out, cell.to_owned(), max_cell) {
+                        truncated_cells += 1
+                    }
+                }
+                out.push_str("}\n")
+            }
+            row_count += 1
+        }
+
+        if format is .Json {
+            let any_trunc = truncated_rows || truncated_cells > 0
+            out.push_str("],\"row_count\":")
+            out.push_u64(row_count)
+            out.push_str(",\"truncated\":")
+            out.push_str(if any_trunc { "true" } else { "false" })
+            out.push_str(",\"truncated_rows\":")
+            out.push_str(if truncated_rows { "true" } else { "false" })
+            out.push_str(",\"truncated_cells\":")
+            out.push_u64(truncated_cells)
+            out.push_str("}\n")
+        }
+    }
+
+    let finish_err = cancel_owned_stmt(move st, mut db)
+
+    match ran {
+        .Err(e) => fail e,
+        .Ok(_) => {
+            if finish_err is .Some(fe) { fail .Engine { err: fe } }
+            out
+        },
+    }
+}
+
+/// Formats `DbInfo` as human-readable text.
+pub fn format_info_text(info: DbInfo) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("database: ")
+    out.push_str(info.path)
+    out.push_str("\nfile_bytes: ")
+    out.push_u64(info.file_bytes)
+    if info.wal_bytes > 0 {
+        out.push_str(" (wal_bytes: ")
+        out.push_u64(info.wal_bytes)
+        out.push_byte(')')
+    }
+    if info.wal_stat_error is .Some(werr) {
+        out.push_str("\nwal_stat_error: ")
+        out.push_str(werr)
+    }
+    out.push_str("\npage_size: ")
+    out.push_i64(info.page_size)
+    out.push_str("  pages: ")
+    out.push_i64(info.page_count)
+    out.push_str("  freelist: ")
+    out.push_i64(info.freelist_count)
+    out.push_str("\nschema_version: ")
+    out.push_i64(info.schema_version)
+    out.push_str("  user_version: ")
+    out.push_i64(info.user_version)
+    out.push_str("  journal_mode: ")
+    out.push_str(info.journal_mode)
+    out.push_str("  encoding: ")
+    out.push_str(info.encoding)
+    out.push_str("\nobjects: tables=")
+    out.push_u64(info.table_count)
+    out.push_str(" views=")
+    out.push_u64(info.view_count)
+    out.push_str(" indexes=")
+    out.push_u64(info.index_count)
+    out.push_str(" triggers=")
+    out.push_u64(info.trigger_count)
+    out.push_str(" total_rows=")
+    out.push_u64(info.total_rows)
+    out.push_byte('\n')
+    for t in info.tables {
+        out.push_str("  ")
+        out.push_str(t.name)
+        out.push_str(": ")
+        out.push_u64(t.rows)
+        out.push_str(" rows\n")
+    }
+    out
+}
+
+/// Formats `DbInfo` as compact deterministic JSON.
+pub fn format_info_json(info: DbInfo) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"path\":")
+    push_json_str(mut out, info.path)
+    out.push_str(",\"file_bytes\":")
+    out.push_u64(info.file_bytes)
+    out.push_str(",\"wal_bytes\":")
+    out.push_u64(info.wal_bytes)
+    out.push_str(",\"complete\":")
+    out.push_str(if info.complete { "true" } else { "false" })
+    if info.wal_stat_error is .Some(werr) {
+        out.push_str(",\"wal_stat_error\":")
+        push_json_str(mut out, werr)
+    }
+    out.push_str(",\"page_size\":")
+    out.push_i64(info.page_size)
+    out.push_str(",\"page_count\":")
+    out.push_i64(info.page_count)
+    out.push_str(",\"freelist_count\":")
+    out.push_i64(info.freelist_count)
+    out.push_str(",\"schema_version\":")
+    out.push_i64(info.schema_version)
+    out.push_str(",\"user_version\":")
+    out.push_i64(info.user_version)
+    out.push_str(",\"journal_mode\":")
+    push_json_str(mut out, info.journal_mode)
+    out.push_str(",\"encoding\":")
+    push_json_str(mut out, info.encoding)
+    out.push_str(",\"table_count\":")
+    out.push_u64(info.table_count)
+    out.push_str(",\"view_count\":")
+    out.push_u64(info.view_count)
+    out.push_str(",\"index_count\":")
+    out.push_u64(info.index_count)
+    out.push_str(",\"trigger_count\":")
+    out.push_u64(info.trigger_count)
+    out.push_str(",\"total_rows\":")
+    out.push_u64(info.total_rows)
+    out.push_str(",\"tables\":[")
+    for i in 0..info.tables.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        push_json_str(mut out, info.tables[i].name)
+        out.push_str(",\"rows\":")
+        out.push_u64(info.tables[i].rows)
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out
+}
+
+/// Formats `TablesReport` as human-readable TSV.
+pub fn format_tables_text(rep: TablesReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    if rep.tables.is_empty() {
+        out.push_str("(no user tables or views)\n")
+        return out
+    }
+    out.push_str("TYPE\tNAME\tCOLUMNS\tROWS\n")
+    for t in rep.tables {
+        out.push_str(t.kind)
+        out.push_byte('\t')
+        out.push_str(t.name)
+        out.push_byte('\t')
+        out.push_u64(t.column_count)
+        out.push_byte('\t')
+        match t.row_count {
+            .Some(n) => out.push_u64(n),
+            .None => out.push_str("-"),
+        }
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Formats `TablesReport` as compact deterministic JSON.
+pub fn format_tables_json(rep: TablesReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"path\":")
+    push_json_str(mut out, rep.path)
+    out.push_str(",\"count\":")
+    out.push_u64(rep.tables.len())
+    out.push_str(",\"tables\":[")
+    for i in 0..rep.tables.len() {
+        if i > 0 { out.push_byte(',') }
+        let t = rep.tables[i]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, t.name)
+        out.push_str(",\"type\":")
+        push_json_str(mut out, t.kind)
+        out.push_str(",\"columns\":")
+        out.push_u64(t.column_count)
+        out.push_str(",\"rows\":")
+        match t.row_count {
+            .Some(n) => out.push_u64(n),
+            .None => out.push_str("null"),
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out
+}
+
+/// Formats `SchemaReport` as SQL DDL statements.
+pub fn format_schema_text(rep: SchemaReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    for o in rep.objects {
+        out.push_str(o.sql)
+        if !o.sql.ends_with(";") {
+            out.push_byte(';')
+        }
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Formats `SchemaReport` as structured deterministic JSON.
+pub fn format_schema_json(rep: SchemaReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"path\":")
+    push_json_str(mut out, rep.path)
+    out.push_str(",\"count\":")
+    out.push_u64(rep.objects.len())
+    out.push_str(",\"objects\":[")
+    for i in 0..rep.objects.len() {
+        if i > 0 { out.push_byte(',') }
+        let o = rep.objects[i]
+        out.push_str("{\"type\":")
+        push_json_str(mut out, o.kind)
+        out.push_str(",\"name\":")
+        push_json_str(mut out, o.name)
+        out.push_str(",\"table\":")
+        push_json_str(mut out, o.tbl_name)
+        out.push_str(",\"sql\":")
+        push_json_str(mut out, o.sql)
+        if !o.columns.is_empty() {
+            out.push_str(",\"columns\":[")
+            for k in 0..o.columns.len() {
+                if k > 0 { out.push_byte(',') }
+                let col = o.columns[k]
+                out.push_str("{\"cid\":")
+                out.push_i64(col.cid)
+                out.push_str(",\"name\":")
+                push_json_str(mut out, col.name)
+                out.push_str(",\"type\":")
+                push_json_str(mut out, col.col_type)
+                out.push_str(",\"not_null\":")
+                out.push_str(if col.not_null { "true" } else { "false" })
+                out.push_str(",\"default\":")
+                match col.default_value {
+                    .Some(dv) => push_json_str(mut out, dv),
+                    .None => out.push_str("null"),
+                }
+                out.push_str(",\"pk\":")
+                out.push_i64(col.pk)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out
+}

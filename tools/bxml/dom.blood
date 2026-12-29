@@ -1,0 +1,1816 @@
+/// Streaming XML 1.0 DOM builder, streaming compact/pretty JSON emitter, streaming query engine,
+/// text extractor, and streaming O(depth) stats.
+namespace bxml
+
+priv const SCAN_CHUNK_BYTES: u64 = 65_536
+priv const MAX_XML_DEPTH: u64 = 512
+
+@derive(Eq, Show)
+pub enum ToolError {
+    Scan(xml.Error)
+    UnmatchedEndTag { found: str, at: u64 }
+    MismatchedEndTag { expected: str, found: str, at: u64 }
+    UnclosedTag { tag: str }
+    DepthExceeded { max_depth: u64 }
+    EmptyDocument
+    InvalidQuery { msg: str }
+    JsonFormat { msg: str }
+}
+
+pub fn format_tool_error(e: ToolError) -> str {
+    match e {
+        .Scan(se) => format_xml_error(se),
+        .UnmatchedEndTag { found, at } => "unexpected closing tag </$found> at byte $at",
+        .MismatchedEndTag { expected, found, at } => "mismatched closing tag </$found> at byte $at (expected </$expected>)",
+        .UnclosedTag { tag } => "unclosed tag <$tag> at end of input",
+        .DepthExceeded { max_depth } => "maximum XML nesting depth ($max_depth) exceeded",
+        .EmptyDocument => "XML document contains no root element",
+        .InvalidQuery { msg } => "invalid query: $msg",
+        .JsonFormat { msg } => "JSON formatting error: $msg",
+    }
+}
+
+priv fn format_xml_fault(f: xml.Fault) -> str {
+    match f {
+        .MissingName => "missing name",
+        .BadName => "invalid name",
+        .MissingEquals => "missing '=' in attribute",
+        .MissingQuote => "missing quote around attribute value",
+        .BadAttribute => "invalid or duplicate attribute",
+        .BadMarkup => "malformed markup",
+        .InvalidComment => "invalid comment",
+        .InvalidPi => "invalid processing instruction",
+        .UnexpectedCdataEnd => "unexpected ']]>' in text",
+        .InvalidUtf8 => "invalid UTF-8",
+        .InvalidChar => "invalid XML 1.0 character",
+    }
+}
+
+pub fn format_xml_error(e: xml.Error) -> str {
+    match e {
+        .Malformed { at, fault } => "malformed XML at byte $at: ${format_xml_fault(fault)}",
+        .Truncated { at } => "truncated XML token starting at byte $at",
+        .TooLarge { at, cap } => "XML token at byte $at exceeds limit ($cap bytes)",
+        .TooManyAttributes { at, cap } => "tag at byte $at exceeds attribute limit ($cap)",
+        .WrongState { at } => "XML scanner state error at byte $at",
+    }
+}
+
+pub struct XmlAttr {
+    pub name: str
+    pub local: str
+    pub value: str
+}
+
+pub struct XmlNode {
+    pub tag: str
+    pub local: str
+    pub attrs: Vec<XmlAttr>
+    pub text: str
+    pub children: Vec<u64>
+}
+
+pub struct XmlDoc {
+    pub nodes: Vec<XmlNode>
+    pub roots: Vec<u64>
+}
+
+pub struct TagCount {
+    pub tag: str
+    pub count: u64
+}
+
+pub struct XmlStats {
+    pub elements: u64
+    pub unique_tags: u64
+    pub attributes: u64
+    pub max_depth: u64
+    pub tags: Vec<TagCount>
+}
+
+priv fn strip_utf8_bom(data: [u8]) -> [u8] {
+    if data.len() >= 3 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        data[3..data.len()]
+    } else {
+        data
+    }
+}
+
+@inline(always)
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+@inline(always)
+priv fn bytes_eq_str(a: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    std.bytes.eq(a, sb)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8 || b == 0x0Bu8
+}
+
+@inline(always)
+priv fn trim_ascii_bytes(bs: [u8]) -> [u8] from { bs } {
+    std.bytes.trim_ascii(bs)
+}
+
+priv fn splice_bytes(mut out: std.bytes.Bytes, at: u64, insert: [u8]) {
+    let ins_len = insert.len()
+    if ins_len == 0 {
+        return
+    }
+    let old_len = out.len()
+    let tail_len = old_len - at
+    out.resize(old_len + ins_len, 0u8)
+    if tail_len > 0 {
+        out.copy_within(at + ins_len, at, tail_len)
+    }
+    out.copy_from_slice(at, insert, 0, ins_len)
+}
+
+// ============================================================================
+// DOM parser & DOM-backed API (retained for library/test compatibility)
+// ============================================================================
+
+priv fn collect_attrs(tok: xml.Token, buf: [u8]) -> Vec<XmlAttr> {
+    let out: Vec<XmlAttr> = Vec.with_capacity(tok.attr_count)
+    let iter = tok.attrs(buf)
+    while iter.next(buf) is .Some(a) {
+        let name = std.text.from_utf8_lossy(a.qualified(buf))
+        let local = if a.local_start == a.name_start {
+            name.clone()
+        } else {
+            std.text.from_utf8_lossy(a.local(buf))
+        }
+        let value = a.value(buf)
+        out.push(XmlAttr { name, local, value })
+    }
+    out
+}
+
+priv fn handle_dom_token(
+    tok: xml.Token,
+    buf: [u8],
+    mut doc: XmlDoc,
+    mut stack: Vec<u64>,
+) fails { ToolError } {
+    match tok.kind {
+        .StartTag => {
+            if stack.len() >= MAX_XML_DEPTH {
+                fail .DepthExceeded { max_depth: MAX_XML_DEPTH }
+            }
+            let tag = std.text.from_utf8_lossy(tok.qualified(buf))
+            let local = if tok.local_start == tok.name_start {
+                tag.clone()
+            } else {
+                std.text.from_utf8_lossy(tok.local(buf))
+            }
+            let attrs = collect_attrs(tok, buf)
+            let idx = doc.nodes.len()
+            doc.nodes.push(XmlNode { tag, local, attrs, text: "", children: [] })
+            if stack.is_empty() {
+                doc.roots.push(idx)
+            } else {
+                let parent = stack[stack.len() - 1]
+                doc.nodes[parent].children.push(idx)
+            }
+            stack.push(idx)
+        },
+        .EmptyTag => {
+            if stack.len() >= MAX_XML_DEPTH {
+                fail .DepthExceeded { max_depth: MAX_XML_DEPTH }
+            }
+            let tag = std.text.from_utf8_lossy(tok.qualified(buf))
+            let local = if tok.local_start == tok.name_start {
+                tag.clone()
+            } else {
+                std.text.from_utf8_lossy(tok.local(buf))
+            }
+            let attrs = collect_attrs(tok, buf)
+            let idx = doc.nodes.len()
+            doc.nodes.push(XmlNode { tag, local, attrs, text: "", children: [] })
+            if stack.is_empty() {
+                doc.roots.push(idx)
+            } else {
+                let parent = stack[stack.len() - 1]
+                doc.nodes[parent].children.push(idx)
+            }
+        },
+        .EndTag => {
+            let found = std.text.from_utf8_lossy(tok.qualified(buf))
+            if stack.is_empty() {
+                fail .UnmatchedEndTag { found, at: tok.start }
+            }
+            let top = stack.pop() ?? 0
+            let expected = doc.nodes[top].tag
+            if expected != found {
+                fail .MismatchedEndTag { expected: expected.clone(), found, at: tok.start }
+            }
+            doc.nodes[top].text = doc.nodes[top].text.trim()
+        },
+        .Text => {
+            if !stack.is_empty() {
+                let decoded = xml.decode(tok.content(buf))
+                let top = stack[stack.len() - 1]
+                doc.nodes[top].text.push(decoded)
+            }
+        },
+        .Cdata => {
+            if !stack.is_empty() {
+                let raw = std.text.from_utf8_lossy(tok.content(buf))
+                let top = stack[stack.len() - 1]
+                doc.nodes[top].text.push(raw)
+            }
+        },
+        .Comment | .Pi | .Declaration => {},
+    }
+}
+
+priv fn drain_dom(mut scanner: xml.Scanner, mut doc: XmlDoc, mut stack: Vec<u64>) fails { ToolError } {
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            e => fail .Scan(e),
+        }
+        match step {
+            .Token { token } => handle_dom_token(token, scanner.buffer(), mut doc, mut stack)?,
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+/// Parses XML 1.0 bytes incrementally via `xml.Scanner` into an arena-backed `XmlDoc`.
+pub fn parse_xml(raw: [u8]) -> XmlDoc fails { ToolError } {
+    let data = strip_utf8_bom(raw)
+    let scanner = xml.Scanner.new()
+    let doc = XmlDoc { nodes: [], roots: [] }
+    let stack: Vec<u64> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let rem = data.len() - pos
+        let step_len = if rem > SCAN_CHUNK_BYTES { SCAN_CHUNK_BYTES } else { rem }
+        scanner.push(data[pos..(pos + step_len)])
+        drain_dom(mut scanner, mut doc, mut stack)?
+        pos += step_len
+    }
+    scanner.finish()
+    drain_dom(mut scanner, mut doc, mut stack)?
+    if !stack.is_empty() {
+        let unclosed = doc.nodes[stack[stack.len() - 1]].tag
+        fail .UnclosedTag { tag: unclosed.clone() }
+    }
+    if doc.roots.is_empty() {
+        fail .EmptyDocument
+    }
+    doc
+}
+
+priv fn push_attrs_json(mut w: bjson.PrettyJson, attrs: Vec<XmlAttr>) {
+    w.begin_object()
+    for i in 0..attrs.len() {
+        w.key(attrs[i].name, i == 0)
+        w.str_val(attrs[i].value)
+    }
+    w.end_object()
+}
+
+priv fn push_node_json(
+    mut w: bjson.PrettyJson,
+    doc: XmlDoc,
+    idx: u64,
+    include_children: bool,
+) {
+    let node = doc.nodes[idx]
+    w.begin_object()
+    w.key("tag", true)
+    w.str_val(node.tag)
+    if !node.attrs.is_empty() {
+        w.key("attrs", false)
+        push_attrs_json(mut w, node.attrs)
+    }
+    if !node.text.is_empty() {
+        w.key("text", false)
+        w.str_val(node.text)
+    }
+    if include_children && !node.children.is_empty() {
+        w.key("children", false)
+        w.begin_array()
+        for i in 0..node.children.len() {
+            w.sep(i == 0)
+            push_node_json(mut w, doc, node.children[i], true)
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn to_json_bytes_from_doc(doc: XmlDoc, pretty: bool) -> std.bytes.Bytes {
+    let w = bjson.PrettyJson.new(pretty)
+    if doc.roots.len() == 1 {
+        push_node_json(mut w, doc, doc.roots[0], true)
+    } else {
+        w.begin_array()
+        for i in 0..doc.roots.len() {
+            w.sep(i == 0)
+            push_node_json(mut w, doc, doc.roots[i], true)
+        }
+        w.end_array()
+    }
+    w.newline()
+    bjson.PrettyJson.into_bytes(move w)
+}
+
+/// Serializes `XmlDoc` into compact or pretty JSON in a single pass (omitting empty `attrs`, `text`, `children`).
+priv fn to_json(doc: XmlDoc, pretty: bool) -> str {
+    to_json_bytes_from_doc(doc, pretty).into_str_lossy()
+}
+
+// ============================================================================
+// Streaming O(depth) `bxml json` (zero-DOM single-pass compact & pretty JSON)
+// ============================================================================
+
+@derive(Copy)
+priv struct JsonFrame {
+    priv tag_start: u64
+    priv text_start: u64
+    priv has_children: bool
+    priv children_insert_pos: u64
+    priv obj_indent: u64
+}
+
+priv struct StreamJsonState {
+    priv out: std.bytes.Bytes
+    priv tag_buf: std.bytes.Bytes
+    priv text_buf: std.bytes.Bytes
+    priv frames: Vec<JsonFrame>
+    priv attr_scratch: std.bytes.Bytes
+    priv splice_scratch: std.bytes.Bytes
+    priv root_count: u64
+    priv multi_root_pretty_abort: bool
+    priv pretty: bool
+}
+
+priv fn emit_token_attrs_json(
+    tok: xml.Token,
+    buf: [u8],
+    mut out: std.bytes.Bytes,
+    mut attr_scratch: std.bytes.Bytes,
+    pretty: bool,
+    indent: u64,
+) {
+    if tok.attr_count == 0 {
+        return
+    }
+    if pretty {
+        out.push_str(",\n")
+        bjson.push_json_indent(mut out, indent)
+        out.push_str("\"attrs\": {\n")
+    } else {
+        out.push_str(",\"attrs\":{")
+    }
+    let iter = tok.attrs(buf)
+    let first = true
+    while iter.next(buf) is .Some(a) {
+        if !first {
+            out.push_byte(',')
+            if pretty {
+                out.push_byte('\n')
+            }
+        }
+        first = false
+        if pretty {
+            bjson.push_json_indent(mut out, indent + 1)
+        }
+        std.json.push_str_bytes(mut out, a.qualified(buf))
+        if pretty {
+            out.push_str(": ")
+        } else {
+            out.push_byte(':')
+        }
+        let raw_val = a.raw_value(buf)
+        if std.bytes.find_byte(raw_val, 0, raw_val.len(), '&') == raw_val.len() {
+            std.json.push_str_bytes(mut out, raw_val)
+        } else {
+            attr_scratch.clear()
+            xml.decode_into(raw_val, mut attr_scratch)
+            std.json.push_str_bytes(mut out, attr_scratch.view_of())
+        }
+    }
+    if pretty {
+        out.push_byte('\n')
+        bjson.push_json_indent(mut out, indent)
+    }
+    out.push_byte('}')
+}
+
+priv fn open_json_element_prefix(mut st: StreamJsonState) -> u64 {
+    if st.frames.is_empty() {
+        if st.root_count == 0 {
+            st.root_count = 1
+            return 0
+        }
+        // Multiple roots in stream.
+        if st.pretty {
+            st.multi_root_pretty_abort = true
+            return 0
+        }
+        if st.root_count == 1 {
+            let lb: [u8; 1] = ['[']
+            splice_bytes(mut st.out, 0, lb)
+        }
+        st.out.push_byte(',')
+        st.root_count += 1
+        return 0
+    }
+
+    let p_idx = st.frames.len() - 1
+    let p_indent = st.frames[p_idx].obj_indent
+    if !st.frames[p_idx].has_children {
+        st.frames[p_idx].has_children = true
+        st.frames[p_idx].children_insert_pos = st.out.len()
+        if st.pretty {
+            st.out.push_str(",\n")
+            bjson.push_json_indent(mut st.out, p_indent + 1)
+            st.out.push_str("\"children\": [\n")
+        } else {
+            st.out.push_str(",\"children\":[")
+        }
+    } else {
+        st.out.push_byte(',')
+        if st.pretty {
+            st.out.push_byte('\n')
+        }
+    }
+    let child_indent = if st.pretty { p_indent + 2 } else { 0 }
+    if st.pretty {
+        bjson.push_json_indent(mut st.out, child_indent)
+    }
+    child_indent
+}
+
+priv fn handle_json_token(tok: xml.Token, buf: [u8], mut st: StreamJsonState) fails { ToolError } {
+    if st.multi_root_pretty_abort {
+        return
+    }
+    match tok.kind {
+        .StartTag => {
+            if st.frames.len() >= MAX_XML_DEPTH {
+                fail .DepthExceeded { max_depth: MAX_XML_DEPTH }
+            }
+            let obj_indent = open_json_element_prefix(mut st)
+            if st.multi_root_pretty_abort {
+                return
+            }
+            let q = tok.qualified(buf)
+            if st.pretty {
+                st.out.push_str("{\n")
+                bjson.push_json_indent(mut st.out, obj_indent + 1)
+                st.out.push_str("\"tag\": ")
+                std.json.push_str_bytes(mut st.out, q)
+            } else {
+                st.out.push_str("{\"tag\":")
+                std.json.push_str_bytes(mut st.out, q)
+            }
+            emit_token_attrs_json(tok, buf, mut st.out, mut st.attr_scratch, st.pretty, obj_indent + 1)
+
+            let tag_start = st.tag_buf.len()
+            st.tag_buf.push_bytes(q)
+            st.frames.push(JsonFrame {
+                tag_start: tag_start,
+                text_start: st.text_buf.len(),
+                has_children: false,
+                children_insert_pos: 0,
+                obj_indent: obj_indent,
+            })
+        },
+        .EmptyTag => {
+            if st.frames.len() >= MAX_XML_DEPTH {
+                fail .DepthExceeded { max_depth: MAX_XML_DEPTH }
+            }
+            let obj_indent = open_json_element_prefix(mut st)
+            if st.multi_root_pretty_abort {
+                return
+            }
+            let q = tok.qualified(buf)
+            if st.pretty {
+                st.out.push_str("{\n")
+                bjson.push_json_indent(mut st.out, obj_indent + 1)
+                st.out.push_str("\"tag\": ")
+                std.json.push_str_bytes(mut st.out, q)
+            } else {
+                st.out.push_str("{\"tag\":")
+                std.json.push_str_bytes(mut st.out, q)
+            }
+            emit_token_attrs_json(tok, buf, mut st.out, mut st.attr_scratch, st.pretty, obj_indent + 1)
+            if st.pretty {
+                st.out.push_byte('\n')
+                bjson.push_json_indent(mut st.out, obj_indent)
+            }
+            st.out.push_byte('}')
+        },
+        .EndTag => {
+            let found = tok.qualified(buf)
+            if st.frames.is_empty() {
+                fail .UnmatchedEndTag { found: std.text.from_utf8_lossy(found), at: tok.start }
+            }
+            let top = st.frames.len() - 1
+            let tag_start = st.frames[top].tag_start
+            let expected_slice = st.tag_buf.view_range(tag_start, st.tag_buf.len())
+            if !bytes_eq(expected_slice, found) {
+                let exp_str = std.text.from_utf8_lossy(expected_slice)
+                let fnd_str = std.text.from_utf8_lossy(found)
+                fail .MismatchedEndTag { expected: exp_str, found: fnd_str, at: tok.start }
+            }
+            st.tag_buf.truncate(tag_start)
+
+            let obj_indent = st.frames[top].obj_indent
+            let has_children = st.frames[top].has_children
+            let insert_pos = st.frames[top].children_insert_pos
+            let text_start = st.frames[top].text_start
+            let trimmed = trim_ascii_bytes(st.text_buf.view_range(text_start, st.text_buf.len()))
+
+            if !has_children {
+                if !trimmed.is_empty() {
+                    if st.pretty {
+                        st.out.push_str(",\n")
+                        bjson.push_json_indent(mut st.out, obj_indent + 1)
+                        st.out.push_str("\"text\": ")
+                        std.json.push_str_bytes(mut st.out, trimmed)
+                    } else {
+                        st.out.push_str(",\"text\":")
+                        std.json.push_str_bytes(mut st.out, trimmed)
+                    }
+                }
+                if st.pretty {
+                    st.out.push_byte('\n')
+                    bjson.push_json_indent(mut st.out, obj_indent)
+                }
+                st.out.push_byte('}')
+            } else {
+                if !trimmed.is_empty() {
+                    st.splice_scratch.clear()
+                    if st.pretty {
+                        st.splice_scratch.push_str(",\n")
+                        bjson.push_json_indent(mut st.splice_scratch, obj_indent + 1)
+                        st.splice_scratch.push_str("\"text\": ")
+                        std.json.push_str_bytes(mut st.splice_scratch, trimmed)
+                    } else {
+                        st.splice_scratch.push_str(",\"text\":")
+                        std.json.push_str_bytes(mut st.splice_scratch, trimmed)
+                    }
+                    splice_bytes(mut st.out, insert_pos, st.splice_scratch.view_of())
+                }
+                if st.pretty {
+                    st.out.push_byte('\n')
+                    bjson.push_json_indent(mut st.out, obj_indent + 1)
+                    st.out.push_str("]\n")
+                    bjson.push_json_indent(mut st.out, obj_indent)
+                    st.out.push_byte('}')
+                } else {
+                    st.out.push_str("]}")
+                }
+            }
+            st.text_buf.truncate(text_start)
+            let _ = st.frames.pop() catch {
+                NotFound {} => return,
+            }
+        },
+        .Text => {
+            if !st.frames.is_empty() {
+                let top = st.frames.len() - 1
+                let raw = tok.content(buf)
+                // Skip leading ASCII whitespace when current frame text is still empty.
+                if st.text_buf.len() == st.frames[top].text_start {
+                    let i: u64 = 0
+                    let n = raw.len()
+                    while i < n && is_ascii_ws(raw[i]) {
+                        i += 1
+                    }
+                    if i < n {
+                        xml.decode_into(raw[i..n], mut st.text_buf)
+                    }
+                } else {
+                    xml.decode_into(raw, mut st.text_buf)
+                }
+            }
+        },
+        .Cdata => {
+            if !st.frames.is_empty() {
+                let top = st.frames.len() - 1
+                let raw = tok.content(buf)
+                if st.text_buf.len() == st.frames[top].text_start {
+                    let i: u64 = 0
+                    let n = raw.len()
+                    while i < n && is_ascii_ws(raw[i]) {
+                        i += 1
+                    }
+                    if i < n {
+                        st.text_buf.push_bytes(raw[i..n])
+                    }
+                } else {
+                    st.text_buf.push_bytes(raw)
+                }
+            }
+        },
+        .Comment | .Pi | .Declaration => {},
+    }
+}
+
+priv fn drain_json(mut scanner: xml.Scanner, mut st: StreamJsonState) fails { ToolError } {
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            e => fail .Scan(e),
+        }
+        match step {
+            .Token { token } => {
+                handle_json_token(token, scanner.buffer(), mut st)?
+                if st.multi_root_pretty_abort {
+                    break
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+/// Streams XML 1.0 directly to compact or 2-space pretty JSON `Bytes` (O(depth) stack, zero DOM).
+pub fn stream_to_json_bytes(raw: [u8], pretty: bool) -> std.bytes.Bytes fails { ToolError } {
+    let data = strip_utf8_bom(raw)
+    let cap_hint = if pretty { data.len() * 3 + 64 } else { data.len() * 2 + 64 }
+    let scanner = xml.Scanner.new()
+    let st = StreamJsonState {
+        out: std.bytes.Bytes.with_capacity(cap_hint),
+        tag_buf: std.bytes.Bytes.with_capacity(256),
+        text_buf: std.bytes.Bytes.with_capacity(1024),
+        frames: Vec.with_capacity(16),
+        attr_scratch: std.bytes.Bytes.with_capacity(128),
+        splice_scratch: std.bytes.Bytes.with_capacity(128),
+        root_count: 0,
+        multi_root_pretty_abort: false,
+        pretty: pretty,
+    }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let rem = data.len() - pos
+        let step_len = if rem > SCAN_CHUNK_BYTES { SCAN_CHUNK_BYTES } else { rem }
+        scanner.push(data[pos..(pos + step_len)])
+        drain_json(mut scanner, mut st)?
+        if st.multi_root_pretty_abort {
+            let doc = parse_xml(raw)?
+            return to_json_bytes_from_doc(doc, true)
+        }
+        pos += step_len
+    }
+    scanner.finish()
+    drain_json(mut scanner, mut st)?
+    if st.multi_root_pretty_abort {
+        let doc = parse_xml(raw)?
+        return to_json_bytes_from_doc(doc, true)
+    }
+    if !st.frames.is_empty() {
+        let top = st.frames.len() - 1
+        let unclosed = std.text.from_utf8_lossy(st.tag_buf.view_range(st.frames[top].tag_start, st.tag_buf.len()))
+        fail .UnclosedTag { tag: unclosed }
+    }
+    if st.root_count == 0 {
+        fail .EmptyDocument
+    }
+    if st.root_count > 1 {
+        st.out.push_byte(']')
+    }
+    st.out.push_byte('\n')
+    st.out
+}
+
+/// Streams XML 1.0 directly to compact or pretty JSON string.
+priv fn stream_to_json(raw: [u8], pretty: bool) -> str fails { ToolError } {
+    stream_to_json_bytes(raw, pretty)?.into_str_lossy()
+}
+
+// ============================================================================
+// Query engine (both DOM-backed API and streaming O(depth) zero-DOM engine)
+// ============================================================================
+
+priv struct QuerySeg {
+    priv name: str
+    priv has_colon: bool
+}
+
+priv fn seg_matches_node(seg: str, node: XmlNode) -> bool {
+    if seg.contains(":") {
+        node.tag == seg
+    } else {
+        node.tag == seg || node.local == seg
+    }
+}
+
+priv fn parse_query_segments(spec: str) -> (bool, Vec<str>) fails { ToolError } {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        fail .InvalidQuery { msg: "empty query spec" }
+    }
+    let anchored = trimmed.starts_with("/")
+    let body = if anchored { trimmed[1..trimmed.len()].clone() } else { trimmed }
+    let parts = body.split("/")
+    let segs: Vec<str> = []
+    for i in 0..parts.len() {
+        let s = parts[i].trim()
+        if s.is_empty() {
+            fail .InvalidQuery { msg: "empty path segment in '$spec'" }
+        }
+        segs.push(s)
+    }
+    if segs.is_empty() {
+        fail .InvalidQuery { msg: "empty query spec" }
+    }
+    (anchored, segs)
+}
+
+priv fn parse_query_segs_compiled(spec: str) -> (bool, Vec<QuerySeg>) fails { ToolError } {
+    let (anchored, raw_segs) = parse_query_segments(spec)?
+    let out: Vec<QuerySeg> = Vec.with_capacity(raw_segs.len())
+    for i in 0..raw_segs.len() {
+        let s = raw_segs[i].clone()
+        let hc = s.contains(":")
+        out.push(QuerySeg { name: move s, has_colon: hc })
+    }
+    (anchored, out)
+}
+
+priv fn path_matches(doc: XmlDoc, path: Vec<u64>, anchored: bool, segs: Vec<str>) -> bool {
+    let plen = path.len()
+    let slen = segs.len()
+    if anchored {
+        if plen != slen { return false }
+        for i in 0..slen {
+            if !seg_matches_node(segs[i], doc.nodes[path[i]]) { return false }
+        }
+        true
+    } else {
+        if plen < slen { return false }
+        let base = plen - slen
+        for i in 0..slen {
+            if !seg_matches_node(segs[i], doc.nodes[path[base + i]]) { return false }
+        }
+        true
+    }
+}
+
+priv fn walk_query(
+    doc: XmlDoc,
+    idx: u64,
+    anchored: bool,
+    segs: Vec<str>,
+    mut path: Vec<u64>,
+    mut matches: Vec<u64>,
+) {
+    path.push(idx)
+    if path_matches(doc, path, anchored, segs) {
+        matches.push(idx)
+    }
+    let kids = doc.nodes[idx].children
+    for i in 0..kids.len() {
+        walk_query(doc, kids[i], anchored, segs, mut path, mut matches)
+    }
+    let _ = path.pop() ?? 0
+}
+
+/// Finds all node indices matching a simple tag name or slash path (`manifest/uses-permission`).
+priv fn query_nodes(doc: XmlDoc, spec: str) -> Vec<u64> fails { ToolError } {
+    let (anchored, segs) = parse_query_segments(spec)?
+    let path: Vec<u64> = []
+    let matches: Vec<u64> = []
+    for i in 0..doc.roots.len() {
+        walk_query(doc, doc.roots[i], anchored, segs, mut path, mut matches)
+    }
+    matches
+}
+
+/// Looks up an attribute on `node`, matching exact qualified name first and local name as fallback.
+priv fn find_attr(node: XmlNode, attr_name: str) -> Option<str> {
+    for i in 0..node.attrs.len() {
+        if node.attrs[i].name == attr_name {
+            return .Some(node.attrs[i].value.clone())
+        }
+    }
+    if !attr_name.contains(":") {
+        for i in 0..node.attrs.len() {
+            if node.attrs[i].local == attr_name {
+                return .Some(node.attrs[i].value.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Formats query matches as compact text lines or JSON.
+priv fn format_query_output(doc: XmlDoc, matches: Vec<u64>, attr_opt: Option<str>, as_json: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    match attr_opt {
+        .Some(attr_name) => {
+            if as_json {
+                out.push_byte('[')
+                let emitted: u64 = 0
+                for i in 0..matches.len() {
+                    if find_attr(doc.nodes[matches[i]], attr_name) is .Some(v) {
+                        if emitted > 0 { out.push_byte(',') }
+                        std.json.push_str(mut out, v)
+                        emitted += 1
+                    }
+                }
+                out.push_str("]\n")
+            } else {
+                for i in 0..matches.len() {
+                    if find_attr(doc.nodes[matches[i]], attr_name) is .Some(v) {
+                        out.push_str("$v\n")
+                    }
+                }
+            }
+        },
+        .None => {
+            if as_json {
+                let w = bjson.PrettyJson.from_bytes(std.mem.replace(mut out, std.bytes.Bytes.new()), false)
+                w.begin_array()
+                for i in 0..matches.len() {
+                    w.sep(i == 0)
+                    push_node_json(mut w, doc, matches[i], false)
+                }
+                w.end_array()
+                w.newline()
+                out = bjson.PrettyJson.into_bytes(move w)
+            } else {
+                for i in 0..matches.len() {
+                    let node = doc.nodes[matches[i]]
+                    out.push_str(node.tag)
+                    for j in 0..node.attrs.len() {
+                        out.push_str(" ${node.attrs[j].name}=\"${node.attrs[j].value}\"")
+                    }
+                    if !node.text.is_empty() {
+                        out.push_str(": ${node.text}")
+                    }
+                    out.push_byte('\n')
+                }
+            }
+        },
+    }
+    out.into_str_lossy()
+}
+
+@derive(Copy)
+priv struct QueryFrame {
+    priv tag_start: u64
+    priv tag_end: u64
+    priv local_start: u64
+    priv pending_idx: i64
+}
+
+priv struct PendingMatch {
+    priv tag: str
+    priv attrs: Vec<XmlAttr>
+    priv text: std.bytes.Bytes
+    priv done: bool
+}
+
+priv struct StreamQueryState {
+    priv anchored: bool
+    priv segs: Vec<QuerySeg>
+    priv attr_opt: Option<str>
+    priv attr_has_colon: bool
+    priv as_json: bool
+    priv out: std.bytes.Bytes
+    priv emitted: u64
+    priv saw_element: bool
+    priv tag_buf: std.bytes.Bytes
+    priv frames: Vec<QueryFrame>
+    priv pending: Vec<PendingMatch>
+    priv attr_scratch: std.bytes.Bytes
+    priv fast_text: std.bytes.Bytes
+    priv fast_active: bool
+    priv fast_attrs: Vec<XmlAttr>
+}
+
+priv fn seg_matches_bytes(seg: QuerySeg, qualified: [u8], local: [u8]) -> bool {
+    if seg.has_colon {
+        bytes_eq_str(qualified, seg.name)
+    } else {
+        bytes_eq_str(qualified, seg.name) || bytes_eq_str(local, seg.name)
+    }
+}
+
+priv fn stream_path_matches(
+    st: StreamQueryState,
+    cur_qual: [u8],
+    cur_local: [u8],
+) -> bool {
+    let slen = st.segs.len()
+    let depth = st.frames.len() + 1
+    if st.anchored {
+        if depth != slen { return false }
+    } else {
+        if depth < slen { return false }
+    }
+    // Check leaf segment first for fast reject.
+    if !seg_matches_bytes(st.segs[slen - 1], cur_qual, cur_local) {
+        return false
+    }
+    if slen == 1 {
+        return true
+    }
+    let base = depth - slen
+    for i in 0..(slen - 1) {
+        let f = st.frames[base + i]
+        let fq = st.tag_buf.view_range(f.tag_start, f.tag_end)
+        let fl = st.tag_buf.view_range(f.local_start, f.tag_end)
+        if !seg_matches_bytes(st.segs[i], fq, fl) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_attr_in_token(
+    tok: xml.Token,
+    buf: [u8],
+    attr_name: str,
+    attr_has_colon: bool,
+    mut scratch: std.bytes.Bytes,
+) -> bool {
+    if tok.attr_count == 0 {
+        return false
+    }
+    let iter = tok.attrs(buf)
+    while iter.next(buf) is .Some(a) {
+        if bytes_eq_str(a.qualified(buf), attr_name) {
+            scratch.clear()
+            xml.decode_into(a.raw_value(buf), mut scratch)
+            return true
+        }
+    }
+    if !attr_has_colon {
+        let iter2 = tok.attrs(buf)
+        while iter2.next(buf) is .Some(a) {
+            if bytes_eq_str(a.local(buf), attr_name) {
+                scratch.clear()
+                xml.decode_into(a.raw_value(buf), mut scratch)
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn emit_matched_node_fields(
+    mut out: std.bytes.Bytes,
+    mut emitted: u64,
+    as_json: bool,
+    tag_bytes: [u8],
+    attrs: Vec<XmlAttr>,
+    trimmed_text: [u8],
+) {
+    if as_json {
+        if emitted > 0 { out.push_byte(',') }
+        out.push_str("{\"tag\":")
+        std.json.push_str_bytes(mut out, tag_bytes)
+        if !attrs.is_empty() {
+            out.push_str(",\"attrs\":{")
+            for j in 0..attrs.len() {
+                if j > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, attrs[j].name)
+                out.push_byte(':')
+                std.json.push_str(mut out, attrs[j].value)
+            }
+            out.push_byte('}')
+        }
+        if !trimmed_text.is_empty() {
+            out.push_str(",\"text\":")
+            std.json.push_str_bytes(mut out, trimmed_text)
+        }
+        out.push_byte('}')
+    } else {
+        out.push_bytes(tag_bytes)
+        for j in 0..attrs.len() {
+            out.push_byte(' ')
+            out.push_str(attrs[j].name)
+            out.push_str("=\"")
+            out.push_str(attrs[j].value)
+            out.push_byte('"')
+        }
+        if !trimmed_text.is_empty() {
+            out.push_str(": ")
+            out.push_bytes(trimmed_text)
+        }
+        out.push_byte('\n')
+    }
+    emitted += 1
+}
+
+priv fn flush_pending_if_root_done(mut st: StreamQueryState) {
+    if st.pending.is_empty() || !st.pending[0].done {
+        return
+    }
+    for i in 0..st.pending.len() {
+        let tag_b: [u8] = st.pending[i].tag
+        let trimmed = trim_ascii_bytes(st.pending[i].text.view_of())
+        emit_matched_node_fields(mut st.out, mut st.emitted, st.as_json, tag_b, st.pending[i].attrs, trimmed)
+    }
+    st.pending.clear()
+}
+
+priv fn find_fast_frame_tag(st: StreamQueryState) -> str {
+    for i in 0..st.frames.len() {
+        if st.frames[i].pending_idx == -2 {
+            let f = st.frames[i]
+            return std.text.from_utf8_lossy(st.tag_buf.view_range(f.tag_start, f.tag_end))
+        }
+    }
+    ""
+}
+
+priv fn rewrite_fast_frame_idx(mut st: StreamQueryState, new_idx: i64) {
+    for i in 0..st.frames.len() {
+        if st.frames[i].pending_idx == -2 {
+            st.frames[i].pending_idx = new_idx
+            return
+        }
+    }
+}
+
+priv fn handle_query_token(tok: xml.Token, buf: [u8], mut st: StreamQueryState) fails { ToolError } {
+    match tok.kind {
+        .StartTag => {
+            if st.frames.len() >= MAX_XML_DEPTH {
+                fail .DepthExceeded { max_depth: MAX_XML_DEPTH }
+            }
+            st.saw_element = true
+            let q = tok.qualified(buf)
+            let loc = tok.local(buf)
+            let matched = stream_path_matches(st, q, loc)
+            let p_idx: i64 = -1
+            if matched {
+                match st.attr_opt {
+                    .Some(attr_name) => {
+                        if find_attr_in_token(tok, buf, attr_name, st.attr_has_colon, mut st.attr_scratch) {
+                            if st.as_json {
+                                if st.emitted > 0 { st.out.push_byte(',') }
+                                std.json.push_str_bytes(mut st.out, st.attr_scratch.view_of())
+                            } else {
+                                st.out.push_bytes(st.attr_scratch.view_of())
+                                st.out.push_byte('\n')
+                            }
+                            st.emitted += 1
+                        }
+                    },
+                    .None => {
+                        if !st.fast_active && st.pending.is_empty() {
+                            // Fast non-nested match: reuse st.fast_text + st.fast_attrs (zero per-match allocs!).
+                            st.fast_active = true
+                            st.fast_text.clear()
+                            st.fast_attrs.clear()
+                            if tok.attr_count > 0 {
+                                st.fast_attrs = collect_attrs(tok, buf)
+                            }
+                            p_idx = -2
+                        } else {
+                            // Nested match: promote active fast match (if any) into pending[0].
+                            if st.fast_active {
+                                let promoted_tag = find_fast_frame_tag(st)
+                                let promoted_text = std.bytes.Bytes.with_capacity(st.fast_text.len())
+                                promoted_text.push_bytes(st.fast_text.view_of())
+                                let promoted_attrs = std.mem.take(mut st.fast_attrs)
+                                st.pending.push(PendingMatch {
+                                    tag: move promoted_tag,
+                                    attrs: move promoted_attrs,
+                                    text: move promoted_text,
+                                    done: false,
+                                })
+                                rewrite_fast_frame_idx(mut st, 0)
+                                st.fast_active = false
+                                st.fast_text.clear()
+                            }
+                            p_idx = st.pending.len().to_i64()
+                            let attrs = if tok.attr_count > 0 { collect_attrs(tok, buf) } else { [] }
+                            st.pending.push(PendingMatch {
+                                tag: std.text.from_utf8_lossy(q),
+                                attrs: move attrs,
+                                text: std.bytes.Bytes.new(),
+                                done: false,
+                            })
+                        }
+                    },
+                }
+            }
+            let tag_start = st.tag_buf.len()
+            let local_off = tok.local_start - tok.name_start
+            st.tag_buf.push_bytes(q)
+            let tag_end = st.tag_buf.len()
+            st.frames.push(QueryFrame {
+                tag_start: tag_start,
+                tag_end: tag_end,
+                local_start: tag_start + local_off,
+                pending_idx: p_idx,
+            })
+        },
+        .EmptyTag => {
+            if st.frames.len() >= MAX_XML_DEPTH {
+                fail .DepthExceeded { max_depth: MAX_XML_DEPTH }
+            }
+            st.saw_element = true
+            let q = tok.qualified(buf)
+            let loc = tok.local(buf)
+            if stream_path_matches(st, q, loc) {
+                match st.attr_opt {
+                    .Some(attr_name) => {
+                        if find_attr_in_token(tok, buf, attr_name, st.attr_has_colon, mut st.attr_scratch) {
+                            if st.as_json {
+                                if st.emitted > 0 { st.out.push_byte(',') }
+                                std.json.push_str_bytes(mut st.out, st.attr_scratch.view_of())
+                            } else {
+                                st.out.push_bytes(st.attr_scratch.view_of())
+                                st.out.push_byte('\n')
+                            }
+                            st.emitted += 1
+                        }
+                    },
+                    .None => {
+                        let attrs = if tok.attr_count > 0 { collect_attrs(tok, buf) } else { [] }
+                        if !st.fast_active && st.pending.is_empty() {
+                            let empty_txt: [u8] = []
+                            emit_matched_node_fields(mut st.out, mut st.emitted, st.as_json, q, attrs, empty_txt)
+                        } else {
+                            if st.fast_active {
+                                let promoted_tag = find_fast_frame_tag(st)
+                                let promoted_text = std.bytes.Bytes.with_capacity(st.fast_text.len())
+                                promoted_text.push_bytes(st.fast_text.view_of())
+                                let promoted_attrs = std.mem.take(mut st.fast_attrs)
+                                st.pending.push(PendingMatch {
+                                    tag: move promoted_tag,
+                                    attrs: move promoted_attrs,
+                                    text: move promoted_text,
+                                    done: false,
+                                })
+                                rewrite_fast_frame_idx(mut st, 0)
+                                st.fast_active = false
+                                st.fast_text.clear()
+                            }
+                            st.pending.push(PendingMatch {
+                                tag: std.text.from_utf8_lossy(q),
+                                attrs: move attrs,
+                                text: std.bytes.Bytes.new(),
+                                done: true,
+                            })
+                        }
+                    },
+                }
+            }
+        },
+        .EndTag => {
+            let found = tok.qualified(buf)
+            if st.frames.is_empty() {
+                fail .UnmatchedEndTag { found: std.text.from_utf8_lossy(found), at: tok.start }
+            }
+            let top = st.frames.len() - 1
+            let f = st.frames[top]
+            let expected_slice = st.tag_buf.view_range(f.tag_start, f.tag_end)
+            if !bytes_eq(expected_slice, found) {
+                let exp_str = std.text.from_utf8_lossy(expected_slice)
+                let fnd_str = std.text.from_utf8_lossy(found)
+                fail .MismatchedEndTag { expected: exp_str, found: fnd_str, at: tok.start }
+            }
+            let p_idx = f.pending_idx
+            if p_idx == -2 {
+                let trimmed = trim_ascii_bytes(st.fast_text.view_of())
+                emit_matched_node_fields(mut st.out, mut st.emitted, st.as_json, expected_slice, st.fast_attrs, trimmed)
+                st.fast_active = false
+                st.fast_text.clear()
+                st.fast_attrs.clear()
+            }
+            st.tag_buf.truncate(f.tag_start)
+            let _ = st.frames.pop() catch {
+                NotFound {} => return,
+            }
+            if p_idx >= 0 {
+                let pi = p_idx.to_u64()
+                st.pending[pi].done = true
+                if pi == 0 {
+                    flush_pending_if_root_done(mut st)
+                }
+            }
+        },
+        .Text => {
+            if !st.frames.is_empty() {
+                let p_idx = st.frames[st.frames.len() - 1].pending_idx
+                if p_idx == -2 {
+                    xml.decode_into(tok.content(buf), mut st.fast_text)
+                } else if p_idx >= 0 {
+                    xml.decode_into(tok.content(buf), mut st.pending[p_idx.to_u64()].text)
+                }
+            }
+        },
+        .Cdata => {
+            if !st.frames.is_empty() {
+                let p_idx = st.frames[st.frames.len() - 1].pending_idx
+                if p_idx == -2 {
+                    st.fast_text.push_bytes(tok.content(buf))
+                } else if p_idx >= 0 {
+                    st.pending[p_idx.to_u64()].text.push_bytes(tok.content(buf))
+                }
+            }
+        },
+        .Comment | .Pi | .Declaration => {},
+    }
+}
+
+priv fn drain_query(mut scanner: xml.Scanner, mut st: StreamQueryState) fails { ToolError } {
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            e => fail .Scan(e),
+        }
+        match step {
+            .Token { token } => handle_query_token(token, scanner.buffer(), mut st)?,
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+/// Streams XML 1.0 query evaluation in O(depth) memory (zero DOM materialization).
+pub fn stream_query_bytes(
+    raw: [u8],
+    spec: str,
+    attr_opt: Option<str>,
+    as_json: bool,
+) -> std.bytes.Bytes fails { ToolError } {
+    let (anchored, segs) = parse_query_segs_compiled(spec)?
+    let attr_has_colon = match attr_opt {
+        .Some(ref_name) => ref_name.contains(":"),
+        .None => false,
+    }
+    let data = strip_utf8_bom(raw)
+    let scanner = xml.Scanner.new()
+    let out = std.bytes.Bytes.new()
+    if as_json {
+        out.push_byte('[')
+    }
+    let st = StreamQueryState {
+        anchored: anchored,
+        segs: move segs,
+        attr_opt: attr_opt.clone(),
+        attr_has_colon: attr_has_colon,
+        as_json: as_json,
+        out: move out,
+        emitted: 0,
+        saw_element: false,
+        tag_buf: std.bytes.Bytes.with_capacity(256),
+        frames: Vec.with_capacity(16),
+        pending: [],
+        attr_scratch: std.bytes.Bytes.with_capacity(128),
+        fast_text: std.bytes.Bytes.with_capacity(256),
+        fast_active: false,
+        fast_attrs: [],
+    }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let rem = data.len() - pos
+        let step_len = if rem > SCAN_CHUNK_BYTES { SCAN_CHUNK_BYTES } else { rem }
+        scanner.push(data[pos..(pos + step_len)])
+        drain_query(mut scanner, mut st)?
+        pos += step_len
+    }
+    scanner.finish()
+    drain_query(mut scanner, mut st)?
+    if !st.frames.is_empty() {
+        let top = st.frames.len() - 1
+        let f = st.frames[top]
+        let unclosed = std.text.from_utf8_lossy(st.tag_buf.view_range(f.tag_start, f.tag_end))
+        fail .UnclosedTag { tag: unclosed }
+    }
+    if !st.saw_element {
+        fail .EmptyDocument
+    }
+    if st.as_json {
+        st.out.push_str("]\n")
+    }
+    st.out
+}
+
+/// Streams XML 1.0 query evaluation and returns formatted text or JSON output.
+priv fn stream_query(raw: [u8], spec: str, attr_opt: Option<str>, as_json: bool) -> str fails { ToolError } {
+    stream_query_bytes(raw, spec, attr_opt, as_json)?.into_str_lossy()
+}
+
+// ============================================================================
+// Text extraction (chunked slice scanning + zero-alloc flat tag stack)
+// ============================================================================
+
+priv struct TextCollapseState {
+    priv out: std.bytes.Bytes
+    priv scratch: std.bytes.Bytes
+    priv tag_buf: std.bytes.Bytes
+    priv tag_starts: Vec<u64>
+    priv pending_space: bool
+    priv pending_newline: bool
+    priv has_emitted: bool
+    priv saw_element: bool
+    priv closed_elem: bool
+}
+
+priv fn push_collapsed_bytes(mut st: TextCollapseState, bs: [u8]) {
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == '\n' || b == '\r' {
+            if st.has_emitted {
+                st.pending_newline = true
+                st.pending_space = false
+            }
+            i += 1
+            continue
+        }
+        if b == ' ' || b == '\t' {
+            if st.has_emitted && !st.pending_newline {
+                st.pending_space = true
+            }
+            i += 1
+            continue
+        }
+        if st.pending_newline {
+            st.out.push_byte('\n')
+            st.pending_newline = false
+            st.pending_space = false
+        } else if st.pending_space {
+            st.out.push_byte(' ')
+            st.pending_space = false
+        }
+        let start = i
+        i += 1
+        while i < n {
+            let c = bs[i]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                break
+            }
+            i += 1
+        }
+        st.out.push_bytes(bs[start..i])
+        st.has_emitted = true
+        st.closed_elem = false
+    }
+}
+
+priv fn handle_text_token(
+    tok: xml.Token,
+    buf: [u8],
+    mut st: TextCollapseState,
+) fails { ToolError } {
+    match tok.kind {
+        .StartTag => {
+            if st.tag_starts.len() >= MAX_XML_DEPTH {
+                fail .DepthExceeded { max_depth: MAX_XML_DEPTH }
+            }
+            if st.closed_elem && st.has_emitted && !st.pending_newline && !st.pending_space {
+                st.pending_newline = true
+            }
+            st.closed_elem = false
+            st.saw_element = true
+            st.tag_starts.push(st.tag_buf.len())
+            st.tag_buf.push_bytes(tok.qualified(buf))
+        },
+        .EmptyTag => {
+            if st.tag_starts.len() >= MAX_XML_DEPTH {
+                fail .DepthExceeded { max_depth: MAX_XML_DEPTH }
+            }
+            if st.closed_elem && st.has_emitted && !st.pending_newline && !st.pending_space {
+                st.pending_newline = true
+            }
+            st.closed_elem = false
+            st.saw_element = true
+        },
+        .EndTag => {
+            let found = tok.qualified(buf)
+            if st.tag_starts.is_empty() {
+                fail .UnmatchedEndTag { found: std.text.from_utf8_lossy(found), at: tok.start }
+            }
+            let start = st.tag_starts.pop() ?? 0
+            let expected = st.tag_buf.view_range(start, st.tag_buf.len())
+            if !bytes_eq(expected, found) {
+                let exp_str = std.text.from_utf8_lossy(expected)
+                let fnd_str = std.text.from_utf8_lossy(found)
+                fail .MismatchedEndTag { expected: exp_str, found: fnd_str, at: tok.start }
+            }
+            st.tag_buf.truncate(start)
+            if st.has_emitted {
+                st.closed_elem = true
+            }
+        },
+        .Text => {
+            let raw = tok.content(buf)
+            if std.bytes.find_byte(raw, 0, raw.len(), '&') == raw.len() {
+                push_collapsed_bytes(mut st, raw)
+            } else {
+                st.scratch.clear()
+                xml.decode_into(raw, mut st.scratch)
+                push_collapsed_bytes(mut st, st.scratch.view_of())
+            }
+        },
+        .Cdata => {
+            push_collapsed_bytes(mut st, tok.content(buf))
+        },
+        .Comment | .Pi | .Declaration => {},
+    }
+}
+
+priv fn drain_text(
+    mut scanner: xml.Scanner,
+    mut st: TextCollapseState,
+) fails { ToolError } {
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            e => fail .Scan(e),
+        }
+        match step {
+            .Token { token } => handle_text_token(token, scanner.buffer(), mut st)?,
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+/// Extracts decoded plain text in document order, collapsing whitespace and trimming cleanly.
+pub fn extract_text(raw: [u8]) -> str fails { ToolError } {
+    let data = strip_utf8_bom(raw)
+    let scanner = xml.Scanner.new()
+    let st = TextCollapseState {
+        out: std.bytes.Bytes.new(),
+        scratch: std.bytes.Bytes.with_capacity(256),
+        tag_buf: std.bytes.Bytes.with_capacity(256),
+        tag_starts: Vec.with_capacity(16),
+        pending_space: false,
+        pending_newline: false,
+        has_emitted: false,
+        saw_element: false,
+        closed_elem: false,
+    }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let rem = data.len() - pos
+        let step_len = if rem > SCAN_CHUNK_BYTES { SCAN_CHUNK_BYTES } else { rem }
+        scanner.push(data[pos..(pos + step_len)])
+        drain_text(mut scanner, mut st)?
+        pos += step_len
+    }
+    scanner.finish()
+    drain_text(mut scanner, mut st)?
+    if !st.tag_starts.is_empty() {
+        let start = st.tag_starts[st.tag_starts.len() - 1]
+        let unclosed = std.text.from_utf8_lossy(st.tag_buf.view_range(start, st.tag_buf.len()))
+        fail .UnclosedTag { tag: unclosed }
+    }
+    if !st.saw_element {
+        fail .EmptyDocument
+    }
+    st.out.into_str_lossy()
+}
+
+/// Formats extracted plain text as bytes (default output or JSON `{"text":"..."}`).
+pub fn format_text_bytes(text: str, as_json: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    if as_json {
+        out.push_str("{\"text\":")
+        std.json.push_str(mut out, text)
+        out.push_str("}\n")
+    } else if !text.is_empty() {
+        out.push_str(text)
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Formats extracted plain text as default output or JSON (`{"text":"..."}`).
+pub fn format_text_output(text: str, as_json: bool) -> str {
+    format_text_bytes(text, as_json).into_str_lossy()
+}
+
+// ============================================================================
+// Streaming O(depth) `bxml stats` + SecureMap HashDoS-safe tag histogram
+// ============================================================================
+
+priv struct StreamStatsState {
+    priv elements: u64
+    priv attributes: u64
+    priv max_depth: u64
+    priv tag_buf: std.bytes.Bytes
+    priv tag_starts: Vec<u64>
+    priv counts: std.SecureMap<Vec<u8>, u64>
+}
+
+priv fn count_tag_slice(mut counts: std.SecureMap<Vec<u8>, u64>, q: [u8]) {
+    if counts.index_of_slice_opt(q) is .Some(idx) {
+        counts.with_value_mut(idx, { mut c => c += 1 })
+    } else {
+        let key: Vec<u8> = Vec.with_capacity(q.len())
+        for i in 0..q.len() {
+            key.push(q[i])
+        }
+        counts.insert(move key, 1)
+    }
+}
+
+priv fn handle_stats_token(tok: xml.Token, buf: [u8], mut st: StreamStatsState) fails { ToolError } {
+    match tok.kind {
+        .StartTag => {
+            if st.tag_starts.len() >= MAX_XML_DEPTH {
+                fail .DepthExceeded { max_depth: MAX_XML_DEPTH }
+            }
+            let q = tok.qualified(buf)
+            st.tag_starts.push(st.tag_buf.len())
+            st.tag_buf.push_bytes(q)
+            let d = st.tag_starts.len()
+            if d > st.max_depth {
+                st.max_depth = d
+            }
+            st.elements += 1
+            st.attributes += tok.attr_count
+            count_tag_slice(mut st.counts, q)
+        },
+        .EmptyTag => {
+            if st.tag_starts.len() >= MAX_XML_DEPTH {
+                fail .DepthExceeded { max_depth: MAX_XML_DEPTH }
+            }
+            let d = st.tag_starts.len() + 1
+            if d > st.max_depth {
+                st.max_depth = d
+            }
+            let q = tok.qualified(buf)
+            st.elements += 1
+            st.attributes += tok.attr_count
+            count_tag_slice(mut st.counts, q)
+        },
+        .EndTag => {
+            let found = tok.qualified(buf)
+            if st.tag_starts.is_empty() {
+                fail .UnmatchedEndTag { found: std.text.from_utf8_lossy(found), at: tok.start }
+            }
+            let start = st.tag_starts.pop() ?? 0
+            let expected = st.tag_buf.view_range(start, st.tag_buf.len())
+            if !bytes_eq(expected, found) {
+                let exp_str = std.text.from_utf8_lossy(expected)
+                let fnd_str = std.text.from_utf8_lossy(found)
+                fail .MismatchedEndTag { expected: exp_str, found: fnd_str, at: tok.start }
+            }
+            st.tag_buf.truncate(start)
+        },
+        .Text | .Cdata | .Comment | .Pi | .Declaration => {},
+    }
+}
+
+priv fn drain_stats(mut scanner: xml.Scanner, mut st: StreamStatsState) fails { ToolError } {
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            e => fail .Scan(e),
+        }
+        match step {
+            .Token { token } => handle_stats_token(token, scanner.buffer(), mut st)?,
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+priv fn sort_tag_counts(mut tags: Vec<TagCount>) {
+    tags.sort_by { a, b =>
+        if a.count > b.count {
+            .Less
+        } else if a.count < b.count {
+            .Greater
+        } else {
+            std.text.cmp(a.tag, b.tag)
+        }
+    }
+}
+
+/// Streams XML stats from an arbitrary chunk producer (O(depth) + 64 KiB read buffer, zero file mmap RSS).
+pub fn stream_stats_from_chunks(
+    sip_key: std.crypto.SipKey,
+    read_chunk: (mut std.bytes.Bytes) -> u64 fails E,
+) -> XmlStats fails { E, ToolError } {
+    let scanner = xml.Scanner.new()
+    let st = StreamStatsState {
+        elements: 0,
+        attributes: 0,
+        max_depth: 0,
+        tag_buf: std.bytes.Bytes.with_capacity(256),
+        tag_starts: Vec.with_capacity(16),
+        counts: std.SecureMap.with_key(sip_key),
+    }
+    let chunk = std.bytes.Bytes.with_capacity(SCAN_CHUNK_BYTES)
+    let bom_checked = false
+    let bom_buf: [u8; 3] = [0u8; 3]
+    let bom_len: u64 = 0
+
+    loop {
+        chunk.clear()
+        let got = read_chunk(mut chunk)?
+        if got == 0 {
+            break
+        }
+        let view = chunk.view_of()
+        if !bom_checked {
+            let take = 3 - bom_len
+            let avail = view.len()
+            let copy_n = if avail < take { avail } else { take }
+            for i in 0..copy_n {
+                bom_buf[bom_len + i] = view[i]
+            }
+            bom_len += copy_n
+            if bom_len < 3 {
+                continue
+            }
+            bom_checked = true
+            let is_bom = bom_buf[0] == 0xEFu8 && bom_buf[1] == 0xBBu8 && bom_buf[2] == 0xBFu8
+            if !is_bom {
+                scanner.push(bom_buf[0..3])
+            }
+            if copy_n < avail {
+                scanner.push(view[copy_n..avail])
+            }
+        } else {
+            scanner.push(view)
+        }
+        drain_stats(mut scanner, mut st)?
+    }
+
+    if !bom_checked && bom_len > 0 {
+        scanner.push(bom_buf[0..bom_len])
+        drain_stats(mut scanner, mut st)?
+    }
+    scanner.finish()
+    drain_stats(mut scanner, mut st)?
+    if !st.tag_starts.is_empty() {
+        let start = st.tag_starts[st.tag_starts.len() - 1]
+        let unclosed = std.text.from_utf8_lossy(st.tag_buf.view_range(start, st.tag_buf.len()))
+        fail .UnclosedTag { tag: unclosed }
+    }
+    if st.elements == 0 {
+        fail .EmptyDocument
+    }
+    let tags: Vec<TagCount> = Vec.with_capacity(st.counts.len())
+    st.counts.for_each { k, v =>
+        tags.push(TagCount { tag: std.text.from_utf8_lossy(k.view_of()), count: v })
+    }
+    sort_tag_counts(mut tags)
+    XmlStats {
+        elements: st.elements,
+        unique_tags: tags.len(),
+        attributes: st.attributes,
+        max_depth: st.max_depth,
+        tags,
+    }
+}
+
+/// Computes XML stats in 100% O(depth) streaming memory using `std.SecureMap` (zero DOM).
+priv fn stream_stats_with_key(raw: [u8], sip_key: std.crypto.SipKey) -> XmlStats fails { ToolError } {
+    let data = strip_utf8_bom(raw)
+    let scanner = xml.Scanner.new()
+    let st = StreamStatsState {
+        elements: 0,
+        attributes: 0,
+        max_depth: 0,
+        tag_buf: std.bytes.Bytes.with_capacity(256),
+        tag_starts: Vec.with_capacity(16),
+        counts: std.SecureMap.with_key(sip_key),
+    }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let rem = data.len() - pos
+        let step_len = if rem > SCAN_CHUNK_BYTES { SCAN_CHUNK_BYTES } else { rem }
+        scanner.push(data[pos..(pos + step_len)])
+        drain_stats(mut scanner, mut st)?
+        pos += step_len
+    }
+    scanner.finish()
+    drain_stats(mut scanner, mut st)?
+    if !st.tag_starts.is_empty() {
+        let start = st.tag_starts[st.tag_starts.len() - 1]
+        let unclosed = std.text.from_utf8_lossy(st.tag_buf.view_range(start, st.tag_buf.len()))
+        fail .UnclosedTag { tag: unclosed }
+    }
+    if st.elements == 0 {
+        fail .EmptyDocument
+    }
+    let tags: Vec<TagCount> = Vec.with_capacity(st.counts.len())
+    st.counts.for_each { k, v =>
+        tags.push(TagCount { tag: std.text.from_utf8_lossy(k.view_of()), count: v })
+    }
+    sort_tag_counts(mut tags)
+    XmlStats {
+        elements: st.elements,
+        unique_tags: tags.len(),
+        attributes: st.attributes,
+        max_depth: st.max_depth,
+        tags,
+    }
+}
+
+priv fn walk_stats(
+    doc: XmlDoc,
+    idx: u64,
+    depth: u64,
+    mut max_depth: u64,
+    mut total_attrs: u64,
+    mut counts: std.SecureMap<str, u64>,
+) {
+    if depth > max_depth {
+        max_depth = depth
+    }
+    let node = doc.nodes[idx]
+    total_attrs += node.attrs.len()
+    if counts.index_of_str_opt(node.tag) is .Some(ci) {
+        counts.with_value_mut(ci, { mut c => c += 1 })
+    } else {
+        counts.insert(node.tag.clone(), 1)
+    }
+    for i in 0..node.children.len() {
+        walk_stats(doc, node.children[i], depth + 1, mut max_depth, mut total_attrs, mut counts)
+    }
+}
+
+/// Computes element count, tag histogram (count desc, tag asc), attribute count, and max depth.
+priv fn compute_stats_with_key(doc: XmlDoc, sip_key: std.crypto.SipKey) -> XmlStats {
+    let max_depth: u64 = 0
+    let total_attrs: u64 = 0
+    let counts: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key)
+    for i in 0..doc.roots.len() {
+        walk_stats(doc, doc.roots[i], 1, mut max_depth, mut total_attrs, mut counts)
+    }
+    let tags: Vec<TagCount> = Vec.with_capacity(counts.len())
+    counts.for_each { k, v =>
+        tags.push(TagCount { tag: k.clone(), count: v })
+    }
+    sort_tag_counts(mut tags)
+    XmlStats {
+        elements: doc.nodes.len(),
+        unique_tags: tags.len(),
+        attributes: total_attrs,
+        max_depth,
+        tags,
+    }
+}
+
+/// Formats `XmlStats` as bytes (compact text or JSON).
+pub fn format_stats_bytes(stats: XmlStats, as_json: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if as_json {
+        out.push_str("{\"elements\":")
+        out.push_u64(stats.elements)
+        out.push_str(",\"unique_tags\":")
+        out.push_u64(stats.unique_tags)
+        out.push_str(",\"attributes\":")
+        out.push_u64(stats.attributes)
+        out.push_str(",\"max_depth\":")
+        out.push_u64(stats.max_depth)
+        out.push_str(",\"tags\":[")
+        for i in 0..stats.tags.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"tag\":")
+            std.json.push_str(mut out, stats.tags[i].tag)
+            out.push_str(",\"count\":")
+            out.push_u64(stats.tags[i].count)
+            out.push_byte('}')
+        }
+        out.push_str("]}\n")
+    } else {
+        out.push_str("elements: ")
+        out.push_u64(stats.elements)
+        out.push_str("\nunique_tags: ")
+        out.push_u64(stats.unique_tags)
+        out.push_str("\nattributes: ")
+        out.push_u64(stats.attributes)
+        out.push_str("\nmax_depth: ")
+        out.push_u64(stats.max_depth)
+        out.push_byte('\n')
+        if !stats.tags.is_empty() {
+            out.push_str("tags:\n")
+            for i in 0..stats.tags.len() {
+                out.push_str("  ")
+                out.push_str(stats.tags[i].tag)
+                out.push_str(": ")
+                out.push_u64(stats.tags[i].count)
+                out.push_byte('\n')
+            }
+        }
+    }
+    out
+}
+
+/// Formats `XmlStats` as compact text or JSON.
+priv fn format_stats_output(stats: XmlStats, as_json: bool) -> str {
+    format_stats_bytes(stats, as_json).into_str_lossy()
+}

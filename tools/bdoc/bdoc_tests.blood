@@ -1,0 +1,188 @@
+/// Unit, GFM torture, offline link/task audit, and CLI contract tests for `bdoc`.
+namespace bdoc
+
+priv fn run_captured(args: Vec<str>, stdin_text: str, is_tty: bool) -> (u8, str, str) needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(is_tty)
+        if !stdin_text.is_empty() {
+            std.sys.Stdio.Capture.feed_text(stdin_text)
+        }
+        let rc = run_cli(args)
+        let out = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes().view_of())
+        let err = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes().view_of())
+        (rc, out, err)
+    }
+}
+
+test "bdoc toc ignores headings inside triple-backtick and quad-tilde fences and supports --max-level" {
+    let md_src = "# Top Title\n\nIntro text.\n\n```sh\n# Not A Heading\n## Also Not A Heading\n```\n\n~~~~markdown\n# Quad Tilde Not A Heading\n~~~~\n\n## Alpha Section\n\nBody A.\n\n### Child A1\n\nDeep body.\n\n## Alpha Section\n\nDuplicate heading gets deduplicated slug.\n"
+    provide { std.sys.MemFs() } {
+        std.sys.write_text("doc.md", md_src)?
+        let (rc, out, err) = run_captured(["toc", "doc.md", "--json"], "", false)
+        assert rc == 0u8
+        assert err.is_empty()
+        let v = std.json.Value.parse(out)?
+        assert v.get_view("heading_count") is .Some(hc) && hc.as_u64() == .Some(4)
+        assert !out.contains("Not A Heading")
+        assert !out.contains("Quad Tilde")
+        assert out.contains("\"slug\":\"top-title\"")
+        assert out.contains("\"slug\":\"alpha-section\"")
+        assert out.contains("\"slug\":\"child-a1\"")
+        assert out.contains("\"slug\":\"alpha-section-1\"")
+
+        let (rc2, out2, _) = run_captured(["toc", "doc.md", "--max-level", "2", "--json"], "", false)
+        assert rc2 == 0u8
+        let v2 = std.json.Value.parse(out2)?
+        assert v2.get_view("heading_count") is .Some(hc2) && hc2.as_u64() == .Some(3)
+        assert !out2.contains("child-a1")
+    }
+}
+
+test "bdoc slice extracts exact byte-faithful subtree, --no-children, CRLF, and exits 1 when missing" {
+    let crlf_doc = "# Root\r\n\r\nRoot intro.\r\n\r\n## Parent\r\n\r\nParent text.\r\n\r\n### Child\r\n\r\nChild text.\r\n\r\n## Next\r\n\r\nDone.\r\n"
+    provide { std.sys.MemFs() } {
+        std.sys.write_text("crlf.md", crlf_doc)?
+
+        // Full subtree slice preserves exact raw CRLF bytes!
+        let (rc_full, out_full, err_full) = run_captured(["slice", "crlf.md", "--section", "parent"], "", false)
+        assert rc_full == 0u8
+        assert err_full.is_empty()
+        assert out_full == "## Parent\r\n\r\nParent text.\r\n\r\n### Child\r\n\r\nChild text.\r\n\r\n"
+
+        // --no-children stops at ### Child.
+        let (rc_own, out_own, _) = run_captured(["slice", "crlf.md", "--section", "Parent", "--no-children"], "", false)
+        assert rc_own == 0u8
+        assert out_own == "## Parent\r\n\r\nParent text.\r\n\r\n"
+
+        // JSON mode carries exact byte-faithful content.
+        let (rc_json, out_json, _) = run_captured(["slice", "crlf.md", "--section", "child", "--json"], "", false)
+        assert rc_json == 0u8
+        let j = std.json.Value.parse(out_json)?
+        assert j.get_view("slug") is .Some(sl) && sl.as_str() == .Some("child")
+        assert j.get_view("content") is .Some(ct) && ct.as_str() == .Some("### Child\r\n\r\nChild text.\r\n\r\n")
+
+        // Missing section returns rc=1.
+        let (rc_miss, _, err_miss) = run_captured(["slice", "crlf.md", "--section", "nonexistent"], "", false)
+        assert rc_miss == 1u8
+        assert err_miss.contains("section not found")
+    }
+}
+
+test "bdoc tables extracts GFM pipe tables with alignments, escaped pipes, --section, and --index" {
+    let md_tbl = "# Metrics\n\n## Alpha\n\n| Name | Score | Status | Notes |\n| :--- | ---: | :---: | --- |\n| `a|b` | 99 | OK | escaped \\| pipe |\n| short |\n\n## Beta\n\n| Col1 | Col2 |\n| --- | --- |\n| x | y |\n"
+    provide { std.sys.MemFs() } {
+        std.sys.write_text("tbl.md", md_tbl)?
+        let (rc, out, err) = run_captured(["tables", "tbl.md", "--json"], "", false)
+        assert rc == 0u8
+        assert err.is_empty()
+        let j = std.json.Value.parse(out)?
+        assert j.get_view("table_count") is .Some(tc) && tc.as_u64() == .Some(2)
+        assert out.contains("\"alignments\":[\"left\",\"right\",\"center\",\"none\"]")
+        assert out.contains("a|b")
+        assert out.contains("escaped | pipe")
+
+        let (rc_sec, out_sec, _) = run_captured(["tables", "tbl.md", "--section", "beta", "--json"], "", false)
+        assert rc_sec == 0u8
+        let j2 = std.json.Value.parse(out_sec)?
+        assert j2.get_view("table_count") is .Some(tc2) && tc2.as_u64() == .Some(1)
+        assert out_sec.contains("\"Col1\"")
+        assert !out_sec.contains("\"Score\"")
+
+        let (rc_idx, out_idx, _) = run_captured(["tables", "tbl.md", "--index", "1", "--json"], "", false)
+        assert rc_idx == 0u8
+        assert out_idx.contains("\"Col1\"")
+
+        let (rc_oob, _, _) = run_captured(["tables", "tbl.md", "--index", "9", "--json"], "", false)
+        assert rc_oob == 1u8
+    }
+}
+
+test "bdoc check audits relative links, file:// links, #Lstart-Lend bounds, anchors, external links, and tasks offline" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.create_dir("docs")?
+        std.sys.write_text("docs/code.txt", "line1\nline2\nline3\nline4\nline5\n")?
+        std.sys.write_text("root_doc.md", "root line 1\nroot line 2\n")?
+        std.sys.write_text(
+            "docs/ok.md",
+            "# Guide\n\n## Details\n\n- [ ] Open item 1\n- [ ] Open item 2\n- [x] Done item 1\n- [X] Done item 2\n\nLinks: [code](code.txt#L2-L4), [single](code.txt#L5), [abs](/root_doc.md#L1-L2), [self](#details), [self-line](#L1-L3), [ext](https://example.invalid/never-fetched), [http](http://example.invalid/x).\n\n```md\n[ignored-in-fence](does-not-exist.md#L999)\n```\n",
+        )?
+
+        let (rc_ok, out_ok, err_ok) = run_captured(["check", "docs/ok.md", "--root", ".", "--json"], "", false)
+        assert rc_ok == 0u8
+        assert err_ok.is_empty()
+        let v_ok = std.json.Value.parse(out_ok)?
+        assert v_ok.get_view("ok") is .Some(okv) && okv.as_bool() == .Some(true)
+        assert v_ok.get_view("external_links") is .Some(extv) && extv.as_u64() == .Some(2)
+        assert v_ok.get_view("local_links") is .Some(locv) && locv.as_u64() == .Some(5)
+        assert v_ok.get_view("tasks_open") is .Some(opv) && opv.as_u64() == .Some(2)
+        assert v_ok.get_view("tasks_done") is .Some(dnv) && dnv.as_u64() == .Some(2)
+
+        // Broken cases: missing relative file, out-of-bounds #L1-L99, inverted #L4-L2, missing file://, malformed file: URIs, broken #anchor.
+        std.sys.write_text(
+            "docs/bad.md",
+            "# Bad\n\n[miss](nope.md)\n[oob](code.txt#L1-L99)\n[inv](code.txt#L4-L2)\n[uri](file:///nonexistent_bdoc_test_file_xyz)\n[bad-utf8-uri](file:a\u{00e9}\u{00e9})\n[bad-ascii-uri](file:xx/etc/hosts)\n[anc](#missing-section)\n",
+        )?
+        let (rc_bad, out_bad, _) = run_captured(["check", "docs/bad.md", "--json"], "", false)
+        assert rc_bad == 1u8
+        let v_bad = std.json.Value.parse(out_bad)?
+        assert v_bad.get_view("ok") is .Some(okb) && okb.as_bool() == .Some(false)
+        assert v_bad.get_view("broken_links") is .Some(brk) && brk.as_u64() == .Some(7)
+        assert out_bad.contains("missing_file")
+        assert out_bad.contains("line_out_of_bounds")
+        assert out_bad.contains("invalid_line_range")
+        assert out_bad.contains("invalid_file_uri")
+        assert out_bad.contains("broken_anchor")
+
+        // P2 #15 regression: percent-encoded #fragment decoded before #Lstart-Lend validation,
+        // and protocol-relative //example.invalid/a classified as external (0 broken, 0 net I/O).
+        std.sys.write_text(
+            "docs/p2_15.md",
+            "# Check\n\n[pct-oob](/root_doc.md#%4C9999)\n[proto-rel](//example.invalid/a)\n",
+        )?
+        let (rc_p15, out_p15, _) = run_captured(["check", "docs/p2_15.md", "--root", ".", "--json"], "", false)
+        assert rc_p15 == 1u8
+        let v_p15 = std.json.Value.parse(out_p15)?
+        assert v_p15.get_view("external_links") is .Some(e15) && e15.as_u64() == .Some(1)
+        assert v_p15.get_view("broken_links") is .Some(b15) && b15.as_u64() == .Some(1)
+        assert out_p15.contains("line_out_of_bounds")
+    }
+}
+
+test "bdoc strict CLI contract: -- terminator, --json=true|false, stdin, TTY reject, bad flags, broken pipe" {
+    provide { std.sys.MemFs() } {
+        let (rc_dash, _, _) = run_captured(["--", "--help"], "", false)
+        assert rc_dash == 2u8
+
+        let (rc_toc_dash, _, _) = run_captured(["toc", "--", "--help"], "", false)
+        assert rc_toc_dash == 2u8
+
+        let (rc_bad_json, _, _) = run_captured(["toc", "--json=nope", "-"], "# Hi\n", false)
+        assert rc_bad_json == 2u8
+
+        let (rc_bad_lvl, _, _) = run_captured(["toc", "--max-level", "0", "-"], "# Hi\n", false)
+        assert rc_bad_lvl == 2u8
+
+        let (rc_no_sec, _, _) = run_captured(["slice", "-"], "# Hi\n", false)
+        assert rc_no_sec == 2u8
+
+        let (rc_tty, _, _) = run_captured(["toc"], "", true)
+        assert rc_tty == 2u8
+
+        // Piped stdin works with '-' and with omitted FILE.
+        let (rc_in, out_in, _) = run_captured(["toc", "-", "--json=true"], "# Stdin Heading\n", false)
+        assert rc_in == 0u8
+        assert out_in.contains("\"slug\":\"stdin-heading\"")
+
+        let (rc_jf, out_jf, _) = run_captured(["toc", "--json=false"], "# Stdin Text\n", false)
+        assert rc_jf == 0u8
+        assert !out_jf.starts_with("{")
+        assert out_jf.contains("H1 Stdin Text")
+
+        // Broken pipe exits cleanly with 0.
+        let rc_bp = provide { std.sys.Stdio.BrokenPipe } {
+            std.sys.write_text("p.md", "# Pipe\n")?
+            run_cli(["toc", "p.md", "--json"])
+        }
+        assert rc_bp == 0u8
+    }
+}

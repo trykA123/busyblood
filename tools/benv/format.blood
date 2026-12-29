@@ -1,0 +1,377 @@
+/// Compact JSON and human-readable text formatters for `benv` (strictly metadata-only).
+namespace benv
+
+@inline(never)
+priv fn w_s(mut out: std.bytes.Bytes, s: str) { out.push_str(s) }
+
+@inline(never)
+priv fn w_b(mut out: std.bytes.Bytes, b: u8) { out.push_byte(b) }
+
+@inline(never)
+priv fn w_u64(mut out: std.bytes.Bytes, v: u64) { out.push_u64(v) }
+
+@inline(never)
+priv fn w_jstr(mut out: std.bytes.Bytes, s: str) { std.json.push_str(mut out, s) }
+
+@inline(never)
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str, first: bool) {
+    if !first { w_b(mut out, ',') }
+    w_jstr(mut out, key)
+    w_b(mut out, ':')
+    w_jstr(mut out, val)
+}
+
+@inline(never)
+priv fn push_json_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64, first: bool) {
+    if !first { w_b(mut out, ',') }
+    w_jstr(mut out, key)
+    w_b(mut out, ':')
+    w_u64(mut out, val)
+}
+
+@inline(never)
+priv fn push_json_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool, first: bool) {
+    if !first { w_b(mut out, ',') }
+    w_jstr(mut out, key)
+    w_b(mut out, ':')
+    w_s(mut out, if val { "true" } else { "false" })
+}
+
+@inline(never)
+priv fn push_json_key(mut out: std.bytes.Bytes, key: str, first: bool) {
+    if !first { w_b(mut out, ',') }
+    w_jstr(mut out, key)
+    w_b(mut out, ':')
+}
+
+@inline(never)
+priv fn push_json_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    w_b(mut out, '[')
+    for i in 0..items.len {
+        if i > 0 { w_b(mut out, ',') }
+        w_jstr(mut out, items[i])
+    }
+    w_b(mut out, ']')
+}
+
+@inline(never)
+priv fn push_meta_fields(mut out: std.bytes.Bytes, meta: ValueMeta) {
+    push_json_kv_str(mut out, "shape", meta.shape.as_str(), false)
+    if meta.url_scheme is .Some(scheme) {
+        push_json_kv_str(mut out, "url_scheme", scheme, false)
+    }
+    push_json_kv_bool(mut out, "has_userinfo_warning", meta.has_userinfo_warning, false)
+    push_json_kv_u64(mut out, "byte_len", meta.byte_len, false)
+    push_json_key(mut out, "warnings", false)
+    push_json_str_array(mut out, meta.warnings.view_of())
+}
+
+@inline(never)
+priv fn push_parse_error_json(mut out: std.bytes.Bytes, pe: SafeParseError) {
+    w_b(mut out, '{')
+    push_json_kv_str(mut out, "file", pe.file, true)
+    push_json_kv_u64(mut out, "line", pe.line, false)
+    push_json_kv_u64(mut out, "col", pe.col, false)
+    push_json_kv_str(mut out, "key", pe.key, false)
+    push_json_kv_str(mut out, "kind", pe.kind, false)
+    push_json_kv_str(mut out, "message", pe.message, false)
+    w_b(mut out, '}')
+}
+
+@inline(never)
+priv fn push_diff_key_ref_json(mut out: std.bytes.Bytes, item: DiffKeyRef) {
+    w_b(mut out, '{')
+    push_json_kv_str(mut out, "key", item.key, true)
+    push_json_kv_u64(mut out, "line", item.line, false)
+    push_json_kv_str(mut out, "shape", item.shape.as_str(), false)
+    if item.url_scheme is .Some(s) {
+        push_json_kv_str(mut out, "url_scheme", s, false)
+    }
+    w_b(mut out, '}')
+}
+
+/// Formats `benv check` results as compact JSON.
+@cold
+pub fn format_check_json(audits: [FileAudit]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let all_ok = true
+    let total_keys: u64 = 0
+    let total_issues: u64 = 0
+    for i in 0..audits.len {
+        if !audits[i].ok { all_ok = false }
+        total_keys += audits[i].key_count
+        total_issues += audits[i].issues.len()
+    }
+    out.push_byte('{')
+    push_json_kv_bool(mut out, "ok", all_ok, true)
+    push_json_kv_u64(mut out, "file_count", audits.len, false)
+    push_json_kv_u64(mut out, "total_keys", total_keys, false)
+    push_json_kv_u64(mut out, "total_issues", total_issues, false)
+    push_json_key(mut out, "files", false)
+    out.push_byte('[')
+    for i in 0..audits.len {
+        if i > 0 { out.push_byte(',') }
+        let a = audits[i]
+        out.push_byte('{')
+        push_json_kv_str(mut out, "file", a.file, true)
+        push_json_kv_str(mut out, "format", a.format, false)
+        push_json_kv_bool(mut out, "ok", a.ok, false)
+        push_json_kv_u64(mut out, "key_count", a.key_count, false)
+        push_json_kv_u64(mut out, "duplicate_count", a.duplicate_count, false)
+        push_json_kv_u64(mut out, "empty_count", a.empty_count, false)
+        push_json_kv_u64(mut out, "placeholder_count", a.placeholder_count, false)
+        push_json_kv_u64(mut out, "warning_count", a.warning_count, false)
+        push_json_kv_u64(mut out, "error_count", a.error_count, false)
+
+        push_json_key(mut out, "parse_errors", false)
+        out.push_byte('[')
+        for j in 0..a.parse_errors.len() {
+            if j > 0 { out.push_byte(',') }
+            push_parse_error_json(mut out, a.parse_errors[j])
+        }
+        out.push_byte(']')
+
+        push_json_key(mut out, "entries", false)
+        out.push_byte('[')
+        for j in 0..a.entries.len() {
+            if j > 0 { out.push_byte(',') }
+            let e = a.entries[j]
+            out.push_byte('{')
+            push_json_kv_str(mut out, "key", e.display_key, true)
+            push_json_kv_u64(mut out, "line", e.line, false)
+            push_meta_fields(mut out, e.meta)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+
+        push_json_key(mut out, "issues", false)
+        out.push_byte('[')
+        for j in 0..a.issues.len() {
+            if j > 0 { out.push_byte(',') }
+            let iss = a.issues[j]
+            out.push_byte('{')
+            push_json_kv_str(mut out, "file", iss.file, true)
+            push_json_kv_u64(mut out, "line", iss.line, false)
+            push_json_kv_str(mut out, "location", format_origin_str(iss.file, iss.line), false)
+            push_json_kv_str(mut out, "key", iss.key, false)
+            push_json_kv_str(mut out, "kind", iss.kind, false)
+            push_json_kv_str(mut out, "message", iss.message, false)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.push_byte('\n')
+    out
+}
+
+/// Formats `benv check` results as concise human-readable text with zero raw values.
+@cold
+pub fn format_check_text(audits: [FileAudit]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    for i in 0..audits.len {
+        let a = audits[i]
+        let status = if a.ok { "ok" } else { "issues" }
+        out.push_str("${a.file} (${a.format}): $status, keys=${a.key_count}, duplicates=${a.duplicate_count}, empty=${a.empty_count}, placeholders=${a.placeholder_count}, errors=${a.error_count}\n")
+        for j in 0..a.issues.len() {
+            let iss = a.issues[j]
+            let loc = format_origin_str(iss.file, iss.line)
+            if iss.key.is_empty() {
+                out.push_str("  $loc [${iss.kind}] ${iss.message}\n")
+            } else {
+                out.push_str("  $loc ${iss.key} [${iss.kind}] ${iss.message}\n")
+            }
+        }
+    }
+    out
+}
+
+/// Formats `benv diff` results as compact JSON.
+@cold
+pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    push_json_kv_str(mut out, "target", rep.target, true)
+    push_json_kv_str(mut out, "template", rep.template, false)
+    push_json_kv_bool(mut out, "in_sync", rep.in_sync, false)
+
+    push_json_key(mut out, "missing_keys", false)
+    out.push_byte('[')
+    for i in 0..rep.missing_keys.len() {
+        if i > 0 { out.push_byte(',') }
+        push_diff_key_ref_json(mut out, rep.missing_keys[i])
+    }
+    out.push_byte(']')
+
+    push_json_key(mut out, "extra_keys", false)
+    out.push_byte('[')
+    for i in 0..rep.extra_keys.len() {
+        if i > 0 { out.push_byte(',') }
+        push_diff_key_ref_json(mut out, rep.extra_keys[i])
+    }
+    out.push_byte(']')
+
+    push_json_key(mut out, "empty_in_target", false)
+    out.push_byte('[')
+    for i in 0..rep.empty_in_target.len() {
+        if i > 0 { out.push_byte(',') }
+        push_diff_key_ref_json(mut out, rep.empty_in_target[i])
+    }
+    out.push_byte(']')
+
+    push_json_key(mut out, "placeholder_in_target", false)
+    out.push_byte('[')
+    for i in 0..rep.placeholder_in_target.len() {
+        if i > 0 { out.push_byte(',') }
+        push_diff_key_ref_json(mut out, rep.placeholder_in_target[i])
+    }
+    out.push_byte(']')
+
+    push_json_key(mut out, "shape_mismatch", false)
+    out.push_byte('[')
+    for i in 0..rep.shape_mismatch.len() {
+        if i > 0 { out.push_byte(',') }
+        let m = rep.shape_mismatch[i]
+        out.push_byte('{')
+        push_json_kv_str(mut out, "key", m.key, true)
+        push_json_kv_u64(mut out, "target_line", m.target_line, false)
+        push_json_kv_u64(mut out, "template_line", m.template_line, false)
+        push_json_kv_str(mut out, "target_shape", m.target_shape.as_str(), false)
+        push_json_kv_str(mut out, "template_shape", m.template_shape.as_str(), false)
+        if m.target_url_scheme is .Some(s) {
+            push_json_kv_str(mut out, "target_url_scheme", s, false)
+        }
+        if m.template_url_scheme is .Some(s) {
+            push_json_kv_str(mut out, "template_url_scheme", s, false)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.push_byte('\n')
+    out
+}
+
+/// Formats `benv diff` results as concise text with zero raw values.
+@cold
+pub fn format_diff_text(rep: DiffReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    if rep.in_sync {
+        out.push_str("in-sync: ${rep.target} matches ${rep.template}\n")
+        return out
+    }
+    out.push_str("drift: ${rep.target} vs ${rep.template}\n")
+    for i in 0..rep.missing_keys.len() {
+        let item = rep.missing_keys[i]
+        out.push_str("  missing: ${item.key} (template:${item.line}, shape=${item.shape.as_str()})\n")
+    }
+    for i in 0..rep.extra_keys.len() {
+        let item = rep.extra_keys[i]
+        out.push_str("  extra: ${item.key} (target:${item.line}, shape=${item.shape.as_str()})\n")
+    }
+    for i in 0..rep.empty_in_target.len() {
+        let item = rep.empty_in_target[i]
+        out.push_str("  empty: ${item.key} (target:${item.line}, shape=${item.shape.as_str()})\n")
+    }
+    for i in 0..rep.placeholder_in_target.len() {
+        let item = rep.placeholder_in_target[i]
+        out.push_str("  placeholder: ${item.key} (target:${item.line}, shape=${item.shape.as_str()})\n")
+    }
+    for i in 0..rep.shape_mismatch.len() {
+        let m = rep.shape_mismatch[i]
+        out.push_str("  shape_mismatch: ${m.key} (target=${m.target_shape.as_str()}, template=${m.template_shape.as_str()})\n")
+    }
+    out
+}
+
+/// Formats `benv layers` results as compact JSON.
+@cold
+pub fn format_layers_json(rep: LayersReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    push_json_key(mut out, "files", true)
+    push_json_str_array(mut out, rep.files.view_of())
+    push_json_kv_u64(mut out, "key_count", rep.key_count, false)
+    push_json_key(mut out, "entries", false)
+    out.push_byte('[')
+    for i in 0..rep.entries.len() {
+        if i > 0 { out.push_byte(',') }
+        let e = rep.entries[i]
+        out.push_byte('{')
+        push_json_kv_str(mut out, "key", e.key, true)
+        push_json_kv_str(mut out, "origin", e.origin, false)
+        push_json_kv_str(mut out, "file", e.file, false)
+        push_json_kv_u64(mut out, "line", e.line, false)
+        push_meta_fields(mut out, e.meta)
+        push_json_key(mut out, "overridden", false)
+        push_json_str_array(mut out, e.overridden.view_of())
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.push_byte('\n')
+    out
+}
+
+/// Formats `benv layers` results as concise text with zero raw values.
+@cold
+pub fn format_layers_text(rep: LayersReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("layers (${rep.files.len()} files, ${rep.key_count} keys):\n")
+    for i in 0..rep.entries.len() {
+        let e = rep.entries[i]
+        out.push_str("  ${e.key} origin=${e.origin} shape=${e.meta.shape.as_str()}")
+        if e.meta.url_scheme is .Some(scheme) {
+            out.push_str("($scheme)")
+        }
+        out.push_str(" len=${e.meta.byte_len}")
+        if e.meta.has_userinfo_warning {
+            out.push_str(" [userinfo_warning]")
+        }
+        if !e.overridden.is_empty() {
+            out.push_str(" overrides=[")
+            for j in 0..e.overridden.len() {
+                if j > 0 { out.push_str(", ") }
+                out.push_str(e.overridden[j])
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Formats parse errors safely as JSON or text (zero raw value echo).
+@cold
+pub fn format_parse_errors_json(errors: [SafeParseError]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    push_json_kv_bool(mut out, "ok", false, true)
+    push_json_key(mut out, "parse_errors", false)
+    out.push_byte('[')
+    for i in 0..errors.len {
+        if i > 0 { out.push_byte(',') }
+        push_parse_error_json(mut out, errors[i])
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.push_byte('\n')
+    out
+}
+
+pub fn format_parse_error_line(pe: SafeParseError) -> str {
+    let loc = format_origin_str(pe.file, pe.line)
+    if pe.col > 0 && pe.line > 0 {
+        if pe.key.is_empty() {
+            "benv: $loc:${pe.col}: [${pe.kind}] ${pe.message}"
+        } else {
+            "benv: $loc:${pe.col} (${pe.key}): [${pe.kind}] ${pe.message}"
+        }
+    } else if pe.key.is_empty() {
+        "benv: $loc: [${pe.kind}] ${pe.message}"
+    } else {
+        "benv: $loc (${pe.key}): [${pe.kind}] ${pe.message}"
+    }
+}

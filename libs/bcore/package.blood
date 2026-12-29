@@ -1,0 +1,10 @@
+/// bcore: pure shared status types, CLI/usage errors, formatting helpers, and I/O error formatting.
+Package {
+    name: "bcore"
+    src: "."
+    caps: []
+    test_caps: []
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../btest" }, caps: [] }
+    ]
+}

@@ -1,0 +1,693 @@
+/// Unified streaming TAR, TAR.GZ, and TAR.ZST inspector and auditor over `pkg/tar` + `std.compress`.
+///
+/// Uses one concrete `StreamSource` and one `TarSink` enum so `tar.Reader`, `gzip.Decoder`, and
+/// `zstd.Decoder` loops are compiled once without closure monomorphization bloat.
+namespace barc
+
+priv const TAR_BLOCK: u64 = 512u64
+priv const ZSTD_MAX_WINDOW: u64 = 8_388_608u64
+
+@derive(Copy, Eq)
+pub enum StreamKind {
+    Stdin
+    FdPread
+    FdSeq
+    Mem
+}
+
+/// Concrete sequential byte stream source (stdin, seekable fd, sequential fd, or in-memory slice).
+pub struct StreamSource {
+    pub kind: StreamKind,
+    pub path: str,
+    pub fd: Option<view std.os.Fd>,
+    pub foff: u64,
+    pub mem: [u8],
+    pub mem_off: u64,
+}
+
+priv fn stream_read_next(mut src: StreamSource, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    match src.kind {
+        .Stdin => std.sys.Stdio.read_in(mut into) catch { e => fail .Io { msg: bcore.format_io_error(e) } },
+        .FdPread => {
+            let .Some(fd) = src.fd else { return 0 }
+            let n = std.sys.Fs.read_at(fd, src.foff, STREAM_CHUNK, mut into) catch {
+                e => fail .Io { msg: bcore.format_io_error_with_path(e, src.path) }
+            }
+            src.foff += n
+            n
+        },
+        .FdSeq => {
+            let .Some(fd) = src.fd else { return 0 }
+            std.sys.Fs.read_some(fd, mut into) catch {
+                e => fail .Io { msg: bcore.format_io_error_with_path(e, src.path) }
+            }
+        },
+        .Mem => {
+            if src.mem_off >= src.mem.len { return 0 }
+            let avail = src.mem.len - src.mem_off
+            let take = if avail < STREAM_CHUNK { avail } else { STREAM_CHUNK }
+            into.push_bytes(src.mem[src.mem_off..src.mem_off + take])
+            src.mem_off += take
+            take
+        },
+    }
+}
+
+priv fn tar_kind_to_entry(k: tar.Kind) -> EntryKind {
+    match k {
+        .Regular => .File,
+        .Directory => .Dir,
+        .Symlink => .Symlink,
+        .Hardlink => .Other,
+    }
+}
+
+@cold
+priv fn format_tar_error(e: tar.Error) -> str {
+    match e {
+        .Truncated { at } => "truncated tar archive at byte $at",
+        .Checksum { at } => "invalid tar header checksum at byte $at",
+        .BadNumber { at, .. } => "invalid tar numeric field at byte $at",
+        .NumberOverflow { at, .. } => "tar numeric field overflow at byte $at",
+        .BadMagic { at } => "unrecognized tar magic at byte $at",
+        .UnsupportedType { at, flag } => "unsupported tar entry typeflag $flag at byte $at",
+        .EntryOverrun { declared, written } => "tar entry overrun ($written > $declared)",
+        .EntryUnderrun { declared, written } => "tar entry underrun ($written < $declared)",
+        .TooLarge { at, len, cap, .. } => "tar metadata/entry exceeds cap ($len > $cap) at byte $at",
+        .PaxMalformed { at } => "malformed PAX/GNU tar metadata at byte $at",
+        .PathRejected { at, .. } => "tar path rejected at byte $at",
+        .LinkRejected { at, .. } => "tar link rejected at byte $at",
+        .WrongState { at } => "unexpected trailing data after tar end-of-archive at byte $at",
+    }
+}
+
+@cold
+priv fn format_gzip_error(e: std.compress.gzip.Error) -> str {
+    match e {
+        .BadMagic => "invalid gzip magic",
+        .Corrupt => "corrupt gzip stream",
+        .Truncated => "truncated gzip stream",
+        .ChecksumMismatch => "gzip CRC32/ISIZE checksum mismatch",
+        .OutputTooLarge => "gzip stream exceeded output limit",
+    }
+}
+
+@cold
+priv fn format_zstd_error(e: std.compress.zstd.Error) -> str {
+    match e {
+        .BadMagic => "invalid zstd frame magic",
+        .Corrupt => "corrupt zstd stream",
+        .OutputTooLarge => "zstd stream exceeded output limit",
+        .UnsupportedDict => "zstd archive requires external dictionary",
+        .DictMismatch => "zstd dictionary mismatch",
+        .WindowTooLarge => "zstd window exceeds 8 MiB streaming cap",
+        .ChecksumMismatch => "zstd content checksum mismatch",
+        .Truncated => "truncated zstd stream",
+    }
+}
+
+/// Scans PAX records `<len> <key>=<val>\n` inside `body` for `path=` or `linkpath=` with NUL.
+priv fn pax_body_nul_name(body: [u8]) -> Option<str> {
+    let cur: u64 = 0
+    while cur < body.len {
+        let sp = std.bytes.find_byte(body, cur, body.len, ' ')
+        if sp >= body.len || sp == cur || sp - cur > 18 { break }
+        let max_len = body.len - cur
+        let rec_len: u64 = 0
+        let valid_len = for d in cur..sp {
+            let c = body[d]
+            if c < '0' || c > '9' { break false }
+            let digit = (c - '0').to_u64()
+            if rec_len > max_len / 10 { break false }
+            let next_len = rec_len * 10
+            if digit > max_len - next_len { break false }
+            rec_len = next_len + digit
+        } else { true }
+        if !valid_len || rec_len < 4 || rec_len > max_len { break }
+        let rec_end = cur + rec_len
+        let eq = std.bytes.find_byte(body, sp + 1, rec_end, '=')
+        if eq < rec_end {
+            let key = body[sp + 1..eq]
+            let val_end = if rec_end > eq + 1 && body[rec_end - 1] == '\n' { rec_end - 1 } else { rec_end }
+            let val = body[eq + 1..val_end]
+            let is_path_key = std.bytes.eq(key, b"path") || std.bytes.eq(key, b"linkpath")
+            if is_path_key && bytes_have_nul(val) {
+                return .Some(sanitize_path_bytes(val))
+            }
+        }
+        cur = rec_end
+    }
+    .None
+}
+
+/// Checks if a buffered PAX (`'x'`/`'g'`) or GNU (`'L'`/`'K'`) metadata block inside `buf`
+/// contains an interior NUL byte in `path=`/`linkpath=` or GNU long name/link body.
+@cold
+priv fn raw_tar_buf_has_nul_name(buf: [u8]) -> Option<str> {
+    if buf.len < TAR_BLOCK {
+        return pax_body_nul_name(buf)
+    }
+    let off: u64 = 0
+    while off + TAR_BLOCK <= buf.len {
+        let kf = buf[off + 156]
+        if kf == 'x' || kf == 'g' || kf == 'L' || kf == 'K' {
+            let sz: u64 = 0
+            let ok = true
+            let i: u64 = 124
+            while i < 136 && buf[off + i] == ' ' { i += 1 }
+            while i < 136 {
+                let c = buf[off + i]
+                if c == 0u8 || c == ' ' { break }
+                if c < '0' || c > '7' { ok = false; break }
+                if sz > 65_536 { ok = false; break }
+                sz = (sz << 3u64) | (c - '0').to_u64()
+                i += 1
+            }
+            if ok && sz > 0 && sz <= 65_536 && off + TAR_BLOCK + sz <= buf.len {
+                let body = buf[off + TAR_BLOCK..off + TAR_BLOCK + sz]
+                if kf == 'L' || kf == 'K' {
+                    let end = body.len
+                    while end > 0 && body[end - 1] == 0u8 { end -= 1 }
+                    if end > 0 && bytes_have_nul(body[0..end]) {
+                        return .Some(sanitize_path_bytes(body[0..end]))
+                    }
+                } else if pax_body_nul_name(body) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+        }
+        off += TAR_BLOCK
+    }
+    pax_body_nul_name(buf)
+}
+
+/// Checks if a fixed USTAR/GNU 100-byte name or linkname hides non-NUL bytes after an interior NUL.
+priv fn fixed_field_has_hidden_nul(field: [u8]) -> bool {
+    let first_nul = std.bytes.find_byte(field, 0, field.len, 0u8)
+    if first_nul == 0 || first_nul >= field.len { return false }
+    for i in first_nul + 1..field.len {
+        if field[i] != 0u8 { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct TarAuditTracker {
+    pub in_entry: bool = false,
+    pub saw_end: bool = false,
+    pub saw_any_entry: bool = false,
+}
+
+/// Unified mutable sink driving either `inspect` or `audit` through a single compiled pipeline.
+pub struct TarSink {
+    pub is_audit: bool,
+    pub acc: InspectAcc,
+    pub st: AuditState,
+    pub trk: TarAuditTracker,
+}
+
+/// Creates a `TarSink` configured for `inspect`.
+pub fn TarSink.for_inspect(move acc: InspectAcc, key: std.crypto.SipKey) -> TarSink {
+    TarSink {
+        is_audit: false,
+        acc,
+        st: AuditState.new(.Tar, "", AuditOpts {}, key),
+        trk: TarAuditTracker {},
+    }
+}
+
+/// Creates a `TarSink` configured for `audit`.
+pub fn TarSink.for_audit(move st: AuditState, key: std.crypto.SipKey) -> TarSink {
+    TarSink {
+        is_audit: true,
+        acc: InspectAcc.new(.Tar, "", InspectOpts { top_n: 0, prefix: .None }, key),
+        st,
+        trk: TarAuditTracker {},
+    }
+}
+
+priv fn sink_add_wire(mut sink: TarSink, n: u64) {
+    if sink.is_audit {
+        sink.st.archive_bytes = sat_add(sink.st.archive_bytes, n)
+    } else {
+        sink.acc.archive_bytes = sat_add(sink.acc.archive_bytes, n)
+    }
+}
+
+priv fn sink_set_wire(mut sink: TarSink, n: u64) {
+    if sink.is_audit {
+        sink.st.archive_bytes = n
+    } else {
+        sink.acc.archive_bytes = n
+    }
+}
+
+priv fn sink_check_budget(mut sink: TarSink, decomp_out: u64) -> bool {
+    if !sink.is_audit { return false }
+    sink.st.check_stream_budget(sink.st.archive_bytes, decomp_out)
+    sink.st.stop_early
+}
+
+priv struct RawTarNulAuditor {
+    pub hdr: std.bytes.Bytes,
+    pub skip_rem: u64,
+    pub zero_blocks: u64,
+    pub done: bool,
+}
+
+priv fn RawTarNulAuditor.new() -> RawTarNulAuditor {
+    RawTarNulAuditor {
+        hdr: std.bytes.Bytes.with_capacity(TAR_BLOCK),
+        skip_rem: 0,
+        zero_blocks: 0,
+        done: false,
+    }
+}
+
+priv fn parse_raw_tar_size(field: [u8]) -> Option<u64> {
+    if field.len != 12 { return .None }
+    if (field[0] & 0x80u8) != 0u8 {
+        // GNU base-256 positive integer encoding
+        if field[0] != 0x80u8 { return .None }
+        let v: u64 = 0
+        for i in 4..12 {
+            v = (v << 8u64) | field[i].to_u64()
+        }
+        return .Some(v)
+    }
+    let i: u64 = 0
+    while i < 12 && (field[i] == ' ' || field[i] == 0u8) { i += 1 }
+    let v: u64 = 0
+    let any = false
+    while i < 12 && field[i] >= '0' && field[i] <= '7' {
+        any = true
+        if v > (std.u64.MAX >> 3u64) { return .None }
+        v = (v << 3u64) | (field[i] - '0').to_u64()
+        i += 1
+    }
+    if !any { .Some(0) } else { .Some(v) }
+}
+
+priv fn raw_tar_block_is_zero(block: [u8]) -> bool {
+    for i in 0..block.len {
+        if block[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn sink_audit_raw_header_block(mut sink: TarSink, block: [u8]) {
+    if !sink.is_audit || block.len < TAR_BLOCK { return }
+    if fixed_field_has_hidden_nul(block[0..100]) {
+        let stop = std.bytes.find_byte(block, 0, 100, 0u8)
+        sink.st.add_finding(.NulByte, sanitize_path_bytes(block[0..stop]), "fixed tar name field contains non-zero bytes after NUL")
+    }
+    if fixed_field_has_hidden_nul(block[157..257]) {
+        let stop = std.bytes.find_byte(block, 157, 257, 0u8)
+        sink.st.add_finding(.NulByte, sanitize_path_bytes(block[157..stop]), "fixed tar linkname field contains non-zero bytes after NUL")
+    }
+    // USTAR (magic "ustar") defines a 155-byte filename prefix field at bytes 345..500.
+    let is_ustar = block[257] == 'u' && block[258] == 's' && block[259] == 't' && block[260] == 'a' && block[261] == 'r'
+    if is_ustar && fixed_field_has_hidden_nul(block[345..500]) {
+        let stop = std.bytes.find_byte(block, 345, 500, 0u8)
+        sink.st.add_finding(.NulByte, sanitize_path_bytes(block[345..stop]), "fixed tar ustar prefix field contains non-zero bytes after NUL")
+    }
+}
+
+priv fn raw_tar_feed(mut aud: RawTarNulAuditor, mut sink: TarSink, chunk: [u8]) {
+    if !sink.is_audit || aud.done || chunk.len == 0 { return }
+    let pos: u64 = 0
+    while pos < chunk.len && !aud.done {
+        if aud.skip_rem > 0 {
+            let avail = chunk.len - pos
+            let take = if avail < aud.skip_rem { avail } else { aud.skip_rem }
+            aud.skip_rem -= take
+            pos += take
+            continue
+        }
+        let need = TAR_BLOCK - aud.hdr.len()
+        let avail = chunk.len - pos
+        let take = if avail < need { avail } else { need }
+        aud.hdr.push_bytes(chunk[pos..pos + take])
+        pos += take
+        if aud.hdr.len() == TAR_BLOCK {
+            let blk = aud.hdr.view_of()
+            if raw_tar_block_is_zero(blk) {
+                aud.zero_blocks += 1
+                if aud.zero_blocks >= 2 { aud.done = true }
+            } else {
+                aud.zero_blocks = 0
+                sink_audit_raw_header_block(mut sink, blk)
+                if parse_raw_tar_size(blk[124..136]) is .Some(sz) {
+                    let rem = sz % TAR_BLOCK
+                    let pad = if rem == 0 { 0 } else { TAR_BLOCK - rem }
+                    aud.skip_rem = sat_add(sz, pad)
+                } else {
+                    aud.done = true
+                }
+            }
+            aud.hdr.clear()
+        }
+    }
+}
+
+priv fn raw_tar_note_seek_skip(mut aud: RawTarNulAuditor, skipped: u64) {
+    if skipped == 0 || aud.done { return }
+    if skipped <= aud.skip_rem {
+        aud.skip_rem -= skipped
+    } else {
+        aud.skip_rem = 0
+        aud.hdr.clear()
+    }
+}
+
+/// Drains `tar.Reader` steps into `sink`. Returns `true` if `audit` aborted early with a hazard.
+priv fn drain_tar_sink(mut r: tar.Reader, mut sink: TarSink) -> bool fails { Error } {
+    loop {
+        let step_res: Result<tar.Step, tar.Error> = try { .Ok(r.next()?) } catch { e => .Err(e) }
+        match step_res {
+            .Ok(step) => match step {
+                .Entry { header } => {
+                    let kind = tar_kind_to_entry(header.kind)
+                    let sz = if kind is .File { header.size } else { 0u64 }
+                    if !sink.is_audit {
+                        sink.acc.record(header.path, kind, sz, .None)
+                    } else {
+                        sink.trk.in_entry = true
+                        sink.trk.saw_any_entry = true
+                        let is_hl = header.kind is .Hardlink
+                        let pb: [u8] = header.path
+                        let lb: [u8] = header.link
+                        sink.st.audit_member(pb, kind, lb, is_hl, sz, .None)
+                        if sink.st.stop_early { return true }
+                    }
+                },
+                .Data { .. } => (),
+                .EntryEnd => {
+                    if sink.is_audit { sink.trk.in_entry = false }
+                },
+                .NeedMore => return false,
+                .End => {
+                    if sink.is_audit { sink.trk.saw_end = true }
+                    return false
+                },
+            },
+            .Err(err) => {
+                if !sink.is_audit {
+                    fail .Malformed { msg: format_tar_error(err) }
+                }
+                match err {
+                    .PaxMalformed { .. } => {
+                        if raw_tar_buf_has_nul_name(r.buffer()) is .Some(bad_path) {
+                            sink.st.complete = false
+                            sink.st.add_finding(.NulByte, bad_path, "PAX/GNU tar member path or link contains NUL byte")
+                            return true
+                        }
+                        fail .Malformed { msg: format_tar_error(err) }
+                    },
+                    .WrongState { at } => {
+                        if sink.trk.saw_end || sink.trk.saw_any_entry {
+                            sink.st.complete = false
+                            sink.st.add_finding(.TruncatedTrailer, "", "trailing non-zero data after tar end-of-archive at byte $at")
+                            return true
+                        }
+                        fail .Malformed { msg: format_tar_error(err) }
+                    },
+                    .Truncated { at } => {
+                        if !sink.trk.in_entry && sink.trk.saw_any_entry {
+                            sink.st.complete = false
+                            sink.st.add_finding(.TruncatedTrailer, "", "missing or truncated tar end-of-archive zero blocks at byte $at")
+                            return true
+                        }
+                        fail .Malformed { msg: format_tar_error(err) }
+                    },
+                    other => fail .Malformed { msg: format_tar_error(other) },
+                }
+            },
+        }
+    }
+}
+
+priv fn finalize_tar_sink(mut r: tar.Reader, mut sink: TarSink) fails { Error } {
+    let end_res: Result<(), tar.Error> = try { r.expect_end()?; .Ok(()) } catch { e => .Err(e) }
+    match end_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            if !sink.is_audit {
+                fail .Malformed { msg: format_tar_error(err) }
+            }
+            match err {
+                .Truncated { at } => {
+                    if !sink.trk.in_entry && sink.trk.saw_any_entry {
+                        sink.st.complete = false
+                        sink.st.add_finding(.TruncatedTrailer, "", "missing or truncated tar end-of-archive zero blocks at byte $at")
+                    } else {
+                        fail .Malformed { msg: format_tar_error(err) }
+                    }
+                },
+                .WrongState { at } => {
+                    if sink.trk.saw_end || sink.trk.saw_any_entry {
+                        sink.st.complete = false
+                        sink.st.add_finding(.TruncatedTrailer, "", "trailing non-zero data after tar end-of-archive at byte $at")
+                    } else {
+                        fail .Malformed { msg: format_tar_error(err) }
+                    }
+                },
+                other => fail .Malformed { msg: format_tar_error(other) },
+            }
+        },
+    }
+}
+
+priv fn handle_outer_truncated(mut sink: TarSink, detail: str) -> bool {
+    if !sink.is_audit { return false }
+    if sink.trk.saw_end || (!sink.trk.in_entry && sink.trk.saw_any_entry) {
+        sink.st.complete = false
+        sink.st.add_finding(.TruncatedTrailer, "", detail)
+        true
+    } else {
+        false
+    }
+}
+
+/// Scans a seekable plain `.tar` via `range_read` + `tar.Reader.skip_data()` (O(headers) I/O).
+pub fn scan_tar_seekable(src: RangeSource, mut sink: TarSink) needs { std.sys.Fs } fails { Error } {
+    let r = tar.Reader.with_options(tar.Options.raw())
+    let raw_aud = RawTarNulAuditor.new()
+    sink_set_wire(mut sink, src.total_len)
+    let buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+    let off: u64 = 0
+    let aborted = false
+
+    while off < src.total_len {
+        let want = if src.total_len - off < STREAM_CHUNK { src.total_len - off } else { STREAM_CHUNK }
+        buf.clear()
+        let got = range_read(src, off, want, mut buf)?
+        if got == 0 { break }
+        raw_tar_feed(mut raw_aud, mut sink, buf.view_of())
+        off += got
+        r.push(buf.view_of())
+        if drain_tar_sink(mut r, mut sink)? {
+            aborted = true
+            break
+        }
+        let skip = r.skip_data()
+        if skip > 0 {
+            if skip > src.total_len - off {
+                fail .Malformed { msg: "truncated tar entry payload (skip exceeds file length)" }
+            }
+            raw_tar_note_seek_skip(mut raw_aud, skip)
+            off += skip
+        }
+    }
+    if !aborted {
+        finalize_tar_sink(mut r, mut sink)?
+    }
+}
+
+/// Scans a sequential plain `.tar` stream.
+pub fn scan_tar_stream(mut src: StreamSource, initial: [u8], mut sink: TarSink) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let r = tar.Reader.with_options(tar.Options.raw())
+    let raw_aud = RawTarNulAuditor.new()
+    sink_set_wire(mut sink, initial.len)
+    let aborted = false
+    if initial.len > 0 {
+        raw_tar_feed(mut raw_aud, mut sink, initial)
+        r.push(initial)
+        if drain_tar_sink(mut r, mut sink)? { aborted = true }
+    }
+    let in_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+    while !aborted {
+        in_buf.clear()
+        let got = stream_read_next(mut src, mut in_buf)?
+        if got == 0 { break }
+        sink_add_wire(mut sink, got)
+        raw_tar_feed(mut raw_aud, mut sink, in_buf.view_of())
+        r.push(in_buf.view_of())
+        if drain_tar_sink(mut r, mut sink)? { aborted = true }
+    }
+    if !aborted {
+        finalize_tar_sink(mut r, mut sink)?
+    }
+}
+
+/// Scans a `.tar.gz` stream with bounded 64 KiB chunks and fail-fast bomb checks.
+pub fn scan_targz_stream(mut src: StreamSource, initial: [u8], mut sink: TarSink) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+    let r = tar.Reader.with_options(tar.Options.raw())
+    let raw_aud = RawTarNulAuditor.new()
+    sink_set_wire(mut sink, initial.len)
+    let out: Vec<u8> = Vec.with_capacity<u8>(STREAM_CHUNK)
+    let in_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+    let has_first = initial.len > 0
+    let aborted = false
+    let decomp_out: u64 = 0
+
+    while !aborted {
+        let chunk: [u8] = if has_first {
+            has_first = false
+            initial
+        } else {
+            in_buf.clear()
+            let got = stream_read_next(mut src, mut in_buf)?
+            if got == 0 { break }
+            sink_add_wire(mut sink, got)
+            in_buf.view_of()
+        }
+        out.clear()
+        let (_, made0) = dec.push_bounded(chunk, STREAM_CHUNK, mut out) catch { e => fail .Malformed { msg: format_gzip_error(e) } }
+        if made0 > 0 {
+            decomp_out = sat_add(decomp_out, made0)
+            if sink_check_budget(mut sink, decomp_out) { aborted = true; break }
+            raw_tar_feed(mut raw_aud, mut sink, out.view_of())
+            r.push(out.view_of())
+            if drain_tar_sink(mut r, mut sink)? { aborted = true; break }
+        }
+        while !aborted {
+            out.clear()
+            let (_, made) = dec.push_bounded(b"", STREAM_CHUNK, mut out) catch { e => fail .Malformed { msg: format_gzip_error(e) } }
+            if made == 0 { break }
+            decomp_out = sat_add(decomp_out, made)
+            if sink_check_budget(mut sink, decomp_out) { aborted = true; break }
+            raw_tar_feed(mut raw_aud, mut sink, out.view_of())
+            r.push(out.view_of())
+            if drain_tar_sink(mut r, mut sink)? { aborted = true; break }
+        }
+    }
+
+    while !aborted && !dec.is_finished() {
+        out.clear()
+        let fin_res: Result<u64, std.compress.gzip.Error> = try { .Ok(dec.finish_bounded(STREAM_CHUNK, mut out)?) } catch { e => .Err(e) }
+        match fin_res {
+            .Ok(made) => {
+                if made > 0 {
+                    decomp_out = sat_add(decomp_out, made)
+                    if sink_check_budget(mut sink, decomp_out) { aborted = true; break }
+                    raw_tar_feed(mut raw_aud, mut sink, out.view_of())
+                    r.push(out.view_of())
+                    if drain_tar_sink(mut r, mut sink)? { aborted = true; break }
+                }
+            },
+            .Err(err) => {
+                if (err is .Truncated) && handle_outer_truncated(mut sink, "truncated gzip stream trailer after tar entries") {
+                    aborted = true
+                } else {
+                    fail .Malformed { msg: format_gzip_error(err) }
+                }
+            },
+        }
+    }
+
+    if sink.is_audit {
+        sink.st.total_compressed_bytes = .Some(sink.st.archive_bytes)
+    }
+    if !aborted {
+        finalize_tar_sink(mut r, mut sink)?
+    }
+}
+
+/// Scans a `.tar.zst` stream with bounded 64 KiB chunks, 8 MiB window cap, and fail-fast bomb checks.
+pub fn scan_tarzst_stream(mut src: StreamSource, initial: [u8], mut sink: TarSink) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions {
+        max_out: std.u64.MAX,
+        max_window: ZSTD_MAX_WINDOW,
+        reject_large_window: false,
+    })
+    let r = tar.Reader.with_options(tar.Options.raw())
+    let raw_aud = RawTarNulAuditor.new()
+    sink_set_wire(mut sink, initial.len)
+    let out: Vec<u8> = Vec.with_capacity<u8>(STREAM_CHUNK)
+    let in_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+    let has_first = initial.len > 0
+    let aborted = false
+    let decomp_out: u64 = 0
+
+    while !aborted {
+        let chunk: [u8] = if has_first {
+            has_first = false
+            initial
+        } else {
+            in_buf.clear()
+            let got = stream_read_next(mut src, mut in_buf)?
+            if got == 0 { break }
+            sink_add_wire(mut sink, got)
+            in_buf.view_of()
+        }
+        let off: u64 = 0
+        while off < chunk.len && !aborted {
+            out.clear()
+            let (consumed, produced) = dec.push_bounded(chunk[off..chunk.len], STREAM_CHUNK, mut out) catch { e => fail .Malformed { msg: format_zstd_error(e) } }
+            off += consumed
+            if produced > 0 {
+                decomp_out = sat_add(decomp_out, produced)
+                if sink_check_budget(mut sink, decomp_out) { aborted = true; break }
+                raw_tar_feed(mut raw_aud, mut sink, out.view_of())
+                r.push(out.view_of())
+                if drain_tar_sink(mut r, mut sink)? { aborted = true; break }
+            }
+            if consumed == 0 && produced == 0 { break }
+        }
+        while !aborted {
+            out.clear()
+            let (_, produced) = dec.push_bounded(b"", STREAM_CHUNK, mut out) catch { e => fail .Malformed { msg: format_zstd_error(e) } }
+            if produced == 0 { break }
+            decomp_out = sat_add(decomp_out, produced)
+            if sink_check_budget(mut sink, decomp_out) { aborted = true; break }
+            raw_tar_feed(mut raw_aud, mut sink, out.view_of())
+            r.push(out.view_of())
+            if drain_tar_sink(mut r, mut sink)? { aborted = true; break }
+        }
+    }
+
+    if !aborted {
+        out.clear()
+        let fin_res: Result<u64, std.compress.zstd.Error> = try { .Ok(dec.finish_reuse(mut out)?) } catch { e => .Err(e) }
+        match fin_res {
+            .Ok(_) => {
+                if out.len() > 0 {
+                    decomp_out = sat_add(decomp_out, out.len())
+                    if sink_check_budget(mut sink, decomp_out) {
+                        aborted = true
+                    } else {
+                        raw_tar_feed(mut raw_aud, mut sink, out.view_of())
+                        r.push(out.view_of())
+                        if drain_tar_sink(mut r, mut sink)? { aborted = true }
+                    }
+                }
+            },
+            .Err(err) => {
+                if (err is .Truncated) && handle_outer_truncated(mut sink, "truncated zstd frame trailer after tar entries") {
+                    aborted = true
+                } else {
+                    fail .Malformed { msg: format_zstd_error(err) }
+                }
+            },
+        }
+    }
+
+    if sink.is_audit {
+        sink.st.total_compressed_bytes = .Some(sink.st.archive_bytes)
+    }
+    if !aborted {
+        finalize_tar_sink(mut r, mut sink)?
+    }
+}

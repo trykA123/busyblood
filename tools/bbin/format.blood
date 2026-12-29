@@ -1,0 +1,243 @@
+/// Compact plain-text and streaming JSON formatters for `bbin`.
+namespace bbin
+
+priv fn push_opt_str_field(mut w: bjson.PrettyJson, key: str, val: Option<str>, first: bool) {
+    w.key(key, first)
+    match val {
+        .Some(s) => w.str_val(s),
+        .None => w.null_val(),
+    }
+}
+
+priv fn push_str_array(mut w: bjson.PrettyJson, items: [str]) {
+    if items.is_empty() {
+        w.empty_array()
+        return ()
+    }
+    w.begin_array()
+    for i in 0u64..items.len() {
+        w.sep(i == 0)
+        w.str_val(items[i])
+    }
+    w.end_array()
+}
+
+priv fn write_bin_info_json(mut w: bjson.PrettyJson, info: BinInfo) {
+    w.begin_object()
+    w.key("path", true); w.str_val(info.path)
+    w.key("format", false); w.str_val(info.format)
+    w.key("arch", false); w.str_val(info.arch)
+    w.key("endianness", false); w.str_val(info.endianness)
+    w.key("kind", false); w.str_val(info.kind)
+    push_opt_str_field(mut w, "interpreter", info.interpreter, false)
+    if info.soname is .Some(so) {
+        w.key("soname", false); w.str_val(so)
+    }
+    w.key("needed", false); push_str_array(mut w, info.needed.view_of())
+    push_opt_str_field(mut w, "max_glibc", info.max_glibc, false)
+    w.key("glibc_versions", false); push_str_array(mut w, info.glibc_versions.view_of())
+    w.key("has_relr", false); w.bool_val(info.has_relr)
+    w.key("declared_isa", false); w.str_val(info.declared_isa)
+    push_opt_str_field(mut w, "scanned_isa", info.scanned_isa, false)
+    if info.scanned_instructions is .Some(ins) {
+        w.key("scanned_instructions", false); w.u64_val(ins)
+    }
+    if info.scanned_undecodable is .Some(undec) {
+        w.key("scanned_undecodable", false); w.u64_val(undec)
+    }
+    w.key("stripped", false); w.bool_val(info.stripped)
+    w.key("size_bytes", false); w.u64_val(info.size_bytes)
+    if info.ar_members is .Some(mc) {
+        w.key("ar_members", false); w.u64_val(mc)
+    }
+    w.end_object()
+}
+
+/// Formats `bbin inspect` results as compact single-line-per-binary text.
+pub fn format_inspect_text(infos: [BinInfo]) -> str {
+    let out = std.text.with_capacity(infos.len() * 160)
+    for info in infos {
+        out.push("${info.path}: ${info.format} ${info.arch} ${info.kind} ${info.endianness}")
+        if info.interpreter is .Some(interp) {
+            out.push(" | interp=$interp")
+        }
+        if info.soname is .Some(so) {
+            out.push(" | soname=$so")
+        }
+        if !info.needed.is_empty() {
+            out.push(" | needed=${std.text.join(info.needed, ",")}")
+        }
+        if info.max_glibc is .Some(mg) {
+            out.push(" | max_glibc=$mg (${info.glibc_versions.len()})")
+        }
+        if info.format == "ELF64" {
+            out.push(" | relr=${if info.has_relr { "yes" } else { "no" }}")
+            out.push(" | isa=${info.declared_isa}")
+        }
+        if info.scanned_isa is .Some(si) {
+            out.push(" | scanned_isa=$si")
+            if info.scanned_undecodable is .Some(u) && u > 0 {
+                out.push(" (undec=$u)")
+            }
+        }
+        if info.ar_members is .Some(mc) {
+            out.push(" | members=$mc")
+        } else {
+            out.push(" | stripped=${if info.stripped { "yes" } else { "no" }}")
+        }
+        out.push(" | ${info.size_bytes} B\n")
+    }
+    out
+}
+
+/// Formats `bbin inspect` results as compact JSON (`{"files":[...]}`).
+pub fn format_inspect_json(infos: [BinInfo]) -> str {
+    let w = bjson.PrettyJson.with_capacity(64 + infos.len() * 320, false)
+    w.begin_object()
+    w.key("files", true)
+    w.begin_array()
+    for i in 0u64..infos.len() {
+        w.sep(i == 0)
+        write_bin_info_json(mut w, infos[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    w.into_str()
+}
+
+/// Formats `bbin check` results as compact plain text.
+pub fn format_check_text(report: CheckReport) -> str {
+    let out = std.text.with_capacity(report.files.len() * 140)
+    for fr in report.files.view_of() {
+        if fr.compliant {
+            out.push("PASS ${fr.info.path}: ${fr.info.format} ${fr.info.arch} ${fr.info.kind}")
+            if fr.info.max_glibc is .Some(mg) {
+                out.push(" $mg")
+            }
+            if fr.info.format == "ELF64" {
+                out.push(" relr=${if fr.info.has_relr { "yes" } else { "no" }} isa=${fr.info.declared_isa}")
+            }
+            if fr.info.scanned_isa is .Some(si) {
+                out.push(" scanned_isa=$si")
+            }
+            out.push("\n")
+        } else {
+            out.push("FAIL ${fr.info.path} (${fr.findings.len()} violation(s)):\n")
+            for f in fr.findings.view_of() {
+                out.push("  [${f.rule}] ${f.detail}")
+                if f.offset is .Some(off) {
+                    out.push(" @+$off")
+                }
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+/// Formats `bbin check` results as compact structured JSON.
+pub fn format_check_json(report: CheckReport) -> str {
+    let w = bjson.PrettyJson.with_capacity(128 + report.files.len() * 360, false)
+    w.begin_object()
+    w.key("compliant", true); w.bool_val(report.compliant)
+    w.key("files", false)
+    w.begin_array()
+    for i in 0u64..report.files.len() {
+        let fr = report.files[i]
+        w.sep(i == 0)
+        w.begin_object()
+        w.key("path", true); w.str_val(fr.info.path)
+        w.key("complete", false); w.bool_val(fr.complete)
+        w.key("compliant", false); w.bool_val(fr.compliant)
+        w.key("info", false); write_bin_info_json(mut w, fr.info)
+        w.key("findings", false)
+        if fr.findings.is_empty() {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for j in 0u64..fr.findings.len() {
+                let f = fr.findings[j]
+                w.sep(j == 0)
+                w.begin_object()
+                w.key("rule", true); w.str_val(f.rule)
+                w.key("detail", false); w.str_val(f.detail)
+                if f.section is .Some(sec) {
+                    w.key("section", false); w.str_val(sec)
+                }
+                if f.offset is .Some(off) {
+                    w.key("offset", false); w.u64_val(off)
+                }
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    w.into_str()
+}
+
+priv fn fmt_signed_delta(d: i64) -> str {
+    if d > 0 { "+$d" } else { "$d" }
+}
+
+/// Formats `bbin compare` delta as compact plain text.
+pub fn format_compare_text(r: CompareReport) -> str {
+    let out = std.text.with_capacity(256)
+    let status = if r.abi_changed { "ABI_CHANGED" } else { "ABI_SAME" }
+    out.push("compare: ${r.path_a} -> ${r.path_b} | $status | size: ${r.size_a} -> ${r.size_b} (${fmt_signed_delta(r.size_delta_bytes)} B)\n")
+    for d in r.field_diffs.view_of() {
+        out.push("  ${d.field}: ${d.from} -> ${d.to}\n")
+    }
+    if !r.needed_added.is_empty() {
+        out.push("  needed +: ${std.text.join(r.needed_added, ",")}\n")
+    }
+    if !r.needed_removed.is_empty() {
+        out.push("  needed -: ${std.text.join(r.needed_removed, ",")}\n")
+    }
+    if !r.glibc_added.is_empty() {
+        out.push("  glibc +: ${std.text.join(r.glibc_added, ",")}\n")
+    }
+    if !r.glibc_removed.is_empty() {
+        out.push("  glibc -: ${std.text.join(r.glibc_removed, ",")}\n")
+    }
+    out
+}
+
+/// Formats `bbin compare` delta as compact structured JSON.
+pub fn format_compare_json(r: CompareReport) -> str {
+    let w = bjson.PrettyJson.with_capacity(384, false)
+    w.begin_object()
+    w.key("path_a", true); w.str_val(r.path_a)
+    w.key("path_b", false); w.str_val(r.path_b)
+    w.key("abi_changed", false); w.bool_val(r.abi_changed)
+    w.key("size_a", false); w.u64_val(r.size_a)
+    w.key("size_b", false); w.u64_val(r.size_b)
+    w.key("size_delta_bytes", false); w.i64_val(r.size_delta_bytes)
+    w.key("field_diffs", false)
+    if r.field_diffs.is_empty() {
+        w.empty_array()
+    } else {
+        w.begin_array()
+        for i in 0u64..r.field_diffs.len() {
+            let d = r.field_diffs[i]
+            w.sep(i == 0)
+            w.begin_object()
+            w.key("field", true); w.str_val(d.field)
+            w.key("from", false); w.str_val(d.from)
+            w.key("to", false); w.str_val(d.to)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.key("needed_added", false); push_str_array(mut w, r.needed_added.view_of())
+    w.key("needed_removed", false); push_str_array(mut w, r.needed_removed.view_of())
+    w.key("glibc_added", false); push_str_array(mut w, r.glibc_added.view_of())
+    w.key("glibc_removed", false); push_str_array(mut w, r.glibc_removed.view_of())
+    w.end_object()
+    w.newline()
+    w.into_str()
+}

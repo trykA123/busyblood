@@ -1,0 +1,2088 @@
+/// Structured Cargo & Blood NDJSON compiler diagnostic parser, deduplicator, and formatter for `blog diagnostics`.
+namespace blog
+
+/// Maximum bounded child notes/help retained per deduplicated diagnostic.
+priv const MAX_CHILD_NOTES: u64 = 5
+
+/// Maximum UTF-8 bytes retained for a concise diagnostic message.
+priv const MAX_DIAG_MSG_BYTES: u64 = 240
+
+/// Maximum UTF-8 bytes retained for a single child note/help line.
+priv const MAX_DIAG_NOTE_BYTES: u64 = 180
+
+/// Maximum malformed line samples retained in the report.
+priv const MAX_MALFORMED_SAMPLES: u64 = 5
+
+/// Maximum nesting depth when recursively extracting nested Cargo child diagnostics.
+priv const MAX_CHILD_DEPTH: u64 = 32
+
+/// Maximum macro expansion chain hops when locating the outermost macro call site.
+priv const MAX_EXPANSION_DEPTH: u64 = 16
+
+/// Input format selector for `blog diagnostics --format`.
+@derive(Copy, Eq)
+pub enum DiagFormat {
+    Auto,
+    Cargo,
+    Blood,
+}
+
+/// Canonical diagnostic severity levels ordered from lowest to highest.
+@derive(Copy, Eq)
+pub enum DiagLevel {
+    Help,
+    Note,
+    Warning,
+    Error,
+    Ice,
+}
+
+/// Numeric priority for sorting (`Ice` > `Error` > `Warning` > `Note` > `Help`).
+@inline(always)
+pub fn diag_level_rank(lvl: DiagLevel) -> u64 {
+    match lvl {
+        .Help => 0,
+        .Note => 1,
+        .Warning => 2,
+        .Error => 3,
+        .Ice => 4,
+    }
+}
+
+/// Lowercase label for JSON output.
+pub fn diag_level_lower(lvl: DiagLevel) -> str {
+    match lvl {
+        .Help => "help",
+        .Note => "note",
+        .Warning => "warning",
+        .Error => "error",
+        .Ice => "ice",
+    }
+}
+
+/// Uppercase label for compact text output.
+pub fn diag_level_upper(lvl: DiagLevel) -> str {
+    match lvl {
+        .Help => "HELP",
+        .Note => "NOTE",
+        .Warning => "WARN",
+        .Error => "ERROR",
+        .Ice => "ICE",
+    }
+}
+
+/// Single-byte level tag used in diagnostic deduplication keys.
+@inline(always)
+priv fn diag_level_byte(lvl: DiagLevel) -> u8 {
+    match lvl {
+        .Ice => 'C',
+        .Error => 'E',
+        .Warning => 'W',
+        .Note => 'N',
+        .Help => 'H',
+    }
+}
+
+/// Parse `--format` flag value (`auto`, `cargo`, `blood`).
+pub fn parse_diag_format(s: str) -> Option<DiagFormat> {
+    if std.text.eq_fold(s, "auto") {
+        .Some(.Auto)
+    } else if std.text.eq_fold(s, "cargo") {
+        .Some(.Cargo)
+    } else if std.text.eq_fold(s, "blood") {
+        .Some(.Blood)
+    } else {
+        .None
+    }
+}
+
+/// Parse `--min-level` value for `blog diagnostics` (`all`, `help`, `note`, `warn`, `warning`, `error`, `err`, `ice`).
+pub fn parse_diag_min_level(s: str) -> Option<DiagLevel> {
+    if std.text.eq_fold(s, "all") || std.text.eq_fold(s, "help") || std.text.eq_fold(s, "info") {
+        .Some(.Help)
+    } else if std.text.eq_fold(s, "note") {
+        .Some(.Note)
+    } else if std.text.eq_fold(s, "warn") || std.text.eq_fold(s, "warning") {
+        .Some(.Warning)
+    } else if std.text.eq_fold(s, "error") || std.text.eq_fold(s, "err") {
+        .Some(.Error)
+    } else if std.text.eq_fold(s, "ice") {
+        .Some(.Ice)
+    } else {
+        .None
+    }
+}
+
+/// Configuration for `blog diagnostics`.
+@derive(Copy, Eq)
+pub struct DiagOptions {
+    pub format: DiagFormat = .Auto,
+    pub min_level: DiagLevel = .Help,
+    pub top: u64 = 20,
+}
+
+/// Exact primary source span (including end coordinates / byte extents, optional label and macro expansion site).
+@derive(Eq)
+pub struct DiagSpan {
+    pub file: str,
+    pub line: u64,
+    pub col: u64,
+    pub end_line: u64 = 0,
+    pub end_col: u64 = 0,
+    pub byte_start: u64 = 0,
+    pub byte_end: u64 = 0,
+    pub label: str,
+    pub expansion: str,
+}
+
+/// Deduplicated compiler diagnostic entry preserving exact identity and primary spans.
+@derive(Eq)
+pub struct DiagEntry {
+    pub code: str,
+    pub level: DiagLevel,
+    pub message: str,
+    pub occurrences: u64,
+    pub first_order: u64,
+    pub primary_spans: Vec<DiagSpan>,
+    pub notes: Vec<str>,
+    pub suppressed_notes: u64,
+}
+
+/// Bounded record of a malformed/unrecognized input line.
+@derive(Eq)
+pub struct MalformedSample {
+    pub line: u64,
+    pub reason: str,
+    pub sample: str,
+}
+
+/// Aggregate summary metrics for a `blog diagnostics` run.
+@derive(Eq)
+pub struct DiagSummary {
+    pub total_diagnostics: u64,
+    pub unique: u64,
+    pub matched: u64,
+    pub shown: u64,
+    pub suppressed: u64,
+    pub ice: u64,
+    pub errors: u64,
+    pub warnings: u64,
+    pub notes: u64,
+    pub helps: u64,
+}
+
+/// Complete structured diagnostics report.
+pub struct DiagReport {
+    pub format: str,
+    pub complete: bool,
+    pub truncated: bool,
+    pub malformed_lines: u64,
+    pub lines: u64,
+    pub skipped_records: u64,
+    pub summary: DiagSummary,
+    pub diagnostics: Vec<DiagEntry>,
+    pub malformed_samples: Vec<MalformedSample>,
+}
+
+priv struct PendingDiag {
+    priv code: str,
+    priv level: DiagLevel,
+    priv message: str,
+    priv primary_spans: Vec<DiagSpan>,
+    priv notes: Vec<str>,
+    priv suppressed_notes: u64,
+}
+
+/// Mutable accumulation state shared across all lines in a diagnostic stream.
+/// Reuses `SecureMap<Vec<u8>, GroupMeta>` (storing `entry_idx` in `first_line`) so `blog` avoids
+/// a second generic `SecureMap` monomorphization in the release binary.
+priv struct DiagAccum {
+    priv index_map: std.SecureMap<Vec<u8>, GroupMeta>,
+    priv entries: Vec<DiagEntry>,
+    priv key_buf: std.bytes.Bytes,
+    priv total_diagnostics: u64,
+    priv ice_count: u64,
+    priv error_count: u64,
+    priv warn_count: u64,
+    priv note_count: u64,
+    priv help_count: u64,
+    priv skipped_records: u64,
+    priv malformed_lines: u64,
+    priv malformed_samples: Vec<MalformedSample>,
+    priv saw_cargo: bool,
+    priv saw_blood: bool,
+    priv staging_active: bool = false,
+    priv staged_diags: Vec<PendingDiag> = [],
+}
+
+// ============================================================================
+// Out-of-line `std.json.Cursor` wrappers (prevents --opt 3 @inline(always) code bloat)
+// ============================================================================
+
+@inline(never)
+priv fn cur_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { std.json.Bad } {
+    c.next_field()?
+}
+
+@inline(never)
+priv fn cur_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    c.next_elem()?
+}
+
+@inline(never)
+priv fn cur_kind(c: std.json.Cursor) -> std.json.Kind fails { std.json.Bad } {
+    c.kind()?
+}
+
+@inline(never)
+priv fn cur_opt_str(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if c.kind()? is .Str { .Some(c.as_str()?) } else { .None }
+}
+
+@inline(never)
+priv fn cur_opt_u64(c: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    if c.kind()? is .Number { .Some(c.as_u64()?) } else { .None }
+}
+
+@inline(never)
+priv fn cur_opt_bool(c: std.json.Cursor) -> Option<bool> fails { std.json.Bad } {
+    if c.kind()? is .Bool { .Some(c.as_bool()?) } else { .None }
+}
+
+@inline(never)
+priv fn field_key_eq(f: std.json.Field, want: str) -> bool {
+    f.key_eq(want)
+}
+
+/// Record a malformed or unrecognized line without dropping valid records elsewhere in the stream.
+@inline(never)
+priv fn record_malformed(mut acc: DiagAccum, line_no: u64, reason: str, raw_line: [u8]) {
+    acc.malformed_lines += 1
+    if acc.malformed_samples.len() < MAX_MALFORMED_SAMPLES {
+        let txt = clean_inline_text(std.text.from_utf8_lossy(raw_line), 120)
+        acc.malformed_samples.push(MalformedSample {
+            line: line_no,
+            reason: reason.clone(),
+            sample: move txt,
+        })
+    }
+}
+
+/// Strip ANSI controls, collapse newlines/tabs into single spaces, trim, and UTF-8 cap.
+@inline(never)
+priv fn clean_inline_text(raw: str, max_bytes: u64) -> str {
+    let cleaned = strip_ansi_str(raw)
+    let b: [u8] = cleaned
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(if n > max_bytes { max_bytes + 4 } else { n })
+    let i: u64 = 0
+    while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+        i += 1
+    }
+    let prev_ws = false
+    while i < n {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            prev_ws = true
+        } else {
+            if prev_ws && !out.is_empty() {
+                out.push_byte(' ')
+            }
+            prev_ws = false
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    let full = std.text.from_utf8_lossy(out.view_of())
+    bcore.cap_utf8(full, max_bytes)
+}
+
+@inline(never)
+priv fn cur_opt_str_clean(c: std.json.Cursor, max_bytes: u64) -> Option<str> fails { std.json.Bad } {
+    if cur_opt_str(c)? is .Some(s) {
+        .Some(clean_inline_text(s, max_bytes))
+    } else {
+        .None
+    }
+}
+
+@inline(never)
+priv fn cur_opt_str_strip(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if cur_opt_str(c)? is .Some(s) {
+        .Some(strip_ansi_str(s))
+    } else {
+        .None
+    }
+}
+
+@inline(never)
+priv fn jw_str(mut w: std.json.Writer, k: str, v: str) {
+    w.field_str(k, v)
+}
+
+@inline(never)
+priv fn jw_u64(mut w: std.json.Writer, k: str, v: u64) {
+    w.field_u64(k, v)
+}
+
+@inline(never)
+priv fn jw_bool(mut w: std.json.Writer, k: str, v: bool) {
+    w.field_bool(k, v)
+}
+
+@inline(never)
+priv fn fmt_loc(file: str, line: u64, col: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(file)
+    builder_push_kv_u64(mut b, ":", line)
+    builder_push_kv_u64(mut b, ":", col)
+    b.finish()
+}
+
+/// Format `file:line:col` for a `DiagSpan`.
+pub fn format_span_location(sp: DiagSpan) -> str {
+    fmt_loc(sp.file, sp.line, sp.col)
+}
+
+@inline(never)
+priv fn clone_diag_span(sp: DiagSpan) -> DiagSpan {
+    DiagSpan {
+        file: sp.file.clone(),
+        line: sp.line,
+        col: sp.col,
+        end_line: sp.end_line,
+        end_col: sp.end_col,
+        byte_start: sp.byte_start,
+        byte_end: sp.byte_end,
+        label: sp.label.clone(),
+        expansion: sp.expansion.clone(),
+    }
+}
+
+@inline(never)
+priv fn push_unique_span(mut spans: Vec<DiagSpan>, move sp: DiagSpan) {
+    if !sp.file.is_empty() && !spans_contains_full(spans, sp) {
+        spans.push(move sp)
+    }
+}
+
+/// Check if `spans` already contains an identical `(file, line, col, expansion)` with zero range.
+priv fn spans_contains(spans: Vec<DiagSpan>, file: str, line: u64, col: u64, expansion: str) -> bool {
+    for sp in spans {
+        if sp.line == line && sp.col == col && sp.end_line == 0 && sp.end_col == 0
+            && sp.byte_start == 0 && sp.byte_end == 0
+            && sp.file == file && sp.expansion == expansion
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Check if `spans` already contains an identical full source range + macro expansion.
+priv fn spans_contains_full(spans: Vec<DiagSpan>, want: DiagSpan) -> bool {
+    for sp in spans {
+        if sp.line == want.line && sp.col == want.col
+            && sp.end_line == want.end_line && sp.end_col == want.end_col
+            && sp.byte_start == want.byte_start && sp.byte_end == want.byte_end
+            && sp.file == want.file && sp.expansion == want.expansion
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Add a note to `notes` respecting `MAX_CHILD_NOTES` and skipping exact duplicates.
+@inline(never)
+priv fn push_bounded_note(mut notes: Vec<str>, mut suppressed: u64, move note: str) {
+    if note.is_empty() {
+        return
+    }
+    for existing in notes {
+        if existing == note {
+            return
+        }
+    }
+    if notes.len() < MAX_CHILD_NOTES {
+        notes.push(move note)
+    } else {
+        suppressed += 1
+    }
+}
+
+@inline(never)
+priv fn bytes_push_u64_sep(mut buf: std.bytes.Bytes, sep: u8, v: u64) {
+    buf.push_byte(sep)
+    buf.push_u64(v)
+}
+
+@inline(never)
+priv fn bytes_push_len_str(mut buf: std.bytes.Bytes, sep: u8, s: str) {
+    buf.push_byte(sep)
+    buf.push_u64(s.len())
+    buf.push_byte(':')
+    buf.push_str(s)
+}
+
+@inline(never)
+priv fn b_str(mut b: std.text.Builder, s: str) {
+    b.push_str(s)
+}
+
+@inline(never)
+priv fn builder_push_kv_u64(mut b: std.text.Builder, prefix: str, v: u64) {
+    b.push_str(prefix)
+    b.push_u64(v)
+}
+
+/// Build an unambiguous, length-delimited dedup key for `(code, level, message, primary_spans)`.
+/// Never collapses distinct primary `file:line:col` or macro expansion sites.
+@inline(never)
+priv fn build_diag_key(
+    mut buf: std.bytes.Bytes,
+    code: str,
+    level: DiagLevel,
+    message: str,
+    primary_spans: Vec<DiagSpan>,
+) {
+    buf.clear()
+    buf.push_byte(diag_level_byte(level))
+    bytes_push_len_str(mut buf, ':', code)
+    bytes_push_len_str(mut buf, '|', message)
+    bytes_push_u64_sep(mut buf, '|', primary_spans.len())
+    for sp in primary_spans {
+        bytes_push_len_str(mut buf, ';', sp.file)
+        bytes_push_u64_sep(mut buf, ':', sp.line)
+        bytes_push_u64_sep(mut buf, ':', sp.col)
+        bytes_push_u64_sep(mut buf, ':', sp.end_line)
+        bytes_push_u64_sep(mut buf, ':', sp.end_col)
+        bytes_push_u64_sep(mut buf, ':', sp.byte_start)
+        bytes_push_u64_sep(mut buf, ':', sp.byte_end)
+        bytes_push_len_str(mut buf, ':', sp.expansion)
+    }
+}
+
+/// Record one parsed diagnostic into `acc`, deduplicating strictly on `(code, level, message, primary_spans)`.
+/// When `acc.staging_active` is true, buffers the diagnostic until the enclosing record validates atomically.
+@inline(never)
+priv fn add_diagnostic(
+    mut acc: DiagAccum,
+    move code: str,
+    level: DiagLevel,
+    move message: str,
+    move primary_spans: Vec<DiagSpan>,
+    move notes: Vec<str>,
+    suppressed_notes: u64,
+) {
+    if acc.staging_active {
+        acc.staged_diags.push(PendingDiag {
+            code: move code,
+            level,
+            message: move message,
+            primary_spans: move primary_spans,
+            notes: move notes,
+            suppressed_notes,
+        })
+        return
+    }
+    acc.total_diagnostics += 1
+    match level {
+        .Ice => { acc.ice_count += 1 },
+        .Error => { acc.error_count += 1 },
+        .Warning => { acc.warn_count += 1 },
+        .Note => { acc.note_count += 1 },
+        .Help => { acc.help_count += 1 },
+    }
+
+    build_diag_key(mut acc.key_buf, code, level, message, primary_spans)
+    let kslice = acc.key_buf.view_of()
+    if acc.index_map.index_of_slice_opt(kslice) is .Some(map_idx) {
+        let entry_idx = acc.index_map.values_view()[map_idx].first_line
+        let emut = acc.entries.items.slice_mut(0, acc.entries.len())
+        emut[entry_idx].occurrences += 1
+        for n in notes {
+            let cur_sup = emut[entry_idx].suppressed_notes
+            let nc = n.clone()
+            push_bounded_note(mut emut[entry_idx].notes, mut cur_sup, move nc)
+            emut[entry_idx].suppressed_notes = cur_sup
+        }
+        emut[entry_idx].suppressed_notes += suppressed_notes
+        return
+    }
+
+    let kb = std.bytes.Bytes.with_capacity(kslice.len())
+    kb.push_bytes(kslice)
+    let owned_key = std.bytes.Bytes.into_vec(move kb)
+    let entry_idx = acc.entries.len()
+    let _ = acc.index_map.put(move owned_key, GroupMeta {
+        severity: .Info,
+        count: 0,
+        first_line: entry_idx,
+        last_line: 0,
+        folded_lines: 0,
+        sample_start: 0,
+        sample_end: 0,
+        sample_pending: .None,
+    })
+    acc.entries.push(DiagEntry {
+        code: move code,
+        level,
+        message: move message,
+        occurrences: 1,
+        first_order: entry_idx,
+        primary_spans: move primary_spans,
+        notes: move notes,
+        suppressed_notes,
+    })
+}
+
+/// Map a Cargo or Blood severity string to `DiagLevel`.
+@inline(never)
+priv fn parse_level_token(raw: str, msg_hint: str) -> Option<DiagLevel> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if std.text.eq_fold(s, "ice") || s.starts_with("error: internal compiler error") || s.starts_with("internal compiler error") {
+        return .Some(.Ice)
+    }
+    if std.text.eq_fold(s, "error") || std.text.eq_fold(s, "err") || std.text.eq_fold(s, "fatal") {
+        if msg_hint.starts_with("internal compiler error") {
+            return .Some(.Ice)
+        }
+        return .Some(.Error)
+    }
+    if std.text.eq_fold(s, "warning") || std.text.eq_fold(s, "warn") {
+        return .Some(.Warning)
+    }
+    if std.text.eq_fold(s, "note") || std.text.eq_fold(s, "failure-note") {
+        return .Some(.Note)
+    }
+    if std.text.eq_fold(s, "help") || std.text.eq_fold(s, "advice") {
+        return .Some(.Help)
+    }
+    .None
+}
+
+// ============================================================================
+// Cargo / rustc JSON diagnostic extractor (`std.json.Cursor`, zero DOM alloc)
+// ============================================================================
+
+/// Parsed Cargo span fields (used for both primary spans and macro expansion extraction).
+priv struct CargoSpanParsed {
+    priv file: str,
+    priv line: u64,
+    priv col: u64,
+    priv end_line: u64,
+    priv end_col: u64,
+    priv byte_start: u64,
+    priv byte_end: u64,
+    priv is_primary: bool,
+    priv label: str,
+    priv expansion: str,
+    priv exp_file: str,
+    priv exp_line: u64,
+    priv exp_col_start: u64,
+    priv exp_col_end: u64,
+    priv suggested_replacement: str,
+}
+
+/// Walk a Cargo `expansion` object chain to locate the outermost macro call site (`macro!@file:line:col`).
+@inline(never)
+priv fn parse_cargo_expansion(exp_cur: std.json.Cursor, depth: u64) -> (str, str, u64, u64, u64) fails { std.json.Bad } {
+    if depth >= MAX_EXPANSION_DEPTH {
+        return ("", "", 0, 0, 0)
+    }
+    let c = exp_cur
+    if !(cur_kind(c)? is .Object) {
+        return ("", "", 0, 0, 0)
+    }
+    let macro_name: str = ""
+    let span_opt: Option<std.json.Cursor> = .None
+    while cur_next_field(mut c)? is .Some(f) {
+        if field_key_eq(f, "macro_decl_name") {
+            if cur_opt_str_clean(f.value, 80)? is .Some(s) { macro_name = move s }
+        } else if field_key_eq(f, "span") {
+            if cur_kind(f.value)? is .Object { span_opt = .Some(f.value) }
+        }
+    }
+    let .Some(sc_val) = span_opt else {
+        return ("", "", 0, 0, 0)
+    }
+
+    let sc = sc_val
+    let s_file: str = ""
+    let s_line: u64 = 0
+    let s_col: u64 = 0
+    let s_col_end: u64 = 0
+    let nested_exp: Option<std.json.Cursor> = .None
+    while cur_next_field(mut sc)? is .Some(sf) {
+        if field_key_eq(sf, "file_name") {
+            if cur_opt_str_strip(sf.value)? is .Some(s) { s_file = move s }
+        } else if field_key_eq(sf, "line_start") {
+            if cur_opt_u64(sf.value)? is .Some(v) { s_line = v }
+        } else if field_key_eq(sf, "column_start") {
+            if cur_opt_u64(sf.value)? is .Some(v) { s_col = v }
+        } else if field_key_eq(sf, "column_end") {
+            if cur_opt_u64(sf.value)? is .Some(v) { s_col_end = v }
+        } else if field_key_eq(sf, "expansion") {
+            if cur_kind(sf.value)? is .Object { nested_exp = .Some(sf.value) }
+        }
+    }
+
+    if nested_exp is .Some(ne) {
+        let (outer_fmt, outer_file, outer_line, outer_cs, outer_ce) = parse_cargo_expansion(ne, depth + 1)?
+        if !outer_fmt.is_empty() {
+            return (move outer_fmt, move outer_file, outer_line, outer_cs, outer_ce)
+        }
+    }
+    if s_file.is_empty() || s_line == 0 {
+        return ("", "", 0, 0, 0)
+    }
+    let loc = fmt_loc(s_file, s_line, s_col)
+    let site = if macro_name.is_empty() {
+        move loc
+    } else {
+        let b = std.text.Builder.new()
+        b_str(mut b, macro_name)
+        b_str(mut b, "@")
+        b_str(mut b, loc)
+        b.finish()
+    }
+    (move site, move s_file, s_line, s_col, s_col_end)
+}
+
+/// Parse one Cargo or Blood span object strictly via `std.json.Cursor`.
+@inline(never)
+priv fn parse_cargo_span(span_cur: std.json.Cursor) -> CargoSpanParsed fails { std.json.Bad } {
+    let c = span_cur
+    let file: str = ""
+    let line: u64 = 0
+    let col: u64 = 1
+    let end_line: u64 = 0
+    let end_col: u64 = 0
+    let byte_start: u64 = 0
+    let byte_end: u64 = 0
+    let is_primary = false
+    let label: str = ""
+    let expansion: str = ""
+    let exp_file: str = ""
+    let exp_line: u64 = 0
+    let exp_col_start: u64 = 0
+    let exp_col_end: u64 = 0
+    let suggested_replacement: str = ""
+
+    while cur_next_field(mut c)? is .Some(f) {
+        if field_key_eq(f, "file_name") || field_key_eq(f, "file") || field_key_eq(f, "path") {
+            if cur_opt_str_strip(f.value)? is .Some(s) { file = move s }
+        } else if field_key_eq(f, "line_start") || field_key_eq(f, "line") {
+            if cur_opt_u64(f.value)? is .Some(v) { line = v }
+        } else if field_key_eq(f, "column_start") || field_key_eq(f, "col") || field_key_eq(f, "column") {
+            if cur_opt_u64(f.value)? is .Some(v) { col = v }
+        } else if field_key_eq(f, "line_end") || field_key_eq(f, "end_line") {
+            if cur_opt_u64(f.value)? is .Some(v) { end_line = v }
+        } else if field_key_eq(f, "column_end") || field_key_eq(f, "end_col") || field_key_eq(f, "col_end") {
+            if cur_opt_u64(f.value)? is .Some(v) { end_col = v }
+        } else if field_key_eq(f, "byte_start") {
+            if cur_opt_u64(f.value)? is .Some(v) { byte_start = v }
+        } else if field_key_eq(f, "byte_end") {
+            if cur_opt_u64(f.value)? is .Some(v) { byte_end = v }
+        } else if field_key_eq(f, "is_primary") {
+            if cur_opt_bool(f.value)? is .Some(b) { is_primary = b }
+        } else if field_key_eq(f, "label") {
+            if cur_opt_str_clean(f.value, 120)? is .Some(s) { label = move s }
+        } else if field_key_eq(f, "suggested_replacement") {
+            if cur_opt_str_clean(f.value, 100)? is .Some(s) { suggested_replacement = move s }
+        } else if field_key_eq(f, "expansion") {
+            let ek = cur_kind(f.value)?
+            if ek is .Object {
+                let (efmt, efile, eline, ecs, ece) = parse_cargo_expansion(f.value, 0)?
+                expansion = move efmt
+                exp_file = move efile
+                exp_line = eline
+                exp_col_start = ecs
+                exp_col_end = ece
+            } else if ek is .Str {
+                if cur_opt_str_clean(f.value, 120)? is .Some(s) { expansion = move s }
+            }
+        }
+    }
+
+    CargoSpanParsed {
+        file: move file,
+        line,
+        col,
+        end_line,
+        end_col,
+        byte_start,
+        byte_end,
+        is_primary,
+        label: move label,
+        expansion: move expansion,
+        exp_file: move exp_file,
+        exp_line,
+        exp_col_start,
+        exp_col_end,
+        suggested_replacement: move suggested_replacement,
+    }
+}
+
+/// Extract Cargo `children` array: promotes nested `error`/`ice`/`warning` diagnostics as first-class entries
+/// (Critical Invariant 1) and optionally collects bounded `note`/`help` lines when `collect_notes` is true.
+@inline(never)
+priv fn process_cargo_children(
+    children_cur: std.json.Cursor,
+    parent_spans: Vec<DiagSpan>,
+    depth: u64,
+    collect_notes: bool,
+    mut notes: Vec<str>,
+    mut suppressed_notes: u64,
+    mut acc: DiagAccum,
+) -> bool fails { std.json.Bad } {
+    if depth >= MAX_CHILD_DEPTH {
+        return true
+    }
+    let cc = children_cur
+    if !(cur_kind(cc)? is .Array) {
+        return true
+    }
+    while cur_next_elem(mut cc)? is .Some(ch) {
+        if !(cur_kind(ch)? is .Object) {
+            return false
+        }
+        let scan = ch
+        let ch_lvl_raw: str = ""
+        let ch_msg_raw: str = ""
+        let ch_spans_cur: Option<std.json.Cursor> = .None
+        let ch_sub_children: Option<std.json.Cursor> = .None
+        while cur_next_field(mut scan)? is .Some(cf) {
+            if field_key_eq(cf, "level") {
+                if cur_opt_str(cf.value)? is .Some(s) { ch_lvl_raw = move s }
+            } else if field_key_eq(cf, "message") {
+                if cur_opt_str(cf.value)? is .Some(s) { ch_msg_raw = move s }
+            } else if collect_notes && field_key_eq(cf, "spans") {
+                if cur_kind(cf.value)? is .Array { ch_spans_cur = .Some(cf.value) }
+            } else if field_key_eq(cf, "children") {
+                if cur_kind(cf.value)? is .Array { ch_sub_children = .Some(cf.value) }
+            }
+        }
+        let ch_clean = clean_inline_text(ch_msg_raw, MAX_DIAG_NOTE_BYTES)
+        if parse_level_token(ch_lvl_raw, ch_clean) is .Some(ch_lvl) {
+            if diag_level_rank(ch_lvl) >= diag_level_rank(.Warning) {
+                let _ = extract_cargo_diag_obj(ch, parent_spans, depth + 1, mut acc)?
+                continue
+            }
+            if collect_notes {
+                let sug: str = ""
+                if ch_spans_cur is .Some(csc_val) {
+                    let csc = csc_val
+                    while cur_next_elem(mut csc)? is .Some(cse) {
+                        if cur_kind(cse)? is .Object {
+                            let parsed_sp = parse_cargo_span(cse)?
+                            if sug.is_empty() && !parsed_sp.suggested_replacement.is_empty() {
+                                sug = move parsed_sp.suggested_replacement
+                            }
+                        }
+                    }
+                }
+                let nb = std.text.Builder.new()
+                b_str(mut nb, diag_level_lower(ch_lvl))
+                b_str(mut nb, ": ")
+                b_str(mut nb, ch_clean)
+                if !sug.is_empty() {
+                    b_str(mut nb, " (suggestion: `")
+                    b_str(mut nb, sug)
+                    b_str(mut nb, "`)")
+                }
+                let note_line = bcore.cap_utf8(nb.finish(), MAX_DIAG_NOTE_BYTES)
+                push_bounded_note(mut notes, mut suppressed_notes, move note_line)
+            }
+        }
+        if ch_sub_children is .Some(subc) {
+            let dummy_notes: Vec<str> = []
+            let dummy_sup: u64 = 0
+            let _ = process_cargo_children(subc, parent_spans, depth + 1, false, mut dummy_notes, mut dummy_sup, mut acc)?
+        }
+    }
+    true
+}
+
+/// Extract a Cargo/rustc diagnostic object (`message` payload or nested child error/warning).
+/// Returns `true` if a valid diagnostic was parsed, `false` if required fields (`level`/`message`) were missing.
+@inline(never)
+priv fn extract_cargo_diag_obj(
+    diag_cur: std.json.Cursor,
+    inherited_spans: Vec<DiagSpan>,
+    depth: u64,
+    mut acc: DiagAccum,
+) -> bool fails { std.json.Bad } {
+    if depth >= MAX_CHILD_DEPTH {
+        return true
+    }
+    let c = diag_cur
+    if !(cur_kind(c)? is .Object) {
+        return false
+    }
+
+    let has_level = false
+    let level_raw: str = ""
+    let has_message = false
+    let msg_raw: str = ""
+    let code_str: str = ""
+    let spans_cur: Option<std.json.Cursor> = .None
+    let children_cur: Option<std.json.Cursor> = .None
+
+    while cur_next_field(mut c)? is .Some(f) {
+        if field_key_eq(f, "level") {
+            let .Some(s) = cur_opt_str(f.value)? else { return false }
+            level_raw = move s
+            has_level = true
+        } else if field_key_eq(f, "message") {
+            let .Some(s) = cur_opt_str(f.value)? else { return false }
+            msg_raw = move s
+            has_message = true
+        } else if field_key_eq(f, "code") {
+            let ck = cur_kind(f.value)?
+            if ck is .Object {
+                let cc = f.value
+                while cur_next_field(mut cc)? is .Some(cf) {
+                    if field_key_eq(cf, "code") {
+                        if cur_opt_str(cf.value)? is .Some(cs) {
+                            code_str = clean_inline_text(cs, 64)
+                        }
+                    }
+                }
+            } else if ck is .Str {
+                if cur_opt_str(f.value)? is .Some(cs) {
+                    code_str = clean_inline_text(cs, 64)
+                }
+            } else if !(ck is .Null) {
+                return false
+            }
+        } else if field_key_eq(f, "spans") {
+            let sk = cur_kind(f.value)?
+            if sk is .Array { spans_cur = .Some(f.value) }
+            else if !(sk is .Null) { return false }
+        } else if field_key_eq(f, "children") {
+            let chk = cur_kind(f.value)?
+            if chk is .Array { children_cur = .Some(f.value) }
+            else if !(chk is .Null) { return false }
+        }
+    }
+
+    if !has_level || !has_message {
+        return false
+    }
+    let clean_msg = clean_inline_text(msg_raw, MAX_DIAG_MSG_BYTES)
+    let .Some(level) = parse_level_token(level_raw, clean_msg) else {
+        return false
+    }
+
+    let primary_spans: Vec<DiagSpan> = []
+    let fallback_span: Option<DiagSpan> = .None
+    let secondary_expansions: Vec<(str, str, u64, u64, u64)> = []
+
+    if spans_cur is .Some(sc_val) {
+        let sc = sc_val
+        while cur_next_elem(mut sc)? is .Some(se) {
+            if !(cur_kind(se)? is .Object) {
+                return false
+            }
+            let sp = parse_cargo_span(se)?
+            if sp.is_primary {
+                push_unique_span(mut primary_spans, DiagSpan {
+                    file: move sp.file,
+                    line: sp.line,
+                    col: sp.col,
+                    end_line: sp.end_line,
+                    end_col: sp.end_col,
+                    byte_start: sp.byte_start,
+                    byte_end: sp.byte_end,
+                    label: move sp.label,
+                    expansion: move sp.expansion,
+                })
+            } else {
+                if !sp.expansion.is_empty() && !sp.exp_file.is_empty() {
+                    secondary_expansions.push((sp.expansion.clone(), sp.exp_file.clone(), sp.exp_line, sp.exp_col_start, sp.exp_col_end))
+                }
+                if fallback_span.is_none() && !sp.file.is_empty() {
+                    fallback_span = .Some(DiagSpan {
+                        file: move sp.file,
+                        line: sp.line,
+                        col: sp.col,
+                        end_line: sp.end_line,
+                        end_col: sp.end_col,
+                        byte_start: sp.byte_start,
+                        byte_end: sp.byte_end,
+                        label: move sp.label,
+                        expansion: move sp.expansion,
+                    })
+                }
+            }
+        }
+    }
+
+    if secondary_expansions.len() > 0 && primary_spans.len() > 0 {
+        let pmut = primary_spans.items.slice_mut(0, primary_spans.len())
+        for i in 0..pmut.len() {
+            if pmut[i].expansion.is_empty() {
+                for se in secondary_expansions {
+                    let (efmt, efile, eline, ecs, ece) = se
+                    if efile == pmut[i].file && eline == pmut[i].line && pmut[i].col >= ecs && (ece == 0 || pmut[i].col <= ece) {
+                        pmut[i].expansion = efmt.clone()
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    if primary_spans.is_empty() {
+        if fallback_span is .Some(fb) {
+            primary_spans.push(move fb)
+        } else if depth > 0 && inherited_spans.len() > 0 {
+            for isp in inherited_spans {
+                primary_spans.push(clone_diag_span(isp))
+            }
+        }
+    }
+
+    let notes: Vec<str> = []
+    let suppressed_notes: u64 = 0
+
+    if children_cur is .Some(cc_val) {
+        if !process_cargo_children(cc_val, primary_spans, depth, true, mut notes, mut suppressed_notes, mut acc)? {
+            return false
+        }
+    }
+
+    add_diagnostic(mut acc, move code_str, level, move clean_msg, move primary_spans, move notes, suppressed_notes)
+    true
+}
+
+// ============================================================================
+// Blood JSON diagnostic extractor (check / build / lint / test / structured)
+// ============================================================================
+
+/// Overflow-safe ASCII decimal integer parser for byte slice `b[lo..hi]`.
+@inline(never)
+priv fn parse_ascii_u64_slice(b: [u8], lo: u64, hi: u64) -> Option<u64> {
+    if lo >= hi || hi > b.len() || hi - lo > 20 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in lo..hi {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+/// Parse `<file>:<line>:<col>` or `<file>:<line>` from ASCII/UTF-8 bytes safely (overflow-free).
+@inline(never)
+priv fn parse_file_line_col_at(s: str, start: u64) -> Option<(str, u64, u64, u64)> {
+    let b: [u8] = s
+    let n = b.len()
+    if start >= n {
+        return .None
+    }
+    let end = start
+    while end < n {
+        let c = b[end]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ')' || c == ',' || c == ']' {
+            break
+        }
+        end += 1
+    }
+    if end <= start || b[start] == ':' {
+        return .None
+    }
+    let last_colon: u64 = end
+    let p = end
+    while p > start {
+        p -= 1
+        if b[p] == ':' {
+            last_colon = p
+            break
+        }
+    }
+    if last_colon == end || last_colon + 1 >= end {
+        return .None
+    }
+    let .Some(last_num) = parse_ascii_u64_slice(b, last_colon + 1, end) else {
+        return .None
+    }
+
+    let prev_colon: u64 = last_colon
+    let q = last_colon
+    while q > start {
+        q -= 1
+        if b[q] == ':' {
+            prev_colon = q
+            break
+        }
+    }
+    if prev_colon < last_colon && prev_colon > start && prev_colon + 1 < last_colon {
+        if parse_ascii_u64_slice(b, prev_colon + 1, last_colon) is .Some(line_num) {
+            if line_num > 0 {
+                return .Some((s[start..prev_colon].clone(), line_num, last_num, end))
+            }
+        }
+    }
+
+    if last_num > 0 && last_colon > start {
+        return .Some((s[start..last_colon].clone(), last_num, 1, end))
+    }
+    .None
+}
+
+/// Check if ASCII byte is allowed in a Blood/Rust diagnostic code identifier (`[A-Za-z0-9_-]`).
+@inline(always)
+priv fn is_code_ident_byte(c: u8) -> bool {
+    is_word(c) || c == '-'
+}
+
+/// Parse one Blood textual diagnostic string (from `blood --json check/build/test` `diagnostics[]` or `refusals[]`).
+@inline(never)
+priv fn parse_blood_diag_string(raw: str, fallback_file: str, mut acc: DiagAccum) {
+    let clean = strip_ansi_str(raw)
+    let b: [u8] = clean
+    let n = b.len()
+    let pos: u64 = 0
+    let first_line: str = ""
+    let primary_spans: Vec<DiagSpan> = []
+    let notes: Vec<str> = []
+    let suppressed_notes: u64 = 0
+
+    while pos < n {
+        let nl = std.bytes.find_byte(b, pos, n, '\n')
+        let end = if nl > pos && b[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line_s = clean[pos..end]
+        pos = if nl < n { nl + 1 } else { n }
+        let trimmed = line_s.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if first_line.is_empty() {
+            first_line = trimmed.clone()
+            continue
+        }
+        if trimmed.starts_with("--> ") {
+            if parse_file_line_col_at(trimmed, 4) is .Some((f, ln, cl, _)) {
+                push_unique_span(mut primary_spans, DiagSpan { file: move f, line: ln, col: cl, label: "", expansion: "" })
+            }
+        } else if trimmed.starts_with("note:") || trimmed.starts_with("help:") || trimmed.starts_with("= note:") || trimmed.starts_with("= help:") {
+            let note_text = if trimmed.starts_with("= ") {
+                clean_inline_text(trimmed[2..trimmed.len()].clone(), MAX_DIAG_NOTE_BYTES)
+            } else {
+                clean_inline_text(trimmed, MAX_DIAG_NOTE_BYTES)
+            }
+            push_bounded_note(mut notes, mut suppressed_notes, move note_text)
+        }
+    }
+
+    if first_line.is_empty() {
+        return
+    }
+
+    let hdr = first_line
+    let hb: [u8] = hdr
+    let hn = hb.len()
+    let cur: u64 = 0
+    if cur < hn && hb[cur] == '[' {
+        let close = std.bytes.find_byte(hb, cur + 1, hn, ']')
+        if close < hn {
+            cur = close + 1
+            while cur < hn && hb[cur] == ' ' { cur += 1 }
+        }
+    }
+
+    let rest = hdr[cur..hn]
+    let level: DiagLevel = .Error
+    let code: str = ""
+    let body_start: u64 = cur
+
+    if rest.starts_with("rejected ") {
+        level = .Error
+        body_start = cur + 9
+    } else if rest.starts_with("internal compiler error:") || rest.starts_with("ice:") {
+        level = .Ice
+        let colon = std.bytes.find_byte(hb, cur, hn, ':')
+        body_start = if colon < hn { colon + 1 } else { cur }
+    } else if rest.starts_with("error[") {
+        level = .Error
+        let close = std.bytes.find_byte(hb, cur + 6, hn, ']')
+        if close < hn {
+            code = hdr[cur + 6..close].clone()
+            body_start = close + 1
+            if body_start < hn && hb[body_start] == ':' { body_start += 1 }
+        }
+    } else if rest.starts_with("error:") {
+        level = .Error
+        body_start = cur + 6
+    } else if rest.starts_with("warning[") {
+        level = .Warning
+        let close = std.bytes.find_byte(hb, cur + 8, hn, ']')
+        if close < hn {
+            code = hdr[cur + 8..close].clone()
+            body_start = close + 1
+            if body_start < hn && hb[body_start] == ':' { body_start += 1 }
+        }
+    } else if rest.starts_with("warning:") || rest.starts_with("warning ") {
+        level = .Warning
+        body_start = cur + 8
+    } else if rest.starts_with("note:") {
+        level = .Note
+        body_start = cur + 5
+    } else if rest.starts_with("help:") {
+        level = .Help
+        body_start = cur + 5
+    }
+
+    while body_start < hn && hb[body_start] == ' ' { body_start += 1 }
+
+    if code.is_empty() && body_start < hn {
+        let p = body_start
+        while p < hn && is_code_ident_byte(hb[p]) {
+            p += 1
+        }
+        if p > body_start && p < hn && hb[p] == ':' {
+            code = hdr[body_start..p].clone()
+            body_start = p + 1
+            while body_start < hn && hb[body_start] == ' ' { body_start += 1 }
+        }
+    }
+
+    let msg_end = hn
+    let scan_at = body_start
+    while scan_at + 4 < hn {
+        let hit = std.bytes.find(hb, scan_at, hn, " at ")
+        if hit >= hn {
+            break
+        }
+        if parse_file_line_col_at(hdr, hit + 4) is .Some((f, ln, cl, _)) {
+            if !spans_contains(primary_spans, f, ln, cl, "") {
+                primary_spans.push(DiagSpan { file: move f, line: ln, col: cl, label: "", expansion: "" })
+            }
+            msg_end = hit
+            break
+        }
+        scan_at = hit + 4
+    }
+
+    if primary_spans.is_empty() && !fallback_file.is_empty() {
+        primary_spans.push(DiagSpan { file: fallback_file.clone(), line: 1, col: 1, label: "", expansion: "" })
+    }
+
+    let concise_msg = clean_inline_text(hdr[body_start..msg_end].clone(), MAX_DIAG_MSG_BYTES)
+    if concise_msg.contains("internal compiler error") {
+        level = .Ice
+    }
+    add_diagnostic(mut acc, move code, level, move concise_msg, move primary_spans, move notes, suppressed_notes)
+}
+
+/// Parse one Blood `span` object by delegating to the unified `parse_cargo_span` parser.
+priv fn parse_blood_span_obj(sc: std.json.Cursor) -> Option<DiagSpan> fails { std.json.Bad } {
+    if !(cur_kind(sc)? is .Object) {
+        return .None
+    }
+    let sp = parse_cargo_span(sc)?
+    if sp.file.is_empty() {
+        return .None
+    }
+    .Some(DiagSpan {
+        file: move sp.file,
+        line: sp.line,
+        col: sp.col,
+        end_line: sp.end_line,
+        end_col: sp.end_col,
+        byte_start: sp.byte_start,
+        byte_end: sp.byte_end,
+        label: move sp.label,
+        expansion: move sp.expansion,
+    })
+}
+
+/// Parse a structured Blood diagnostic object (from `findings[]`, structured `diagnostics[]`, or single-line JSON).
+@inline(never)
+priv fn extract_blood_structured_obj(obj: std.json.Cursor, mut acc: DiagAccum) -> bool fails { std.json.Bad } {
+    let c = obj
+    if !(cur_kind(c)? is .Object) {
+        return false
+    }
+    let code: str = ""
+    let level_raw: str = ""
+    let msg_raw: str = ""
+    let has_msg = false
+    let suggestion: str = ""
+    let direct_file: str = ""
+    let direct_line: u64 = 0
+    let direct_col: u64 = 1
+    let primary_spans: Vec<DiagSpan> = []
+    let notes: Vec<str> = []
+    let suppressed_notes: u64 = 0
+
+    while cur_next_field(mut c)? is .Some(f) {
+        if field_key_eq(f, "rule") {
+            if cur_opt_str_clean(f.value, 64)? is .Some(s) { code = move s }
+        } else if field_key_eq(f, "code") {
+            let ck = cur_kind(f.value)?
+            if ck is .Str {
+                if cur_opt_str_clean(f.value, 64)? is .Some(s) { code = move s }
+            } else if ck is .Object {
+                let cc = f.value
+                while cur_next_field(mut cc)? is .Some(cf) {
+                    if field_key_eq(cf, "code") {
+                        if cur_opt_str_clean(cf.value, 64)? is .Some(s) { code = move s }
+                    }
+                }
+            }
+        } else if field_key_eq(f, "severity") || field_key_eq(f, "level") {
+            if cur_opt_str(f.value)? is .Some(s) { level_raw = move s }
+        } else if field_key_eq(f, "message") {
+            if cur_opt_str(f.value)? is .Some(s) {
+                msg_raw = move s
+                has_msg = true
+            }
+        } else if field_key_eq(f, "suggestion") {
+            if cur_opt_str_clean(f.value, MAX_DIAG_NOTE_BYTES)? is .Some(s) { suggestion = move s }
+        } else if field_key_eq(f, "file") {
+            if cur_opt_str_strip(f.value)? is .Some(s) { direct_file = move s }
+        } else if field_key_eq(f, "line") {
+            if cur_opt_u64(f.value)? is .Some(v) { direct_line = v }
+        } else if field_key_eq(f, "col") || field_key_eq(f, "column") {
+            if cur_opt_u64(f.value)? is .Some(v) { direct_col = v }
+        } else if field_key_eq(f, "span") {
+            if cur_kind(f.value)? is .Object {
+                if parse_blood_span_obj(f.value)? is .Some(sp) {
+                    push_unique_span(mut primary_spans, move sp)
+                }
+            }
+        } else if field_key_eq(f, "spans") {
+            if cur_kind(f.value)? is .Array {
+                let sc = f.value
+                while cur_next_elem(mut sc)? is .Some(se) {
+                    if parse_blood_span_obj(se)? is .Some(sp) {
+                        push_unique_span(mut primary_spans, move sp)
+                    }
+                }
+            }
+        } else if field_key_eq(f, "notes") {
+            if cur_kind(f.value)? is .Array {
+                let nc = f.value
+                while cur_next_elem(mut nc)? is .Some(ne) {
+                    if cur_opt_str_clean(ne, MAX_DIAG_NOTE_BYTES)? is .Some(ns) {
+                        push_bounded_note(mut notes, mut suppressed_notes, move ns)
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_msg {
+        return false
+    }
+    let clean_msg = clean_inline_text(msg_raw, MAX_DIAG_MSG_BYTES)
+    let .Some(level) = parse_level_token(level_raw, clean_msg) else {
+        return false
+    }
+    if !direct_file.is_empty() && !spans_contains(primary_spans, direct_file, direct_line, direct_col, "") {
+        primary_spans.push(DiagSpan { file: move direct_file, line: direct_line, col: direct_col, label: "", expansion: "" })
+    }
+    if !suggestion.is_empty() {
+        let note = bcore.cap_utf8("help: ${suggestion}", MAX_DIAG_NOTE_BYTES)
+        push_bounded_note(mut notes, mut suppressed_notes, move note)
+    }
+    add_diagnostic(mut acc, move code, level, move clean_msg, move primary_spans, move notes, suppressed_notes)
+    true
+}
+
+/// Parse one `blood --json test` choice object (emitting diagnostics only for failed/non-complete tests or unhandled refusals).
+@inline(never)
+priv fn extract_blood_test_choice(choice_cur: std.json.Cursor, emit_refusal: bool, mut acc: DiagAccum) fails { std.json.Bad } {
+    let c = choice_cur
+    if !(cur_kind(c)? is .Object) {
+        return
+    }
+    let name: str = ""
+    let path: str = ""
+    let refusal: str = ""
+    let obs_cur: Option<std.json.Cursor> = .None
+    while cur_next_field(mut c)? is .Some(f) {
+        if field_key_eq(f, "name") {
+            if cur_opt_str_clean(f.value, 120)? is .Some(s) { name = move s }
+        } else if field_key_eq(f, "path") {
+            if cur_opt_str_strip(f.value)? is .Some(s) { path = move s }
+        } else if field_key_eq(f, "refusal") {
+            if cur_opt_str(f.value)? is .Some(s) { refusal = move s }
+        } else if field_key_eq(f, "observation") {
+            if cur_kind(f.value)? is .Object { obs_cur = .Some(f.value) }
+        }
+    }
+    if emit_refusal && !refusal.is_empty() {
+        parse_blood_diag_string(refusal, path, mut acc)
+    }
+    let .Some(oc_val) = obs_cur else {
+        return
+    }
+    let oc = oc_val
+    let stop: str = ""
+    let detail: str = ""
+    let rerun: str = ""
+    while cur_next_field(mut oc)? is .Some(of) {
+        if field_key_eq(of, "stop") {
+            if cur_opt_str(of.value)? is .Some(s) { stop = move s }
+        } else if field_key_eq(of, "detail") {
+            if cur_opt_str(of.value)? is .Some(s) { detail = move s }
+        } else if field_key_eq(of, "rerun") {
+            if cur_opt_str_clean(of.value, MAX_DIAG_NOTE_BYTES)? is .Some(s) { rerun = move s }
+        }
+    }
+    if stop.is_empty() || stop == "Complete" || stop == "Skipped" || stop == "Passed" {
+        return
+    }
+
+    let primary_spans: Vec<DiagSpan> = []
+    let clean_det = strip_ansi_str(detail)
+    let db: [u8] = clean_det
+    let dn = db.len()
+    let p: u64 = 0
+    while p < dn {
+        let lp = std.bytes.find_byte(db, p, dn, '(')
+        if lp >= dn {
+            break
+        }
+        if parse_file_line_col_at(clean_det, lp + 1) is .Some((f, ln, cl, _)) {
+            if !spans_contains(primary_spans, f, ln, cl, "") {
+                primary_spans.push(DiagSpan { file: move f, line: ln, col: cl, label: "", expansion: "" })
+                break
+            }
+        }
+        p = lp + 1
+    }
+    if primary_spans.is_empty() && !path.is_empty() {
+        primary_spans.push(DiagSpan { file: path.clone(), line: 1, col: 1, label: "", expansion: "" })
+    }
+
+    let det_inline = clean_inline_text(clean_det, 180)
+    let msg = if det_inline.is_empty() {
+        "test ${name} stopped: ${stop}"
+    } else {
+        bcore.cap_utf8("test ${name}: ${det_inline}", MAX_DIAG_MSG_BYTES)
+    }
+    let notes: Vec<str> = []
+    let suppressed_notes: u64 = 0
+    if !rerun.is_empty() {
+        let rerun_note = bcore.cap_utf8("help: rerun: ${rerun}", MAX_DIAG_NOTE_BYTES)
+        push_bounded_note(mut notes, mut suppressed_notes, move rerun_note)
+    }
+    let code = if stop == "Failed" { "test_failed" } else { "test_${stop}" }
+    add_diagnostic(mut acc, move code, .Error, move msg, move primary_spans, move notes, suppressed_notes)
+}
+
+/// Process a Blood JSON envelope (`diagnostics`, `findings`, `dead`, `refusals`, `choices`)
+/// atomically: commits staged diagnostics into `acc` only after every element validates cleanly.
+@inline(never)
+priv fn extract_blood_envelope(
+    blood_diags_cur: Option<std.json.Cursor>,
+    blood_findings_cur: Option<std.json.Cursor>,
+    blood_dead_cur: Option<std.json.Cursor>,
+    blood_refusals_cur: Option<std.json.Cursor>,
+    blood_choices_cur: Option<std.json.Cursor>,
+    line_no: u64,
+    trimmed: [u8],
+    mut acc: DiagAccum,
+) -> bool fails { std.json.Bad } {
+    acc.staged_diags.clear()
+    acc.staging_active = true
+    let ok = true
+    let fail_reason: str = ""
+
+    if ok && blood_diags_cur is .Some(dc_val) {
+        let dc = dc_val
+        while cur_next_elem(mut dc)? is .Some(elem) {
+            let ek = cur_kind(elem)?
+            if ek is .Str {
+                if cur_opt_str(elem)? is .Some(s) {
+                    parse_blood_diag_string(s, "", mut acc)
+                }
+            } else if ek is .Object {
+                if !extract_blood_structured_obj(elem, mut acc)? {
+                    fail_reason = "invalid blood diagnostic object in diagnostics[]"
+                    ok = false
+                    break
+                }
+            } else {
+                fail_reason = "unexpected non-string/non-object item in diagnostics[]"
+                ok = false
+                break
+            }
+        }
+    }
+
+    if ok && blood_findings_cur is .Some(fc_val) {
+        let fc = fc_val
+        while cur_next_elem(mut fc)? is .Some(elem) {
+            if !extract_blood_structured_obj(elem, mut acc)? {
+                fail_reason = "invalid blood lint finding object"
+                ok = false
+                break
+            }
+        }
+    }
+
+    if ok && blood_dead_cur is .Some(ddc_val) {
+        let ddc = ddc_val
+        while cur_next_field(mut ddc)? is .Some(df) {
+            if field_key_eq(df, "dead") {
+                if !(cur_kind(df.value)? is .Array) {
+                    fail_reason = "blood dead.dead field must be an array"
+                    ok = false
+                    break
+                }
+                let darr = df.value
+                while cur_next_elem(mut darr)? is .Some(de_val) {
+                    let de = de_val
+                    if !(cur_kind(de)? is .Object) {
+                        fail_reason = "unexpected non-object item in dead.dead[]"
+                        ok = false
+                        break
+                    }
+                    let dname: str = ""
+                    let dkind: str = "def"
+                    let dfile: str = ""
+                    let dline: u64 = 1
+                    while cur_next_field(mut de)? is .Some(ef) {
+                        if field_key_eq(ef, "name") {
+                            if cur_opt_str_clean(ef.value, 100)? is .Some(s) { dname = move s }
+                        } else if field_key_eq(ef, "kind") {
+                            if cur_opt_str_clean(ef.value, 32)? is .Some(s) { dkind = move s }
+                        } else if field_key_eq(ef, "file") {
+                            if cur_opt_str_strip(ef.value)? is .Some(s) { dfile = move s }
+                        } else if field_key_eq(ef, "line") {
+                            if cur_opt_u64(ef.value)? is .Some(v) { dline = v }
+                        }
+                    }
+                    if !dname.is_empty() && !dfile.is_empty() {
+                        let sp: Vec<DiagSpan> = [DiagSpan { file: move dfile, line: dline, col: 1, label: "", expansion: "" }]
+                        add_diagnostic(mut acc, "dead_code", .Warning, "dead ${dkind} `${dname}`", move sp, [], 0)
+                    }
+                }
+                if !ok { break }
+            }
+        }
+    }
+
+    let had_refusals = false
+    if ok && blood_refusals_cur is .Some(rc_val) {
+        let rc = rc_val
+        while cur_next_elem(mut rc)? is .Some(re_val) {
+            let re = re_val
+            if !(cur_kind(re)? is .Object) {
+                fail_reason = "unexpected non-object item in refusals[]"
+                ok = false
+                break
+            }
+            let rwhy: str = ""
+            let refusal_valid = true
+            while cur_next_field(mut re)? is .Some(rf) {
+                if field_key_eq(rf, "why") {
+                    let wk = cur_kind(rf.value)?
+                    if wk is .Str {
+                        rwhy = rf.value.as_str()?
+                    } else if !(wk is .Null) {
+                        refusal_valid = false
+                    }
+                }
+            }
+            if !refusal_valid {
+                fail_reason = "unexpected non-string 'why' in refusals[]"
+                ok = false
+                break
+            }
+            had_refusals = true
+            if !rwhy.is_empty() {
+                parse_blood_diag_string(rwhy, "", mut acc)
+            }
+        }
+    }
+    if ok && blood_choices_cur is .Some(chc_val) {
+        let chc = chc_val
+        while cur_next_elem(mut chc)? is .Some(ce) {
+            if !(cur_kind(ce)? is .Object) {
+                fail_reason = "unexpected non-object item in choices[]"
+                ok = false
+                break
+            }
+            extract_blood_test_choice(ce, !had_refusals, mut acc)?
+        }
+    }
+
+    acc.staging_active = false
+    if !ok {
+        acc.staged_diags.clear()
+        record_malformed(mut acc, line_no, fail_reason, trimmed)
+        return false
+    }
+    let staged = std.mem.take(mut acc.staged_diags)
+    for pd in move staged {
+        add_diagnostic(mut acc, move pd.code, pd.level, move pd.message, move pd.primary_spans, move pd.notes, pd.suppressed_notes)
+    }
+    true
+}
+
+// ============================================================================
+// Top-level NDJSON line router (strict validation & fail-closed reporting)
+// ============================================================================
+
+/// Parse and dispatch one validated JSON object line (`trimmed`) according to `want_format`.
+@inline(never)
+priv fn process_json_object_line(
+    trimmed: [u8],
+    want_format: DiagFormat,
+    line_no: u64,
+    mut acc: DiagAccum,
+) -> bool {
+    let c = std.json.Cursor.new(trimmed)
+    let ok_scan: bool = try {
+        if !(cur_kind(c)? is .Object) {
+            return false
+        }
+        let reason_str: str = ""
+        let has_reason = false
+        let is_rustc_diag = false
+        let cargo_msg_cur: Option<std.json.Cursor> = .None
+        let has_level_top = false
+        let has_msg_str_top = false
+        let has_spans_arr_top = false
+        let has_span_obj_top = false
+        let has_rule_top = false
+        let has_file_top = false
+
+        let blood_diags_cur: Option<std.json.Cursor> = .None
+        let blood_findings_cur: Option<std.json.Cursor> = .None
+        let blood_dead_cur: Option<std.json.Cursor> = .None
+        let blood_choices_cur: Option<std.json.Cursor> = .None
+        let blood_refusals_cur: Option<std.json.Cursor> = .None
+        let bad_blood_field: str = ""
+
+        while cur_next_field(mut c)? is .Some(f) {
+            if field_key_eq(f, "reason") {
+                if cur_opt_str(f.value)? is .Some(s) {
+                    reason_str = move s
+                    has_reason = true
+                }
+            } else if field_key_eq(f, "$$message_type") {
+                if cur_opt_str(f.value)? is .Some(s) {
+                    if s == "diagnostic" { is_rustc_diag = true }
+                }
+            } else if field_key_eq(f, "message") {
+                let mk = cur_kind(f.value)?
+                if mk is .Object {
+                    cargo_msg_cur = .Some(f.value)
+                } else if mk is .Str {
+                    has_msg_str_top = true
+                }
+            } else if field_key_eq(f, "level") || field_key_eq(f, "severity") {
+                if cur_kind(f.value)? is .Str { has_level_top = true }
+            } else if field_key_eq(f, "spans") {
+                if cur_kind(f.value)? is .Array { has_spans_arr_top = true }
+            } else if field_key_eq(f, "span") {
+                if cur_kind(f.value)? is .Object { has_span_obj_top = true }
+            } else if field_key_eq(f, "rule") {
+                if cur_kind(f.value)? is .Str { has_rule_top = true }
+            } else if field_key_eq(f, "file") {
+                if cur_kind(f.value)? is .Str { has_file_top = true }
+            } else if field_key_eq(f, "diagnostics") {
+                let k = cur_kind(f.value)?
+                if k is .Array { blood_diags_cur = .Some(f.value) }
+                else if !(k is .Null) { bad_blood_field = "diagnostics must be an array" }
+            } else if field_key_eq(f, "findings") {
+                let k = cur_kind(f.value)?
+                if k is .Array { blood_findings_cur = .Some(f.value) }
+                else if !(k is .Null) { bad_blood_field = "findings must be an array" }
+            } else if field_key_eq(f, "dead") {
+                let k = cur_kind(f.value)?
+                if k is .Object { blood_dead_cur = .Some(f.value) }
+                else if !(k is .Null) { bad_blood_field = "dead must be an object" }
+            } else if field_key_eq(f, "choices") {
+                let k = cur_kind(f.value)?
+                if k is .Array { blood_choices_cur = .Some(f.value) }
+                else if !(k is .Null) { bad_blood_field = "choices must be an array" }
+            } else if field_key_eq(f, "refusals") {
+                let k = cur_kind(f.value)?
+                if k is .Array { blood_refusals_cur = .Some(f.value) }
+                else if !(k is .Null) { bad_blood_field = "refusals must be an array" }
+            }
+        }
+        if !c.at_end() {
+            record_malformed(mut acc, line_no, "trailing tokens after JSON object", trimmed)
+            return false
+        }
+        if !bad_blood_field.is_empty() {
+            record_malformed(mut acc, line_no, "malformed blood envelope field: ${bad_blood_field}", trimmed)
+            return false
+        }
+
+        if has_reason {
+            if want_format is .Blood {
+                record_malformed(mut acc, line_no, "cargo record in --format blood stream", trimmed)
+                return false
+            }
+            if reason_str == "compiler-artifact" || reason_str == "build-script-executed" || reason_str == "build-finished" {
+                acc.saw_cargo = true
+                acc.skipped_records += 1
+                return true
+            }
+            if reason_str == "compiler-message" {
+                let .Some(mc) = cargo_msg_cur else {
+                    record_malformed(mut acc, line_no, "cargo compiler-message missing message object", trimmed)
+                    return false
+                }
+                acc.saw_cargo = true
+                let ok_diag = extract_cargo_diag_obj(mc, [], 0, mut acc)?
+                if !ok_diag {
+                    record_malformed(mut acc, line_no, "invalid cargo compiler-message payload", trimmed)
+                    return false
+                }
+                return true
+            }
+            record_malformed(mut acc, line_no, "unrecognized cargo reason '${reason_str}'", trimmed)
+            return false
+        }
+
+        if is_rustc_diag {
+            if want_format is .Blood {
+                record_malformed(mut acc, line_no, "rustc diagnostic in --format blood stream", trimmed)
+                return false
+            }
+            acc.saw_cargo = true
+            let ok_diag = extract_cargo_diag_obj(std.json.Cursor.new(trimmed), [], 0, mut acc)?
+            if !ok_diag {
+                record_malformed(mut acc, line_no, "invalid rustc diagnostic payload", trimmed)
+                return false
+            }
+            return true
+        }
+
+        let is_blood_envelope = blood_diags_cur.is_some()
+            || blood_findings_cur.is_some()
+            || blood_choices_cur.is_some()
+            || blood_refusals_cur.is_some()
+        if is_blood_envelope {
+            if want_format is .Cargo {
+                record_malformed(mut acc, line_no, "blood record in --format cargo stream", trimmed)
+                return false
+            }
+            acc.saw_blood = true
+            return extract_blood_envelope(
+                blood_diags_cur,
+                blood_findings_cur,
+                blood_dead_cur,
+                blood_refusals_cur,
+                blood_choices_cur,
+                line_no,
+                trimmed,
+                mut acc,
+            )?
+        }
+
+        if has_level_top && has_msg_str_top && (has_span_obj_top || has_spans_arr_top || has_rule_top || has_file_top) {
+            if want_format is .Cargo {
+                if has_spans_arr_top && !has_rule_top && !has_span_obj_top && !has_file_top {
+                    acc.saw_cargo = true
+                    if extract_cargo_diag_obj(std.json.Cursor.new(trimmed), [], 0, mut acc)? {
+                        return true
+                    }
+                }
+                record_malformed(mut acc, line_no, "non-cargo diagnostic object in --format cargo stream", trimmed)
+                return false
+            }
+            acc.saw_blood = true
+            if !extract_blood_structured_obj(std.json.Cursor.new(trimmed), mut acc)? {
+                record_malformed(mut acc, line_no, "invalid structured blood diagnostic object", trimmed)
+                return false
+            }
+            return true
+        }
+
+        record_malformed(mut acc, line_no, "unrecognized JSON object (not a Cargo or Blood diagnostic)", trimmed)
+        false
+    } catch {
+        std.json.Bad { .. } => {
+            record_malformed(mut acc, line_no, "invalid JSON syntax", trimmed)
+            false
+        },
+    }
+    ok_scan
+}
+
+/// Ordering comparator: higher severity first, then higher `occurrences`, then earlier `first_order`.
+@inline(always)
+priv fn diag_ranks_before(a: DiagEntry, b: DiagEntry) -> bool {
+    let ra = diag_level_rank(a.level)
+    let rb = diag_level_rank(b.level)
+    if ra != rb {
+        return ra > rb
+    }
+    if a.occurrences != b.occurrences {
+        return a.occurrences > b.occurrences
+    }
+    a.first_order < b.first_order
+}
+
+/// Parse and deduplicate a Cargo/Blood NDJSON diagnostics stream using an explicit SipHash key.
+@inline(never)
+pub fn diagnostics_bytes_with_key(raw: [u8], opts: DiagOptions, key: std.crypto.SipKey) -> DiagReport {
+    let acc = DiagAccum {
+        index_map: std.SecureMap.with_key_and_capacity(key, 64),
+        entries: [],
+        key_buf: std.bytes.Bytes.with_capacity(512),
+        total_diagnostics: 0,
+        ice_count: 0,
+        error_count: 0,
+        warn_count: 0,
+        note_count: 0,
+        help_count: 0,
+        skipped_records: 0,
+        malformed_lines: 0,
+        malformed_samples: [],
+        saw_cargo: false,
+        saw_blood: false,
+    }
+
+    let n = raw.len()
+    let non_empty_lines: u64 = 0
+
+    let handled_pretty = false
+    if n > 0 {
+        let nl0 = std.bytes.find_byte(raw, 0, n, '\n')
+        let end0 = if nl0 > 0 && raw[nl0 - 1] == '\r' { nl0 - 1 } else { nl0 }
+        let line0_trim = std.bytes.trim_ascii(raw[0..end0])
+        if nl0 < n && line0_trim.len() == 1 && line0_trim[0] == '{' {
+            let stripped_all = strip_ansi_bytes(raw)
+            let trim_all = std.bytes.trim_ascii(stripped_all.view_of())
+            if trim_all.len() >= 2 && trim_all[0] == '{' && trim_all[trim_all.len() - 1] == '}' {
+                let probe_ok: bool = try {
+                    let pc = std.json.Cursor.new(trim_all)
+                    pc.skip_value()?
+                    pc.at_end()
+                } catch {
+                    std.json.Bad { .. } => false,
+                }
+                if probe_ok {
+                    non_empty_lines = 1
+                    let _ = process_json_object_line(trim_all, opts.format, 1, mut acc)
+                    handled_pretty = true
+                }
+            }
+        }
+    }
+
+    if !handled_pretty {
+        let pending: ansi.Pending = .None
+        let stripped_line = std.bytes.Bytes.with_capacity(512)
+        let pos: u64 = 0
+        let line_no: u64 = 0
+
+        while pos < n {
+            let start = pos
+            let nl = std.bytes.find_byte(raw, pos, n, '\n')
+            let end = if nl > start && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+            pos = if nl < n { nl + 1 } else { n }
+            line_no += 1
+
+            let slice = raw[start..end]
+            let clean_bytes: [u8] = if !(pending is .None) || ansi.find_control(slice, 0, slice.len()) < slice.len() {
+                stripped_line.clear()
+                ansi.strip_into(slice, mut pending, .All, mut stripped_line)
+                stripped_line.view_of()
+            } else {
+                slice
+            }
+
+            let trimmed = std.bytes.trim_ascii(clean_bytes)
+            if trimmed.len() == 0 {
+                continue
+            }
+            non_empty_lines += 1
+
+            if trimmed[0] != '{' || trimmed[trimmed.len() - 1] != '}' {
+                record_malformed(mut acc, line_no, "non-JSON line (expected JSON object)", trimmed)
+                continue
+            }
+            let _ = process_json_object_line(trimmed, opts.format, line_no, mut acc)
+        }
+    }
+
+    let unique_total = acc.entries.len()
+    let min_rank = diag_level_rank(opts.min_level)
+    let idxs: Vec<u64> = []
+    for i in 0..unique_total {
+        if diag_level_rank(acc.entries[i].level) >= min_rank {
+            idxs.push(i)
+        }
+    }
+    let matched_total = idxs.len()
+
+    // Simple insertion/selection sort for top-K (avoids a second 20 KiB `std.sort_by` monomorphization).
+    let shown_count = if idxs.len() < opts.top { idxs.len() } else { opts.top }
+    let idx_mut = idxs.items.slice_mut(0, idxs.len())
+    for k in 0..shown_count {
+        let best = k
+        let j = k + 1
+        while j < matched_total {
+            if diag_ranks_before(acc.entries[idx_mut[j]], acc.entries[idx_mut[best]]) {
+                best = j
+            }
+            j += 1
+        }
+        if best != k {
+            let tmp = idx_mut[k]
+            idx_mut[k] = idx_mut[best]
+            idx_mut[best] = tmp
+        }
+    }
+
+    let emitted: Vec<DiagEntry> = Vec.with_capacity(shown_count)
+    let emut = acc.entries.items.slice_mut(0, unique_total)
+    for k in 0..shown_count {
+        let gi = idxs[k]
+        let empty_entry = DiagEntry {
+            code: "",
+            level: .Help,
+            message: "",
+            occurrences: 0,
+            first_order: 0,
+            primary_spans: [],
+            notes: [],
+            suppressed_notes: 0,
+        }
+        let taken = std.mem.replace(mut emut[gi], move empty_entry)
+        emitted.push(move taken)
+    }
+
+    let truncated = shown_count < matched_total
+    let complete = (acc.malformed_lines == 0) && !truncated
+    let suppressed = if unique_total >= shown_count { unique_total - shown_count } else { 0 }
+    let fmt_label: str = match opts.format {
+        .Cargo => "cargo",
+        .Blood => "blood",
+        .Auto => {
+            if acc.saw_cargo && acc.saw_blood {
+                "mixed"
+            } else if acc.saw_cargo {
+                "cargo"
+            } else if acc.saw_blood {
+                "blood"
+            } else {
+                "auto"
+            }
+        },
+    }
+
+    DiagReport {
+        format: move fmt_label,
+        complete,
+        truncated,
+        malformed_lines: acc.malformed_lines,
+        lines: non_empty_lines,
+        skipped_records: acc.skipped_records,
+        summary: DiagSummary {
+            total_diagnostics: acc.total_diagnostics,
+            unique: unique_total,
+            matched: matched_total,
+            shown: shown_count,
+            suppressed,
+            ice: acc.ice_count,
+            errors: acc.error_count,
+            warnings: acc.warn_count,
+            notes: acc.note_count,
+            helps: acc.help_count,
+        },
+        diagnostics: move emitted,
+        malformed_samples: move acc.malformed_samples,
+    }
+}
+
+/// Parse and deduplicate a Cargo/Blood NDJSON diagnostics stream using fail-closed OS-seeded SipHash.
+@inline(never)
+pub fn diagnostics_bytes(
+    raw: [u8],
+    opts: DiagOptions,
+) -> DiagReport needs { std.sys.Random } fails { std.os.Errno } {
+    diagnostics_bytes_with_key(raw, opts, bseed.random_sip_key()?)
+}
+
+/// Render `blog diagnostics` in compact agent-friendly text format.
+@inline(never)
+pub fn format_diag_text(report: DiagReport) -> str {
+    let b = std.text.Builder.new()
+    b_str(mut b, "format=")
+    b_str(mut b, report.format)
+    b_str(mut b, if report.complete { " complete=true" } else { " complete=false" })
+    if report.truncated {
+        b_str(mut b, " truncated=true")
+    }
+    builder_push_kv_u64(mut b, " total=", report.summary.total_diagnostics)
+    builder_push_kv_u64(mut b, " unique=", report.summary.unique)
+    builder_push_kv_u64(mut b, " shown=", report.summary.shown)
+    builder_push_kv_u64(mut b, " suppressed=", report.summary.suppressed)
+    if report.summary.ice > 0 {
+        builder_push_kv_u64(mut b, " ice=", report.summary.ice)
+    }
+    builder_push_kv_u64(mut b, " errors=", report.summary.errors)
+    builder_push_kv_u64(mut b, " warnings=", report.summary.warnings)
+    builder_push_kv_u64(mut b, " malformed=", report.malformed_lines)
+    b_str(mut b, "\n")
+
+    for d in report.diagnostics {
+        b_str(mut b, "[")
+        b_str(mut b, diag_level_upper(d.level))
+        if !d.code.is_empty() {
+            b_str(mut b, " ")
+            b_str(mut b, d.code)
+        }
+        builder_push_kv_u64(mut b, " x", d.occurrences)
+        b_str(mut b, "] ")
+        if d.primary_spans.len() > 0 {
+            for si in 0..d.primary_spans.len() {
+                if si > 0 { b_str(mut b, ", ") }
+                let sp = d.primary_spans[si]
+                b_str(mut b, format_span_location(sp))
+                if !sp.expansion.is_empty() {
+                    b_str(mut b, " [macro ")
+                    b_str(mut b, sp.expansion)
+                    b_str(mut b, "]")
+                }
+            }
+            b_str(mut b, ": ")
+        }
+        b_str(mut b, d.message)
+        if d.primary_spans.len() > 0 && !d.primary_spans[0].label.is_empty() {
+            b_str(mut b, " (")
+            b_str(mut b, d.primary_spans[0].label)
+            b_str(mut b, ")")
+        }
+        b_str(mut b, "\n")
+        for note in d.notes {
+            b_str(mut b, "  ")
+            b_str(mut b, note)
+            b_str(mut b, "\n")
+        }
+        if d.suppressed_notes > 0 {
+            builder_push_kv_u64(mut b, "  ... +", d.suppressed_notes)
+            b_str(mut b, " more notes\n")
+        }
+    }
+
+    for ms in report.malformed_samples {
+        builder_push_kv_u64(mut b, "malformed: line ", ms.line)
+        b_str(mut b, ": ")
+        b_str(mut b, ms.reason)
+        b_str(mut b, " | ")
+        b_str(mut b, ms.sample)
+        b_str(mut b, "\n")
+    }
+    b.finish()
+}
+
+/// Render `blog diagnostics --json` as compact RFC 8259 JSON via `std.json.Writer`.
+@inline(never)
+pub fn format_diag_json(report: DiagReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    jw_str(mut w, "format", report.format)
+    jw_bool(mut w, "complete", report.complete)
+    jw_bool(mut w, "truncated", report.truncated)
+    jw_u64(mut w, "malformed_lines", report.malformed_lines)
+    jw_u64(mut w, "lines", report.lines)
+    jw_u64(mut w, "skipped_records", report.skipped_records)
+
+    w.key("summary")
+    w.begin_object()
+    jw_u64(mut w, "total_diagnostics", report.summary.total_diagnostics)
+    jw_u64(mut w, "unique", report.summary.unique)
+    jw_u64(mut w, "matched", report.summary.matched)
+    jw_u64(mut w, "shown", report.summary.shown)
+    jw_u64(mut w, "suppressed", report.summary.suppressed)
+    jw_u64(mut w, "ice", report.summary.ice)
+    jw_u64(mut w, "errors", report.summary.errors)
+    jw_u64(mut w, "warnings", report.summary.warnings)
+    jw_u64(mut w, "notes", report.summary.notes)
+    jw_u64(mut w, "helps", report.summary.helps)
+    w.end_object()
+
+    w.key("diagnostics")
+    w.begin_array()
+    for d in report.diagnostics {
+        w.begin_object()
+        jw_str(mut w, "code", d.code)
+        jw_str(mut w, "level", diag_level_lower(d.level))
+        jw_str(mut w, "message", d.message)
+        jw_u64(mut w, "occurrences", d.occurrences)
+        w.key("primary_spans")
+        w.begin_array()
+        for sp in d.primary_spans {
+            w.begin_object()
+            jw_str(mut w, "file", sp.file)
+            jw_u64(mut w, "line", sp.line)
+            jw_u64(mut w, "col", sp.col)
+            if sp.end_line > 0 {
+                jw_u64(mut w, "end_line", sp.end_line)
+            }
+            if sp.end_col > 0 {
+                jw_u64(mut w, "end_col", sp.end_col)
+            }
+            if sp.byte_end > 0 {
+                jw_u64(mut w, "byte_start", sp.byte_start)
+                jw_u64(mut w, "byte_end", sp.byte_end)
+            }
+            jw_str(mut w, "location", format_span_location(sp))
+            if !sp.label.is_empty() {
+                jw_str(mut w, "label", sp.label)
+            }
+            if !sp.expansion.is_empty() {
+                jw_str(mut w, "expansion", sp.expansion)
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.key("notes")
+        w.begin_array()
+        for n in d.notes {
+            w.str(n)
+        }
+        w.end_array()
+        if d.suppressed_notes > 0 {
+            jw_u64(mut w, "suppressed_notes", d.suppressed_notes)
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    if report.malformed_samples.len() > 0 {
+        w.key("malformed_samples")
+        w.begin_array()
+        for ms in report.malformed_samples {
+            w.begin_object()
+            jw_u64(mut w, "line", ms.line)
+            jw_str(mut w, "reason", ms.reason)
+            jw_str(mut w, "sample", ms.sample)
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.end_object()
+    let out = w.finish()
+    "$out\n"
+}

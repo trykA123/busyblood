@@ -1,0 +1,19 @@
+/// bxml: streaming XML 1.0 to compact JSON converter, tag/attribute query, and text extractor.
+Package {
+    name: "bxml"
+    src: "."
+    entry: "bxml.main"
+    caps: [.Env, .Fs, .Stdio, .Random]
+    test_caps: [.Fs, .Stdio, .Random]
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../../libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Path { path: "../../libs/bjson" }, caps: [] }
+        Dep { name: "bseed", source: .Path { path: "../../libs/bseed" }, caps: [.Random] }
+        Dep { name: "bstdio", source: .Path { path: "../../libs/bstdio" }, caps: [.Stdio] }
+        Dep { name: "binput", source: .Path { path: "../../libs/binput" }, caps: [.Fs, .Stdio] }
+        Dep { name: "xml", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Path { path: "../../libs/btest" }, caps: [] }
+    ]
+}

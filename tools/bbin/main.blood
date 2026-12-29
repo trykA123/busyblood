@@ -1,0 +1,242 @@
+/// CLI entry point and strict argument parser for `bbin`.
+namespace bbin
+
+/// Parsed CLI command for `bbin`.
+@derive(Eq, Show)
+pub enum Command {
+    Help,
+    Inspect {
+        files: Vec<str>,
+        scan_isa: bool,
+        json: bool,
+    },
+    Check {
+        files: Vec<str>,
+        policy: CheckPolicy,
+        json: bool,
+    },
+    Compare {
+        file_a: str,
+        file_b: str,
+        scan_isa: bool,
+        json: bool,
+    },
+}
+
+/// Returns usage text for `bbin --help`.
+pub fn help_text() -> str {
+    "bbin - Zero-FFI binary ABI, ISA, GLIBC, RELR, and portability auditor\n\n"
+        .concat("Usage:\n")
+        .concat("  bbin [inspect] FILE... [--scan-isa] [--json]\n")
+        .concat("  bbin check FILE... [--max-glibc VER] [--no-relr] [--max-isa x86-64|v2|v3|v4] [--no-home-paths] [--json]\n")
+        .concat("  bbin compare FILE_A FILE_B [--scan-isa] [--json]\n")
+        .concat("  bbin --help\n\n")
+        .concat("Formats: ELF64 (little-endian), PE32, PE32+, MachO64 (thin/universal), AR (GNU/BSD/thin)\n\n")
+        .concat("Options:\n")
+        .concat("  --scan-isa               Disassemble x86-64 executable sections for scanned_isa\n")
+        .concat("  --max-glibc VER          Fail check if max GLIBC exceeds VER (e.g. 2.27, 2.34)\n")
+        .concat("  --no-relr                Fail check if DT_RELR, SHT_RELR, or GLIBC_ABI_DT_RELR is present\n")
+        .concat("  --max-isa LEVEL          Fail check if declared or scanned x86-64 ISA exceeds x86-64|v2|v3|v4\n")
+        .concat("  --no-home-paths          Fail check if string sections leak /home/ or /Users/ paths\n")
+        .concat("  --json[=true|false]      Emit compact structured JSON output\n")
+        .concat("  --                       Terminate options; treat remaining arguments as file paths\n")
+        .concat("  -h, --help               Show this help message\n\n")
+        .concat("Exit codes: 0 ok/compliant, 1 policy violation (check), 2 usage/IO/malformed input\n")
+}
+
+/// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
+/// Honors `--` option termination strictly so `bbin -- --help` treats `--help` as a file operand.
+pub fn parse_args(args: Vec<str>) -> Command fails { BinError } {
+    if args.is_empty() {
+        fail .Usage { msg: "missing subcommand or FILE argument" }
+    }
+    let cur = bcore.ArgCursor.new(args)
+    let sub: str = "inspect"
+    if cur.peek() is .Some(first) {
+        if first == "help" {
+            if args.len() > 1 {
+                fail .Usage { msg: "unexpected extra argument '${args[1]}' after 'help'" }
+            }
+            return .Help
+        }
+        if first == "inspect" || first == "check" || first == "compare" {
+            sub = move first
+            cur.advance()
+        }
+    }
+
+    let files: Vec<str> = []
+    let json = false
+    let scan_isa = false
+    let max_glibc: Option<str> = .None
+    let no_relr = false
+    let max_isa: Option<IsaLevel> = .None
+    let no_home_paths = false
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "--help" || name == "-h" {
+                    bcore.reject_flag_value(name, inline) catch { e => fail .Usage { msg: e.msg } }
+                    return .Help
+                } else if name == "--json" {
+                    json = bcore.parse_bool_flag("--json", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if name == "--scan-isa" {
+                    scan_isa = bcore.parse_bool_flag("--scan-isa", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if name == "--no-relr" {
+                    if sub != "check" {
+                        fail .Usage { msg: "--no-relr is only valid for the 'check' subcommand" }
+                    }
+                    no_relr = bcore.parse_bool_flag("--no-relr", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if name == "--no-home-paths" {
+                    if sub != "check" {
+                        fail .Usage { msg: "--no-home-paths is only valid for the 'check' subcommand" }
+                    }
+                    no_home_paths = bcore.parse_bool_flag("--no-home-paths", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if name == "--max-glibc" {
+                    if sub != "check" {
+                        fail .Usage { msg: "--max-glibc is only valid for the 'check' subcommand" }
+                    }
+                    let raw = cur.take_value("--max-glibc", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    max_glibc = .Some(parse_glibc_ceiling(raw)?)
+                } else if name == "--max-isa" {
+                    if sub != "check" {
+                        fail .Usage { msg: "--max-isa is only valid for the 'check' subcommand" }
+                    }
+                    let raw = cur.take_value("--max-isa", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    max_isa = .Some(parse_isa_level(raw)?)
+                } else {
+                    fail .Usage { msg: "unknown flag '$name'" }
+                }
+            },
+            .Pos { value, after_dd: _ } => {
+                files.push(move value)
+            },
+        }
+    }
+
+    if sub == "compare" {
+        if files.len() != 2 {
+            fail .Usage { msg: "'compare' requires exactly 2 FILE arguments (got ${files.len()})" }
+        }
+        return .Compare {
+            file_a: files[0].clone(),
+            file_b: files[1].clone(),
+            scan_isa,
+            json,
+        }
+    }
+    if files.is_empty() {
+        fail .Usage { msg: "missing FILE argument for '$sub'" }
+    }
+    if sub == "check" {
+        .Check {
+            files: move files,
+            policy: CheckPolicy {
+                max_glibc: move max_glibc,
+                no_relr,
+                max_isa,
+                no_home_paths,
+                scan_isa,
+            },
+            json,
+        }
+    } else {
+        .Inspect {
+            files: move files,
+            scan_isa,
+            json,
+        }
+    }
+}
+
+priv fn open_binary_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { BinError } {
+    bfile.open_ro_map(path) catch {
+        e => fail .Io { msg: bcore.format_io_error(e) },
+    }
+}
+
+priv fn inspect_file(path: str, scan_isa: bool) -> BinInfo needs { std.sys.Fs } fails { BinError } {
+    let rmap = open_binary_map(path)?
+    defer bcore.close_read_map_quiet(move rmap)
+    inspect_bytes(path, rmap.view_of(), scan_isa)?
+}
+
+priv fn check_file(path: str, policy: CheckPolicy) -> FileCheckResult needs { std.sys.Fs } fails { BinError } {
+    let rmap = open_binary_map(path)?
+    defer bcore.close_read_map_quiet(move rmap)
+    check_bytes(path, rmap.view_of(), policy)?
+}
+
+priv fn execute(cmd: Command) -> (str, u8) needs { std.sys.Fs } fails { BinError } {
+    match cmd {
+        .Help => (help_text(), 0),
+        .Inspect { files, scan_isa, json } => {
+            let infos: Vec<BinInfo> = Vec.with_capacity(files.len())
+            for p in files.view_of() {
+                infos.push(inspect_file(p, scan_isa)?)
+            }
+            let out = if json {
+                format_inspect_json(infos.view_of())
+            } else {
+                format_inspect_text(infos.view_of())
+            }
+            (out, 0)
+        },
+        .Check { files, policy, json } => {
+            let results: Vec<FileCheckResult> = Vec.with_capacity(files.len())
+            let all_ok = true
+            for p in files.view_of() {
+                let fr = check_file(p, policy)?
+                if !fr.compliant {
+                    all_ok = false
+                }
+                results.push(move fr)
+            }
+            let report = CheckReport { compliant: all_ok, files: move results }
+            let out = if json {
+                format_check_json(report)
+            } else {
+                format_check_text(report)
+            }
+            let rc: u8 = if all_ok { 0 } else { 1 }
+            (out, rc)
+        },
+        .Compare { file_a, file_b, scan_isa, json } => {
+            let info_a = inspect_file(file_a, scan_isa)?
+            let info_b = inspect_file(file_b, scan_isa)?
+            let cmp = compare_infos(info_a, info_b)
+            let out = if json {
+                format_compare_json(cmp)
+            } else {
+                format_compare_text(cmp)
+            }
+            (out, 0)
+        },
+    }
+}
+
+/// Runs `bbin` against `args` (excluding argv[0]), returning the process exit code.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = parse_args(args) catch {
+        e => return bstdio.fail_usage("bbin", e.message()),
+    }
+    let (output, rc) = execute(cmd) catch {
+        e => {
+            std.sys.Stdio.eprintln("bbin: ${e.message()}")
+            return 2
+        },
+    }
+    let io_rc = bstdio.write_stdout("bbin", output)
+    if io_rc != 0 {
+        return 2
+    }
+    rc
+}
+
+/// Entry point providing only the narrow `[.Env, .Fs, .Stdio]` system layers.
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        run(std.os.args())
+    }
+}

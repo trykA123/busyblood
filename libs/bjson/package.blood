@@ -1,0 +1,7 @@
+/// bjson: pure streaming compact/pretty JSON writer, lossy-UTF-8 byte string encoder, and ErrorJson.
+Package {
+    name: "bjson"
+    src: "."
+    caps: []
+    test_caps: []
+}

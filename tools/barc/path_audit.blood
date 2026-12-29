@@ -1,0 +1,376 @@
+/// Path traversal, NUL-byte, symlink-escape, duplicate-member, and size/ratio audit logic.
+namespace barc
+
+/// Converts raw path bytes into a display-safe UTF-8 string, escaping NUL bytes as `\x00`.
+pub fn sanitize_path_bytes(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len + 8)
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b == 0u8 {
+            out.push_str("\\x00")
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            out.push_byte('?')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Returns `true` if `raw` contains any NUL (`0x00`) byte.
+@inline
+pub fn bytes_have_nul(raw: [u8]) -> bool {
+    std.bytes.find_byte(raw, 0, raw.len, 0u8) < raw.len
+}
+
+/// Returns `true` if `raw` starts with a Windows drive prefix (`C:...`).
+@inline
+pub fn has_drive_prefix(raw: [u8]) -> bool {
+    if raw.len < 2 { return false }
+    let c0 = raw[0]
+    raw[1] == ':' && ((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z'))
+}
+
+/// Returns `true` if `raw` is an absolute path (leading `/`, `\`, or drive prefix).
+@inline
+pub fn is_absolute_path(raw: [u8]) -> bool {
+    if raw.len == 0 { return false }
+    raw[0] == '/' || raw[0] == '\\' || has_drive_prefix(raw)
+}
+
+/// Returns `true` if any `/`- or `\`-separated component in `raw` is `".."`.
+pub fn has_parent_traversal(raw: [u8]) -> bool {
+    let start: u64 = 0
+    for i in 0..raw.len + 1 {
+        if i == raw.len || raw[i] == '/' || raw[i] == '\\' {
+            if i - start == 2 && raw[start] == '.' && raw[start + 1] == '.' {
+                return true
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+/// Computes normalized relative path (drops `.`, empty segments, leading `./`, trailing `/`;
+/// turns `\` into `/`) and returns `(normalized, component_count)`.
+/// Returns `("", 0)` for root-only paths such as `.` or `./`.
+pub fn normalize_member_path(raw: [u8]) -> (str, u64) {
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let comps: u64 = 0
+    let start: u64 = 0
+    for i in 0..raw.len + 1 {
+        if i == raw.len || raw[i] == '/' || raw[i] == '\\' {
+            let slen = i - start
+            if slen > 0 && !(slen == 1 && raw[start] == '.') {
+                if comps > 0 { out.push_byte('/') }
+                out.push_bytes(raw[start..i])
+                comps += 1
+            }
+            start = i + 1
+        }
+    }
+    (out.into_str_lossy(), comps)
+}
+
+/// Checks whether a symlink at `member_path` pointing to `target` escapes the archive root.
+/// Returns `.Some(reason)` when unsafe, or `.None` when strictly contained within root.
+pub fn check_symlink_escape(member_path: [u8], target: [u8]) -> Option<str> {
+    if target.len == 0 {
+        return .None
+    }
+    if is_absolute_path(target) {
+        return .Some("symlink target is absolute: '${sanitize_path_bytes(target)}'")
+    }
+    let (_, comps) = normalize_member_path(member_path)
+    let parent_depth: i64 = if comps > 0 { (comps - 1).to_i64() } else { 0i64 }
+    let depth: i64 = parent_depth
+    let start: u64 = 0
+    for i in 0..target.len + 1 {
+        if i == target.len || target[i] == '/' || target[i] == '\\' {
+            let slen = i - start
+            if slen == 2 && target[start] == '.' && target[start + 1] == '.' {
+                depth -= 1
+                if depth < 0 {
+                    return .Some("symlink target '${sanitize_path_bytes(target)}' escapes archive root")
+                }
+            } else if slen > 0 && !(slen == 1 && target[start] == '.') {
+                depth += 1
+            }
+            start = i + 1
+        }
+    }
+    .None
+}
+
+/// Minimum unpacked bytes before compression-ratio heuristic applies (avoids false positives on tiny 1-4 KiB files).
+priv const MIN_RATIO_CHECK_BYTES: u64 = 16_384u64
+
+/// Member kind tags stored in `AuditState.seen`.
+priv const TAG_IMPLICIT_DIR: u8 = 1u8
+priv const TAG_EXPLICIT_DIR: u8 = 2u8
+priv const TAG_FILE: u8 = 3u8
+priv const TAG_SYMLINK: u8 = 4u8
+priv const TAG_OTHER: u8 = 5u8
+
+/// Stateful security auditor shared across TAR, compressed TAR, and ZIP scanners.
+pub struct AuditState {
+    pub format: Format,
+    pub source: str,
+    pub opts: AuditOpts,
+    pub complete: bool,
+    pub archive_bytes: u64,
+    pub total_entries: u64,
+    pub total_uncompressed_bytes: u64,
+    pub total_compressed_bytes: Option<u64>,
+    pub findings_total: u64,
+    pub findings: Vec<AuditFinding>,
+    pub seen: std.SecureMap<str, u8>,
+    pub tracked_bytes: u64,
+    pub max_tracked_members: u64,
+    pub max_tracked_bytes: u64,
+    pub coverage_exhausted: bool,
+    pub reported_ratio: bool,
+    pub reported_total: bool,
+    pub stop_early: bool,
+}
+
+/// Creates a new `AuditState`.
+pub fn AuditState.new(format: Format, source: str, opts: AuditOpts, key: std.crypto.SipKey) -> AuditState {
+    AuditState {
+        format,
+        source: source.clone(),
+        opts,
+        complete: true,
+        archive_bytes: 0,
+        total_entries: 0,
+        total_uncompressed_bytes: 0,
+        total_compressed_bytes: .None,
+        findings_total: 0,
+        findings: Vec.new<AuditFinding>(),
+        seen: std.SecureMap.with_key<str, u8>(key),
+        tracked_bytes: 0,
+        max_tracked_members: MAX_TRACKED_MEMBERS,
+        max_tracked_bytes: MAX_TRACKED_BYTES,
+        coverage_exhausted: false,
+        reported_ratio: false,
+        reported_total: false,
+        stop_early: false,
+    }
+}
+
+/// Marks audit coverage exhausted (sets `complete = false` and emits a `.BudgetExceeded` finding once).
+pub fn AuditState.mark_budget_exceeded(mut st: AuditState, path: str, detail: str) {
+    st.complete = false
+    if !st.coverage_exhausted {
+        st.coverage_exhausted = true
+        st.add_finding(.BudgetExceeded, path, detail)
+    }
+}
+
+/// Appends one structured hazard finding (capped at `MAX_AUDIT_FINDINGS` stored).
+pub fn AuditState.add_finding(mut st: AuditState, kind: FindingKind, path: str, detail: str) {
+    st.findings_total += 1
+    if st.findings.len() < MAX_AUDIT_FINDINGS {
+        st.findings.push(AuditFinding { kind, path: path.clone(), detail: detail.clone() })
+    }
+}
+
+/// Checks live streaming expansion ratio and unpacked-size budget during gzip/zstd decompression.
+/// Sets `st.stop_early = true` when a bomb threshold is breached so streaming aborts immediately.
+pub fn AuditState.check_stream_budget(mut st: AuditState, wire_read: u64, decomp_out: u64) {
+    let hard_stream_cap = sat_add(st.opts.max_total_bytes, 4_194_304)
+    if decomp_out > hard_stream_cap && !st.reported_total {
+        st.reported_total = true
+        st.stop_early = true
+        st.complete = false
+        st.add_finding(
+            .MaxTotalMib,
+            "",
+            "decompressed stream exceeded --max-total-mib (${bcore.fmt_fixed2(st.opts.max_total_mib)} MiB)",
+        )
+    }
+    if decomp_out >= 1_048_576 && wire_read > 0 && !st.reported_ratio {
+        let ratio = decomp_out.to_f64() / wire_read.to_f64()
+        if ratio > st.opts.max_ratio {
+            st.reported_ratio = true
+            st.stop_early = true
+            st.complete = false
+            st.add_finding(
+                .CompressionRatio,
+                "",
+                "stream expansion ratio ${bcore.fmt_fixed2(ratio)}x exceeds --max-ratio ${bcore.fmt_fixed2(st.opts.max_ratio)}x",
+            )
+        }
+    }
+}
+
+/// Audits one archive member's path, link target, duplicate status, and size/ratio limits.
+pub fn AuditState.audit_member(
+    mut st: AuditState,
+    raw_path: [u8],
+    kind: EntryKind,
+    raw_link: [u8],
+    is_hardlink: bool,
+    uncomp_size: u64,
+    comp_size: Option<u64>,
+) {
+    st.total_entries += 1
+    let disp = sanitize_path_bytes(raw_path)
+
+    // 1. NUL bytes in member path or link target
+    if bytes_have_nul(raw_path) {
+        st.add_finding(.NulByte, disp, "member path contains NUL byte")
+    }
+    if bytes_have_nul(raw_link) {
+        st.add_finding(.NulByte, disp, "link target contains NUL byte")
+    }
+
+    // 2. Absolute path / drive prefix
+    if is_absolute_path(raw_path) {
+        st.add_finding(.AbsolutePath, disp, "member path is absolute")
+    }
+
+    // 3. Zip-Slip (`..` traversal)
+    if has_parent_traversal(raw_path) {
+        st.add_finding(.ZipSlip, disp, "member path contains parent traversal ('..')")
+    }
+
+    // 4. Symlink / hardlink target escapes
+    if kind is .Symlink {
+        if check_symlink_escape(raw_path, raw_link) is .Some(reason) {
+            st.add_finding(.SymlinkEscape, disp, reason)
+        }
+    } else if is_hardlink && raw_link.len > 0 {
+        if is_absolute_path(raw_link) {
+            st.add_finding(.AbsolutePath, disp, "hardlink target '${sanitize_path_bytes(raw_link)}' is absolute")
+        }
+        if has_parent_traversal(raw_link) {
+            st.add_finding(.ZipSlip, disp, "hardlink target '${sanitize_path_bytes(raw_link)}' contains parent traversal ('..')")
+        }
+    }
+
+    // 5. Duplicate member names and symlink-ancestor writes (with bounded depth + byte budget)
+    let (norm, comps) = normalize_member_path(raw_path)
+    if comps > 0 {
+        if comps > MAX_PATH_DEPTH {
+            st.mark_budget_exceeded(disp, "member path depth ($comps) exceeds maximum tracked depth ($MAX_PATH_DEPTH); coverage incomplete")
+        } else {
+            let nb: [u8] = norm
+            for i in 0..nb.len {
+                if nb[i] == '/' {
+                    let anc = norm[0..i]
+                    match st.seen.get_cloned_str(anc) {
+                        .Some(tag) => {
+                            if tag == TAG_SYMLINK {
+                                st.add_finding(.SymlinkEscape, disp, "member traverses symlink ancestor '$anc'")
+                            }
+                        },
+                        .None => {
+                            if st.seen.len() < st.max_tracked_members && sat_add(st.tracked_bytes, i) <= st.max_tracked_bytes {
+                                st.tracked_bytes = sat_add(st.tracked_bytes, i)
+                                st.seen.insert(anc.clone(), TAG_IMPLICIT_DIR)
+                            } else {
+                                st.mark_budget_exceeded(disp, "path-tracking budget exhausted (entries=${st.seen.len()}, bytes=${st.tracked_bytes}); audit coverage incomplete")
+                                break
+                            }
+                        },
+                    }
+                }
+            }
+            let new_tag: u8 = match kind {
+                .Dir => TAG_EXPLICIT_DIR,
+                .File => TAG_FILE,
+                .Symlink => TAG_SYMLINK,
+                .Other => TAG_OTHER,
+            }
+            match st.seen.index_of_str_opt(norm) {
+                .Some(idx) => {
+                    let prev = st.seen.values_view()[idx]
+                    if prev == TAG_IMPLICIT_DIR && (kind is .Dir) {
+                        st.seen.with_value_mut(idx, |mut v: u8| -> () { v = TAG_EXPLICIT_DIR })
+                    } else if prev == TAG_IMPLICIT_DIR && (kind is .Symlink) {
+                        st.add_finding(.SymlinkEscape, disp, "symlink conflicts with prior child directory '$norm'")
+                        st.seen.with_value_mut(idx, |mut v: u8| -> () { v = TAG_SYMLINK })
+                    } else {
+                        st.add_finding(.DuplicateMember, disp, "duplicate member path '$norm'")
+                    }
+                },
+                .None => {
+                    let nlen = norm.len()
+                    if st.seen.len() < st.max_tracked_members && sat_add(st.tracked_bytes, nlen) <= st.max_tracked_bytes {
+                        st.tracked_bytes = sat_add(st.tracked_bytes, nlen)
+                        st.seen.insert(move norm, new_tag)
+                    } else {
+                        st.mark_budget_exceeded(disp, "path-tracking budget exhausted (entries=${st.seen.len()}, bytes=${st.tracked_bytes}); audit coverage incomplete")
+                    }
+                },
+            }
+        }
+    }
+
+    // 6. Unpacked size and per-entry compression ratio checks
+    if kind is .File {
+        st.total_uncompressed_bytes = sat_add(st.total_uncompressed_bytes, uncomp_size)
+        if st.total_uncompressed_bytes > st.opts.max_total_bytes && !st.reported_total {
+            st.reported_total = true
+            st.stop_early = true
+            st.complete = false
+            st.add_finding(
+                .MaxTotalMib,
+                disp,
+                "total uncompressed size ${bcore.fmt_bytes_human(st.total_uncompressed_bytes)} exceeds --max-total-mib (${bcore.fmt_fixed2(st.opts.max_total_mib)} MiB)",
+            )
+        }
+        if comp_size is .Some(cs) {
+            if uncomp_size > 0 && cs == 0 {
+                st.reported_ratio = true
+                st.add_finding(.CompressionRatio, disp, "non-empty entry has zero compressed size")
+            } else if uncomp_size >= MIN_RATIO_CHECK_BYTES && cs > 0 {
+                let ratio = uncomp_size.to_f64() / cs.to_f64()
+                if ratio > st.opts.max_ratio {
+                    st.reported_ratio = true
+                    st.add_finding(
+                        .CompressionRatio,
+                        disp,
+                        "entry ratio ${bcore.fmt_fixed2(ratio)}x exceeds --max-ratio ${bcore.fmt_fixed2(st.opts.max_ratio)}x",
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Performs final aggregate compression-ratio check and returns `AuditReport`.
+pub fn AuditState.finish(move st: AuditState) -> AuditReport {
+    if !st.reported_ratio && st.total_uncompressed_bytes >= MIN_RATIO_CHECK_BYTES {
+        if st.total_compressed_bytes is .Some(comp) {
+            if comp > 0 {
+                let ratio = st.total_uncompressed_bytes.to_f64() / comp.to_f64()
+                if ratio > st.opts.max_ratio {
+                    st.reported_ratio = true
+                    st.add_finding(
+                        .CompressionRatio,
+                        "",
+                        "archive ratio ${bcore.fmt_fixed2(ratio)}x exceeds --max-ratio ${bcore.fmt_fixed2(st.opts.max_ratio)}x",
+                    )
+                }
+            }
+        }
+    }
+    AuditReport {
+        format: st.format,
+        source: st.source,
+        safe: st.findings_total == 0 && st.complete,
+        complete: st.complete,
+        archive_bytes: st.archive_bytes,
+        total_entries: st.total_entries,
+        total_uncompressed_bytes: st.total_uncompressed_bytes,
+        total_compressed_bytes: st.total_compressed_bytes,
+        max_ratio: st.opts.max_ratio,
+        max_total_mib: st.opts.max_total_mib,
+        findings_total: st.findings_total,
+        findings_truncated: st.findings_total > st.findings.len(),
+        findings: st.findings,
+    }
+}

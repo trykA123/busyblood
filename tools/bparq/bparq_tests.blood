@@ -1,0 +1,1653 @@
+/// Pure-Blood unit and integration tests for `bparq` using synthetic multi-column,
+/// multi-row-group Apache Parquet fixtures.
+namespace bparq
+
+priv const CT_STOP: u8 = 0
+priv const CT_BOOL_TRUE: u8 = 1
+priv const CT_BOOL_FALSE: u8 = 2
+priv const CT_I32: u8 = 5
+priv const CT_I64: u8 = 6
+priv const CT_BINARY: u8 = 8
+priv const CT_LIST: u8 = 9
+priv const CT_STRUCT: u8 = 12
+
+priv fn push_uvarint(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    loop {
+        let byte = (v & 0x7f).to_u8()
+        v >>= 7
+        if v == 0 {
+            b.push_byte(byte)
+            return
+        }
+        b.push_byte(byte | 0x80)
+    }
+}
+
+@overflow(wrap)
+priv fn zigzag_i64(n: i64) -> u64 {
+    ((n << 1) ^ (n >> 63)).to_u64()
+}
+
+priv fn push_field_hdr(mut b: std.bytes.Bytes, fid: i16, mut last_id: i16, wt: u8) {
+    let delta: i32 = fid.to_i32() - last_id.to_i32()
+    if delta > 0 && delta <= 15 {
+        b.push_byte(((delta.to_u8() << 4) | (wt & 0x0f)))
+    } else {
+        b.push_byte(wt & 0x0f)
+        push_uvarint(mut b, zigzag_i64(fid.to_i64()))
+    }
+    last_id = fid
+}
+
+priv fn push_list_hdr(mut b: std.bytes.Bytes, elem_wt: u8, count: u64) {
+    if count < 15 {
+        b.push_byte((count.to_u8() << 4) | (elem_wt & 0x0f))
+    } else {
+        b.push_byte(0xf0 | (elem_wt & 0x0f))
+        push_uvarint(mut b, count)
+    }
+}
+
+priv fn push_tstr(mut b: std.bytes.Bytes, s: str) {
+    push_uvarint(mut b, s.len())
+    b.push_str(s)
+}
+
+priv fn push_tbytes(mut b: std.bytes.Bytes, xs: [u8]) {
+    push_uvarint(mut b, xs.len())
+    b.push_bytes(xs)
+}
+
+priv struct BuiltChunk {
+    priv pt_code: i32,
+    priv codec_code: i32,
+    priv name: str,
+    priv num_values: i64,
+    priv data_off: i64,
+    priv dict_off: Option<i64>,
+    priv data_encoding: i32,
+    priv comp_size: i64,
+    priv uncomp_size: i64,
+    priv null_count: Option<i64>,
+    priv min_bytes: Option<Vec<u8>>,
+    priv max_bytes: Option<Vec<u8>>,
+    priv is_min_exact: Option<bool>,
+    priv is_max_exact: Option<bool>,
+}
+
+priv fn clone_opt_bytes(opt: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match opt {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+priv fn write_v1_plain_chunk(
+    mut f: std.bytes.Bytes,
+    name: str,
+    pt_code: i32,
+    codec_code: i32,
+    num_values: i64,
+    raw_body: [u8],
+    null_count: Option<i64>,
+    min_bytes: Option<Vec<u8>>,
+    max_bytes: Option<Vec<u8>>,
+) -> BuiltChunk {
+    let body = if codec_code == 6 {
+        std.compress.zstd.compress(raw_body)
+    } else {
+        let copy: Vec<u8> = Vec.with_capacity(raw_body.len())
+        for i in 0..raw_body.len() {
+            copy.push(raw_body[i])
+        }
+        copy
+    }
+    let data_off = f.len().to_i64()
+    let plid: i16 = 0
+    push_field_hdr(mut f, 1, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(0)) // DATA_PAGE (V1)
+    push_field_hdr(mut f, 2, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(raw_body.len().to_i64()))
+    push_field_hdr(mut f, 3, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(body.len().to_i64()))
+    push_field_hdr(mut f, 5, mut plid, CT_STRUCT)
+    let v1l: i16 = 0
+    push_field_hdr(mut f, 1, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(num_values))
+    push_field_hdr(mut f, 2, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(0)) // PLAIN
+    push_field_hdr(mut f, 3, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(3)) // RLE def
+    push_field_hdr(mut f, 4, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(3)) // RLE rep
+    f.push_byte(CT_STOP)
+    f.push_byte(CT_STOP)
+    let hdr_bytes = f.len().to_i64() - data_off
+    f.push_bytes(body.view_of())
+    let comp_size = f.len().to_i64() - data_off
+    let uncomp_size = hdr_bytes + raw_body.len().to_i64()
+    BuiltChunk {
+        pt_code,
+        codec_code,
+        name: name.clone(),
+        num_values,
+        data_off,
+        dict_off: .None,
+        data_encoding: 0,
+        comp_size,
+        uncomp_size,
+        null_count,
+        min_bytes: clone_opt_bytes(min_bytes),
+        max_bytes: clone_opt_bytes(max_bytes),
+        is_min_exact: if min_bytes.is_some() { .Some(true) } else { .None },
+        is_max_exact: if max_bytes.is_some() { .Some(true) } else { .None },
+    }
+}
+
+priv fn write_v1_dict_chunk(
+    mut f: std.bytes.Bytes,
+    name: str,
+    pt_code: i32,
+    codec_code: i32,
+    dict_num_values: i64,
+    raw_dict: [u8],
+    data_num_values: i64,
+    data_encoding: i32,
+    raw_indices: [u8],
+    null_count: Option<i64>,
+    min_bytes: Option<Vec<u8>>,
+    max_bytes: Option<Vec<u8>>,
+) -> BuiltChunk {
+    let dict_body = if codec_code == 6 {
+        std.compress.zstd.compress(raw_dict)
+    } else {
+        let copy: Vec<u8> = Vec.with_capacity(raw_dict.len())
+        copy.push_bytes(raw_dict)
+        copy
+    }
+    let dict_off = f.len().to_i64()
+    let dplid: i16 = 0
+    push_field_hdr(mut f, 1, mut dplid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(2)) // DICTIONARY_PAGE
+    push_field_hdr(mut f, 2, mut dplid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(raw_dict.len().to_i64()))
+    push_field_hdr(mut f, 3, mut dplid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(dict_body.len().to_i64()))
+    push_field_hdr(mut f, 7, mut dplid, CT_STRUCT)
+    let dl: i16 = 0
+    push_field_hdr(mut f, 1, mut dl, CT_I32)
+    push_uvarint(mut f, zigzag_i64(dict_num_values))
+    push_field_hdr(mut f, 2, mut dl, CT_I32)
+    push_uvarint(mut f, zigzag_i64(0)) // PLAIN dictionary entries
+    f.push_byte(CT_STOP)
+    f.push_byte(CT_STOP)
+    let dict_hdr_bytes = f.len().to_i64() - dict_off
+    f.push_bytes(dict_body.view_of())
+
+    let data_body = if codec_code == 6 {
+        std.compress.zstd.compress(raw_indices)
+    } else {
+        let copy: Vec<u8> = Vec.with_capacity(raw_indices.len())
+        copy.push_bytes(raw_indices)
+        copy
+    }
+    let data_off = f.len().to_i64()
+    let plid: i16 = 0
+    push_field_hdr(mut f, 1, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(0)) // DATA_PAGE (V1)
+    push_field_hdr(mut f, 2, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(raw_indices.len().to_i64()))
+    push_field_hdr(mut f, 3, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(data_body.len().to_i64()))
+    push_field_hdr(mut f, 5, mut plid, CT_STRUCT)
+    let v1l: i16 = 0
+    push_field_hdr(mut f, 1, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(data_num_values))
+    push_field_hdr(mut f, 2, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(data_encoding.to_i64()))
+    push_field_hdr(mut f, 3, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(3)) // RLE def
+    push_field_hdr(mut f, 4, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(3)) // RLE rep
+    f.push_byte(CT_STOP)
+    f.push_byte(CT_STOP)
+    let data_hdr_bytes = f.len().to_i64() - data_off
+    f.push_bytes(data_body.view_of())
+
+    let comp_size = f.len().to_i64() - dict_off
+    let uncomp_size = dict_hdr_bytes + raw_dict.len().to_i64() + data_hdr_bytes + raw_indices.len().to_i64()
+    BuiltChunk {
+        pt_code,
+        codec_code,
+        name: name.clone(),
+        num_values: data_num_values,
+        data_off,
+        dict_off: .Some(dict_off),
+        data_encoding,
+        comp_size,
+        uncomp_size,
+        null_count,
+        min_bytes: clone_opt_bytes(min_bytes),
+        max_bytes: clone_opt_bytes(max_bytes),
+        is_min_exact: if min_bytes.is_some() { .Some(true) } else { .None },
+        is_max_exact: if max_bytes.is_some() { .Some(true) } else { .None },
+    }
+}
+
+priv fn write_v2_optional_plain_chunk(
+    mut f: std.bytes.Bytes,
+    name: str,
+    pt_code: i32,
+    num_rows: i64,
+    num_nulls: i32,
+    def_mask: u8,
+    values_body: [u8],
+    min_bytes: Option<Vec<u8>>,
+    max_bytes: Option<Vec<u8>>,
+) -> BuiltChunk {
+    let page_body = std.bytes.Bytes.new()
+    page_body.push_byte(3) // 1 bit-packed group of 8 (bit_width = 1)
+    page_body.push_byte(def_mask)
+    page_body.push_bytes(values_body)
+    let def_len: i32 = 2
+    let data_off = f.len().to_i64()
+    let plid: i16 = 0
+    push_field_hdr(mut f, 1, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(3)) // DATA_PAGE_V2
+    push_field_hdr(mut f, 2, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(page_body.len().to_i64()))
+    push_field_hdr(mut f, 3, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(page_body.len().to_i64()))
+    push_field_hdr(mut f, 8, mut plid, CT_STRUCT)
+    let v2l: i16 = 0
+    push_field_hdr(mut f, 1, mut v2l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(num_rows))
+    push_field_hdr(mut f, 2, mut v2l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(num_nulls.to_i64()))
+    push_field_hdr(mut f, 3, mut v2l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(num_rows))
+    push_field_hdr(mut f, 4, mut v2l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(0)) // PLAIN
+    push_field_hdr(mut f, 5, mut v2l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(def_len.to_i64()))
+    push_field_hdr(mut f, 6, mut v2l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(0)) // rep len
+    push_field_hdr(mut f, 7, mut v2l, CT_BOOL_FALSE) // uncompressed
+    f.push_byte(CT_STOP)
+    f.push_byte(CT_STOP)
+    f.push_bytes(page_body)
+    let total_size = f.len().to_i64() - data_off
+    BuiltChunk {
+        pt_code,
+        codec_code: 0,
+        name: name.clone(),
+        num_values: num_rows,
+        data_off,
+        dict_off: .None,
+        data_encoding: 0,
+        comp_size: total_size,
+        uncomp_size: total_size,
+        null_count: .Some(num_nulls.to_i64()),
+        min_bytes: clone_opt_bytes(min_bytes),
+        max_bytes: clone_opt_bytes(max_bytes),
+        is_min_exact: if min_bytes.is_some() { .Some(true) } else { .None },
+        is_max_exact: if max_bytes.is_some() { .Some(true) } else { .None },
+    }
+}
+
+priv fn push_chunk_meta(mut f: std.bytes.Bytes, ch: BuiltChunk) {
+    let chunk_off = match ch.dict_off {
+        .Some(d) => d,
+        .None => ch.data_off,
+    }
+    let ccl: i16 = 0
+    push_field_hdr(mut f, 2, mut ccl, CT_I64)
+    push_uvarint(mut f, zigzag_i64(chunk_off))
+    push_field_hdr(mut f, 3, mut ccl, CT_STRUCT)
+    let cml: i16 = 0
+    push_field_hdr(mut f, 1, mut cml, CT_I32)
+    push_uvarint(mut f, zigzag_i64(ch.pt_code.to_i64()))
+    push_field_hdr(mut f, 2, mut cml, CT_LIST)
+    if ch.dict_off.is_some() {
+        push_list_hdr(mut f, CT_I32, 2)
+        push_uvarint(mut f, zigzag_i64(0)) // PLAIN dictionary
+        push_uvarint(mut f, zigzag_i64(ch.data_encoding.to_i64()))
+    } else {
+        push_list_hdr(mut f, CT_I32, 1)
+        push_uvarint(mut f, zigzag_i64(ch.data_encoding.to_i64()))
+    }
+    push_field_hdr(mut f, 3, mut cml, CT_LIST)
+    push_list_hdr(mut f, CT_BINARY, 1)
+    push_tstr(mut f, ch.name)
+    push_field_hdr(mut f, 4, mut cml, CT_I32)
+    push_uvarint(mut f, zigzag_i64(ch.codec_code.to_i64()))
+    push_field_hdr(mut f, 5, mut cml, CT_I64)
+    push_uvarint(mut f, zigzag_i64(ch.num_values))
+    push_field_hdr(mut f, 6, mut cml, CT_I64)
+    push_uvarint(mut f, zigzag_i64(ch.uncomp_size))
+    push_field_hdr(mut f, 7, mut cml, CT_I64)
+    push_uvarint(mut f, zigzag_i64(ch.comp_size))
+    push_field_hdr(mut f, 9, mut cml, CT_I64)
+    push_uvarint(mut f, zigzag_i64(ch.data_off))
+    if ch.dict_off is .Some(doff) {
+        push_field_hdr(mut f, 11, mut cml, CT_I64)
+        push_uvarint(mut f, zigzag_i64(doff))
+    }
+    if ch.null_count.is_some() || ch.min_bytes.is_some() || ch.max_bytes.is_some() {
+        push_field_hdr(mut f, 12, mut cml, CT_STRUCT)
+        let stl: i16 = 0
+        if ch.null_count is .Some(nc) {
+            push_field_hdr(mut f, 3, mut stl, CT_I64)
+            push_uvarint(mut f, zigzag_i64(nc))
+        }
+        if ch.max_bytes is .Some(mx) {
+            push_field_hdr(mut f, 5, mut stl, CT_BINARY)
+            push_tbytes(mut f, mx.view_of())
+        }
+        if ch.min_bytes is .Some(mn) {
+            push_field_hdr(mut f, 6, mut stl, CT_BINARY)
+            push_tbytes(mut f, mn.view_of())
+        }
+        if ch.is_max_exact is .Some(mx_ex) {
+            push_field_hdr(mut f, 7, mut stl, if mx_ex { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+        }
+        if ch.is_min_exact is .Some(mn_ex) {
+            push_field_hdr(mut f, 8, mut stl, if mn_ex { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+        }
+        f.push_byte(CT_STOP)
+    }
+    f.push_byte(CT_STOP) // ColumnMetaData
+    f.push_byte(CT_STOP) // ColumnChunk
+}
+
+priv fn push_schema_leaf(mut f: std.bytes.Bytes, name: str, pt_code: i32, rep_code: i32, conv_type: Option<i32>) {
+    let sl: i16 = 0
+    push_field_hdr(mut f, 1, mut sl, CT_I32)
+    push_uvarint(mut f, zigzag_i64(pt_code.to_i64()))
+    push_field_hdr(mut f, 3, mut sl, CT_I32)
+    push_uvarint(mut f, zigzag_i64(rep_code.to_i64()))
+    push_field_hdr(mut f, 4, mut sl, CT_BINARY)
+    push_tstr(mut f, name)
+    if conv_type is .Some(ct) {
+        push_field_hdr(mut f, 6, mut sl, CT_I32)
+        push_uvarint(mut f, zigzag_i64(ct.to_i64()))
+    }
+    f.push_byte(CT_STOP)
+}
+
+priv fn i32_le_vec(v: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(v.to_u32())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn i64_le_vec(v: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(v.to_u64())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn f64_le_vec(v: f64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(std.f64.to_bits(v))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn push_plain_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+/// Builds a rich 5-column, 2-row-group Parquet fixture (6 rows total):
+///   RG 0 (3 rows):
+///     region (INT32 REQUIRED, ZSTD):    [1, 2, 1]
+///     amount (INT64 OPTIONAL, PLAIN):   [100, NULL, 250]
+///     score  (DOUBLE REQUIRED, PLAIN):  [1.5, 2.5, 3.5]
+///     tag    (BYTE_ARRAY UTF8, PLAIN):  ["alpha", "beta", "alpha"]
+///     big    (INT64 REQUIRED, PLAIN):   [4_000_000_000_000_000_000, 4_000_000_000_000_000_000, 4_000_000_000_000_000_000]
+///   RG 1 (3 rows):
+///     region (INT32 REQUIRED, ZSTD):    [2, 3, -1]
+///     amount (INT64 OPTIONAL, PLAIN):   [-50, 500, NULL]
+///     score  (DOUBLE REQUIRED, PLAIN):  [0.5, 4.0, 2.0]
+///     tag    (BYTE_ARRAY UTF8, PLAIN):  ["gamma", "alpha", "beta"]
+///     big    (INT64 REQUIRED, PLAIN):   [4_000_000_000_000_000_000, 4_000_000_000_000_000_000, 4_000_000_000_000_000_000]
+priv fn build_multi_rg_fixture() -> std.bytes.Bytes {
+    let f = std.bytes.Bytes.new()
+    f.push_str("PAR1")
+
+    // --- Row Group 0 (3 rows) ---
+    let rg0_region = std.bytes.Bytes.new()
+    rg0_region.push_u32_le(1u32)
+    rg0_region.push_u32_le(2u32)
+    rg0_region.push_u32_le(1u32)
+    let c0_0 = write_v1_plain_chunk(
+        mut f, "region", 1, 6, 3, rg0_region,
+        .Some(0), .Some(i32_le_vec(1)), .Some(i32_le_vec(2)),
+    )
+
+    // amount: [100, NULL, 250] -> def_mask = 0b0000_0101 = 0x05
+    let rg0_amount = std.bytes.Bytes.new()
+    rg0_amount.push_u64_le(100u64)
+    rg0_amount.push_u64_le(250u64)
+    let c0_1 = write_v2_optional_plain_chunk(
+        mut f, "amount", 2, 3, 1, 0x05, rg0_amount,
+        .Some(i64_le_vec(100)), .Some(i64_le_vec(250)),
+    )
+
+    let rg0_score = std.bytes.Bytes.new()
+    rg0_score.push_u64_le(std.f64.to_bits(1.5))
+    rg0_score.push_u64_le(std.f64.to_bits(2.5))
+    rg0_score.push_u64_le(std.f64.to_bits(3.5))
+    let c0_2 = write_v1_plain_chunk(
+        mut f, "score", 5, 0, 3, rg0_score,
+        .Some(0), .Some(f64_le_vec(1.5)), .Some(f64_le_vec(3.5)),
+    )
+
+    let rg0_tag = std.bytes.Bytes.new()
+    push_plain_str(mut rg0_tag, "alpha")
+    push_plain_str(mut rg0_tag, "beta")
+    push_plain_str(mut rg0_tag, "alpha")
+    let c0_3 = write_v1_plain_chunk(
+        mut f, "tag", 6, 0, 3, rg0_tag,
+        .Some(0), .Some(std.bytes.of_str("alpha")), .Some(std.bytes.of_str("beta")),
+    )
+
+    let huge: i64 = 4_000_000_000_000_000_000
+    let rg0_big = std.bytes.Bytes.new()
+    rg0_big.push_u64_le(huge.to_u64())
+    rg0_big.push_u64_le(huge.to_u64())
+    rg0_big.push_u64_le(huge.to_u64())
+    let c0_4 = write_v1_plain_chunk(
+        mut f, "big", 2, 0, 3, rg0_big,
+        .Some(0), .Some(i64_le_vec(huge)), .Some(i64_le_vec(huge)),
+    )
+
+    let rg0_chunks: Vec<BuiltChunk> = []
+    rg0_chunks.push(move c0_0)
+    rg0_chunks.push(move c0_1)
+    rg0_chunks.push(move c0_2)
+    rg0_chunks.push(move c0_3)
+    rg0_chunks.push(move c0_4)
+
+    // --- Row Group 1 (3 rows) ---
+    let rg1_region = std.bytes.Bytes.new()
+    rg1_region.push_u32_le(2u32)
+    rg1_region.push_u32_le(3u32)
+    rg1_region.push_u32_le((-1i32).to_u32())
+    let c1_0 = write_v1_plain_chunk(
+        mut f, "region", 1, 6, 3, rg1_region,
+        .Some(0), .Some(i32_le_vec(-1)), .Some(i32_le_vec(3)),
+    )
+
+    // amount: [-50, 500, NULL] -> def_mask = 0b0000_0011 = 0x03
+    let rg1_amount = std.bytes.Bytes.new()
+    rg1_amount.push_u64_le((-50i64).to_u64())
+    rg1_amount.push_u64_le(500u64)
+    let c1_1 = write_v2_optional_plain_chunk(
+        mut f, "amount", 2, 3, 1, 0x03, rg1_amount,
+        .Some(i64_le_vec(-50)), .Some(i64_le_vec(500)),
+    )
+
+    let rg1_score = std.bytes.Bytes.new()
+    rg1_score.push_u64_le(std.f64.to_bits(0.5))
+    rg1_score.push_u64_le(std.f64.to_bits(4.0))
+    rg1_score.push_u64_le(std.f64.to_bits(2.0))
+    let c1_2 = write_v1_plain_chunk(
+        mut f, "score", 5, 0, 3, rg1_score,
+        .Some(0), .Some(f64_le_vec(0.5)), .Some(f64_le_vec(4.0)),
+    )
+
+    let rg1_tag = std.bytes.Bytes.new()
+    push_plain_str(mut rg1_tag, "gamma")
+    push_plain_str(mut rg1_tag, "alpha")
+    push_plain_str(mut rg1_tag, "beta")
+    let c1_3 = write_v1_plain_chunk(
+        mut f, "tag", 6, 0, 3, rg1_tag,
+        .Some(0), .Some(std.bytes.of_str("alpha")), .Some(std.bytes.of_str("gamma")),
+    )
+
+    let rg1_big = std.bytes.Bytes.new()
+    rg1_big.push_u64_le(huge.to_u64())
+    rg1_big.push_u64_le(huge.to_u64())
+    rg1_big.push_u64_le(huge.to_u64())
+    let c1_4 = write_v1_plain_chunk(
+        mut f, "big", 2, 0, 3, rg1_big,
+        .Some(0), .Some(i64_le_vec(huge)), .Some(i64_le_vec(huge)),
+    )
+
+    let rg1_chunks: Vec<BuiltChunk> = []
+    rg1_chunks.push(move c1_0)
+    rg1_chunks.push(move c1_1)
+    rg1_chunks.push(move c1_2)
+    rg1_chunks.push(move c1_3)
+    rg1_chunks.push(move c1_4)
+
+    // --- Footer: FileMetaData ---
+    let footer_start = f.len()
+    let flid: i16 = 0
+    // field 1: version = 2
+    push_field_hdr(mut f, 1, mut flid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(2))
+    // field 2: schema (root + 5 leaves)
+    push_field_hdr(mut f, 2, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 6)
+    let sl0: i16 = 0
+    push_field_hdr(mut f, 4, mut sl0, CT_BINARY)
+    push_tstr(mut f, "root")
+    push_field_hdr(mut f, 5, mut sl0, CT_I32)
+    push_uvarint(mut f, zigzag_i64(5))
+    f.push_byte(CT_STOP)
+    push_schema_leaf(mut f, "region", 1, 0, .None)     // INT32 REQUIRED
+    push_schema_leaf(mut f, "amount", 2, 1, .None)     // INT64 OPTIONAL
+    push_schema_leaf(mut f, "score", 5, 0, .None)      // DOUBLE REQUIRED
+    push_schema_leaf(mut f, "tag", 6, 0, .Some(0))     // BYTE_ARRAY REQUIRED UTF8
+    push_schema_leaf(mut f, "big", 2, 0, .None)        // INT64 REQUIRED
+    // field 3: num_rows = 6
+    push_field_hdr(mut f, 3, mut flid, CT_I64)
+    push_uvarint(mut f, zigzag_i64(6))
+    // field 4: row_groups (2)
+    push_field_hdr(mut f, 4, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 2)
+
+    let rg_lists: Vec<Vec<BuiltChunk>> = []
+    rg_lists.push(move rg0_chunks)
+    rg_lists.push(move rg1_chunks)
+    for rg_list in rg_lists {
+        let rgl: i16 = 0
+        let total_uncomp: i64 = 0
+        let total_comp: i64 = 0
+        push_field_hdr(mut f, 1, mut rgl, CT_LIST)
+        push_list_hdr(mut f, CT_STRUCT, rg_list.len())
+        for ch in rg_list {
+            total_uncomp += ch.uncomp_size
+            total_comp += ch.comp_size
+            push_chunk_meta(mut f, ch)
+        }
+        push_field_hdr(mut f, 2, mut rgl, CT_I64)
+        push_uvarint(mut f, zigzag_i64(total_uncomp))
+        push_field_hdr(mut f, 3, mut rgl, CT_I64)
+        push_uvarint(mut f, zigzag_i64(3))
+        push_field_hdr(mut f, 6, mut rgl, CT_I64)
+        push_uvarint(mut f, zigzag_i64(total_comp))
+        f.push_byte(CT_STOP)
+    }
+
+    // field 5: key_value_metadata (1 entry)
+    push_field_hdr(mut f, 5, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 1)
+    let kvl: i16 = 0
+    push_field_hdr(mut f, 1, mut kvl, CT_BINARY)
+    push_tstr(mut f, "bparq.fixture")
+    push_field_hdr(mut f, 2, mut kvl, CT_BINARY)
+    push_tstr(mut f, "synthetic-v1")
+    f.push_byte(CT_STOP)
+
+    // field 6: created_by
+    push_field_hdr(mut f, 6, mut flid, CT_BINARY)
+    push_tstr(mut f, "bparq-test-writer 0.1")
+
+    // field 7: column_orders (5x TYPE_DEFINED_ORDER)
+    push_field_hdr(mut f, 7, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 5)
+    for _ in 0..5 {
+        f.push_byte(0x10 | CT_STRUCT)
+        f.push_byte(CT_STOP)
+        f.push_byte(CT_STOP)
+    }
+
+    f.push_byte(CT_STOP) // FileMetaData
+    let footer_len = (f.len() - footer_start).to_u32()
+    f.push_u32_le(footer_len)
+    f.push_str("PAR1")
+    f
+}
+
+test "bparq schema inspection reads version, rows, codecs, converted types, and sizes" {
+    let data = build_multi_rg_fixture()
+    let r = inspect_schema("sample.parquet", data)?
+    assert r.version == 2
+    assert r.num_rows == 6
+    assert r.num_row_groups == 2
+    assert r.num_columns == 5
+    assert r.created_by == .Some("bparq-test-writer 0.1")
+    assert r.key_value_metadata.len() == 1
+    assert r.key_value_metadata[0].key == "bparq.fixture"
+    assert r.total_compressed_bytes > 0
+    assert r.total_uncompressed_bytes > 0
+
+    assert r.columns[0].name == "region"
+    assert r.columns[0].physical_type == "INT32"
+    assert r.columns[0].repetition == "REQUIRED"
+    assert r.columns[0].codecs.len() == 1
+    assert r.columns[0].codecs[0] == "ZSTD"
+
+    assert r.columns[1].name == "amount"
+    assert r.columns[1].physical_type == "INT64"
+    assert r.columns[1].repetition == "OPTIONAL"
+
+    assert r.columns[3].name == "tag"
+    assert r.columns[3].physical_type == "BYTE_ARRAY"
+    assert r.columns[3].converted_type == .Some("UTF8")
+
+    let encoded = std.json.encode(r)
+    let cur = std.json.Cursor.new(encoded)
+    assert cur.field("num_rows")?.as_i64()? == 6
+    assert cur.field("num_row_groups")?.as_u64()? == 2
+}
+
+test "bparq rowgroups inspection reports per-RG counts, sizes, and chunk statistics" {
+    let data = build_multi_rg_fixture()
+    let r = inspect_rowgroups("sample.parquet", data)?
+    assert r.num_row_groups == 2
+    assert r.row_groups.len() == 2
+    assert r.row_groups[0].num_rows == 3
+    assert r.row_groups[1].num_rows == 3
+    assert r.row_groups[0].columns.len() == 5
+
+    // Check RG0 region chunk stats: min=1, max=2, nulls=0, codec=ZSTD
+    let c0 = r.row_groups[0].columns[0]
+    assert c0.name == "region"
+    assert c0.codec == "ZSTD"
+    let .Some(st0) = c0.stats else { assert false; return }
+    assert st0.null_count == .Some(0)
+    assert st0.min_value == .Some("1")
+    assert st0.max_value == .Some("2")
+
+    // Check RG1 amount chunk stats: min=-50, max=500, nulls=1
+    let c1 = r.row_groups[1].columns[1]
+    assert c1.name == "amount"
+    let .Some(st1) = c1.stats else { assert false; return }
+    assert st1.null_count == .Some(1)
+    assert st1.min_value == .Some("-50")
+    assert st1.max_value == .Some("500")
+}
+
+test "bparq stats computes exact count, null_count, min, max across int, optional, double, bytes" {
+    let data = build_multi_rg_fixture()
+
+    // Optional INT64 with nulls: [100, NULL, 250, -50, 500, NULL] -> count=4, nulls=2, min=-50, max=500
+    let s_amt = inspect_stats("sample.parquet", data, "amount")?
+    assert s_amt.count == 4
+    assert s_amt.null_count == 2
+    assert s_amt.total_rows == 6
+    assert s_amt.min == .Some("-50")
+    assert s_amt.max == .Some("500")
+
+    // INT32: [1, 2, 1, 2, 3, -1] -> count=6, nulls=0, min=-1, max=3
+    let s_reg = inspect_stats("sample.parquet", data, "region")?
+    assert s_reg.count == 6
+    assert s_reg.null_count == 0
+    assert s_reg.min == .Some("-1")
+    assert s_reg.max == .Some("3")
+
+    // DOUBLE: [1.5, 2.5, 3.5, 0.5, 4.0, 2.0] -> min=0.5, max=4
+    let s_sc = inspect_stats("sample.parquet", data, "score")?
+    assert s_sc.count == 6
+    assert s_sc.null_count == 0
+    assert s_sc.min.is_some()
+    assert s_sc.max.is_some()
+
+    // BYTE_ARRAY: ["alpha", "beta", "alpha", "gamma", "alpha", "beta"] -> min="alpha", max="gamma"
+    let s_tag = inspect_stats("sample.parquet", data, "tag")?
+    assert s_tag.count == 6
+    assert s_tag.null_count == 0
+    assert s_tag.min == .Some("alpha")
+    assert s_tag.max == .Some("gamma")
+}
+
+test "bparq sum computes exact 128-bit sums and supports all --where comparison operators" {
+    let data = build_multi_rg_fixture()
+
+    // Unfiltered 128-bit sum exceeding i64::MAX: 6 * 4_000_000_000_000_000_000 = 24_000_000_000_000_000_000
+    let s_big = inspect_sum("sample.parquet", data, "big", [])?
+    assert !s_big.filtered
+    assert s_big.count == 6
+    assert s_big.null_count == .Some(0)
+    assert s_big.has_value
+    assert s_big.sum == "24000000000000000000"
+
+    // Unfiltered optional INT64 sum: 100 + 250 + (-50) + 500 = 800 (count=4, nulls=2)
+    let s_all = inspect_sum("sample.parquet", data, "amount", [])?
+    assert s_all.count == 4
+    assert s_all.null_count == .Some(2)
+    assert s_all.sum == "800"
+
+    // = predicate: region=1 -> rows 0 (100) and 2 (250) => sum 350
+    let s_eq = inspect_sum("sample.parquet", data, "amount", ["region=1"])?
+    assert s_eq.filtered
+    assert s_eq.count == 2
+    assert s_eq.has_value
+    assert s_eq.sum == "350"
+
+    // != predicate: region!=1 -> rows 1 (NULL), 3 (-50), 4 (500), 5 (NULL) => matched 4, sum 450
+    let s_ne = inspect_sum("sample.parquet", data, "amount", ["region!=1"])?
+    assert s_ne.count == 4
+    assert s_ne.sum == "450"
+
+    // < predicate: region<2 -> rows 0 (1, 100), 2 (1, 250), 5 (-1, NULL) => matched 3, sum 350
+    let s_lt = inspect_sum("sample.parquet", data, "amount", ["region<2"])?
+    assert s_lt.count == 3
+    assert s_lt.sum == "350"
+
+    // <= predicate with negative integer: region<=-1 -> row 5 (NULL) => matched 1, has_value=false, sum=0
+    let s_le_neg = inspect_sum("sample.parquet", data, "amount", ["region<=-1"])?
+    assert s_le_neg.count == 1
+    assert !s_le_neg.has_value
+    assert s_le_neg.sum == "0"
+
+    // > predicate: region>1 -> rows 1 (2, NULL), 3 (2, -50), 4 (3, 500) => matched 3, sum 450
+    let s_gt = inspect_sum("sample.parquet", data, "amount", ["region>1"])?
+    assert s_gt.count == 3
+    assert s_gt.sum == "450"
+
+    // >= predicate: region>=2 -> same 3 rows, sum 450
+    let s_ge = inspect_sum("sample.parquet", data, "amount", ["region>=2"])?
+    assert s_ge.count == 3
+    assert s_ge.sum == "450"
+
+    // Multiple AND predicates + string predicate: tag=alpha AND region>=2 -> row 4 (3, 500, "alpha") => sum 500
+    let s_multi = inspect_sum("sample.parquet", data, "amount", ["tag=alpha", "region>=2"])?
+    assert s_multi.count == 1
+    assert s_multi.has_value
+    assert s_multi.sum == "500"
+
+    // Float predicate: score>=3.5 -> row 2 (250) and row 4 (500) => sum 750
+    let s_flt = inspect_sum("sample.parquet", data, "amount", ["score>=3.5"])?
+    assert s_flt.count == 2
+    assert s_flt.sum == "750"
+}
+
+test "bparq file mapping via MemFs and CLI parser handle valid commands and errors" {
+    let data = build_multi_rg_fixture()
+    let raw_vec = std.bytes.Bytes.into_vec(move data)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data.parquet", raw_vec)?
+        let r = run_schema_file("/data.parquet")?
+        assert r.num_rows == 6
+        let s = run_sum_file("/data.parquet", "amount", ["region==1"])?
+        assert s.sum == "350"
+    }
+
+    assert parse_args(["--help"])? == .Help
+    assert parse_args(["data.parquet"])? == .Schema { file: "data.parquet", json: false }
+    assert parse_args(["info", "data.parquet", "--json"])? == .Schema { file: "data.parquet", json: true }
+    assert parse_args(["schema", "data.parquet"])? == .Schema { file: "data.parquet", json: false }
+    assert parse_args(["rowgroups", "data.parquet", "--json"])? == .RowGroups { file: "data.parquet", json: true }
+    assert parse_args(["stats", "data.parquet", "--col", "amount"])? == .Stats { file: "data.parquet", col: "amount", json: false }
+    assert parse_args(["sum", "data.parquet", "--col=amount", "--where", "region=1", "--where=score>1.0", "--json"])? == .Sum {
+        file: "data.parquet",
+        col: "amount",
+        where_exprs: ["region=1", "score>1.0"],
+        json: true,
+    }
+
+    // Missing --col on stats fails cleanly
+    let bad_stats: Result<Command, Error> = try { .Ok(parse_args(["stats", "data.parquet"])?) } catch { e => .Err(e) }
+    assert bad_stats.is_err()
+
+    // Invalid --where operator fails cleanly
+    let bad_op: Result<(str, parquet.CmpOp, str), Error> = try {
+        .Ok(split_predicate_expr("region~1")?)
+    } catch { e => .Err(e) }
+    assert bad_op.is_err()
+}
+
+test "bparq handles invalid files, missing columns, binary hex formatting, and run exit codes" {
+    // Non-UTF-8 bytes format as lowercase hex
+    let bin: [u8; 3] = [0xde, 0xad, 0x01]
+    assert format_bytes_value(bin) == "0xdead01"
+    assert format_bytes_value("hello") == "hello"
+
+    let data = build_multi_rg_fixture()
+    let missing_col: Result<StatsReport, Error> = try {
+        .Ok(inspect_stats("sample.parquet", data, "does_not_exist")?)
+    } catch { e => .Err(e) }
+    assert missing_col.is_err()
+
+    let non_int_sum: Result<SumReport, Error> = try {
+        .Ok(inspect_sum("sample.parquet", data, "tag", [])?)
+    } catch { e => .Err(e) }
+    assert non_int_sum.is_err()
+    if non_int_sum is .Err(err) {
+        assert err.message() == "sum only supports INT32/INT64 columns (column 'tag' is BYTE_ARRAY); use 'bparq stats --col tag' for count/min/max"
+    }
+
+    let double_sum: Result<SumReport, Error> = try {
+        .Ok(inspect_sum("sample.parquet", data, "score", [])?)
+    } catch { e => .Err(e) }
+    assert double_sum.is_err()
+    if double_sum is .Err(err) {
+        assert err.message() == "sum only supports INT32/INT64 columns (column 'score' is DOUBLE); use 'bparq stats --col score' for count/min/max"
+    }
+
+    let filtered_double_sum: Result<SumReport, Error> = try {
+        .Ok(inspect_sum("sample.parquet", data, "score", ["region=1"])?)
+    } catch { e => .Err(e) }
+    assert filtered_double_sum.is_err()
+    if filtered_double_sum is .Err(err) {
+        assert err.message() == "sum only supports INT32/INT64 columns (column 'score' is DOUBLE); use 'bparq stats --col score' for count/min/max"
+    }
+
+    let bad_magic: [u8; 12] = [0u8; 12]
+    let bad_file: Result<SchemaReport, Error> = try {
+        .Ok(inspect_schema("bad.parquet", bad_magic)?)
+    } catch { e => .Err(e) }
+    assert bad_file.is_err()
+
+    let raw_vec = std.bytes.Bytes.into_vec(move data)
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert run(["--help"]) == 0
+        assert run([]) == 2
+        assert run(["/missing.parquet"]) == 1
+        std.sys.Fs.write("/ok.parquet", raw_vec)?
+        assert run(["info", "/ok.parquet", "--json"]) == 0
+        assert run(["rowgroups", "/ok.parquet", "--json"]) == 0
+        assert run(["stats", "/ok.parquet", "--col", "amount", "--json"]) == 0
+        assert run(["sum", "/ok.parquet", "--col", "amount", "--where", "region=1", "--json"]) == 0
+        assert run(["stats", "/ok.parquet", "--col", "nope"]) == 1
+    }
+}
+
+priv fn snappy_literal_encode(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_uvarint(mut out, raw.len())
+    let off: u64 = 0
+    while off < raw.len() {
+        let rem = raw.len() - off
+        let n = if rem < 65536 { rem } else { 65536 }
+        let lm1 = n - 1
+        if lm1 < 60 {
+            out.push_byte((lm1 << 2).to_u8())
+        } else if lm1 <= 0xff {
+            out.push_byte((60u64 << 2).to_u8())
+            out.push_byte((lm1 & 0xff).to_u8())
+        } else {
+            out.push_byte((61u64 << 2).to_u8())
+            out.push_byte((lm1 & 0xff).to_u8())
+            out.push_byte(((lm1 >> 8) & 0xff).to_u8())
+        }
+        out.push_bytes(raw[off..off + n])
+        off += n
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_v1_snappy_chunk(
+    mut f: std.bytes.Bytes,
+    name: str,
+    pt_code: i32,
+    num_values: i64,
+    raw_body: [u8],
+    null_count: Option<i64>,
+    min_bytes: Option<Vec<u8>>,
+    max_bytes: Option<Vec<u8>>,
+) -> BuiltChunk {
+    let body = snappy_literal_encode(raw_body)
+    let data_off = f.len().to_i64()
+    let plid: i16 = 0
+    push_field_hdr(mut f, 1, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(0))
+    push_field_hdr(mut f, 2, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(raw_body.len().to_i64()))
+    push_field_hdr(mut f, 3, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(body.len().to_i64()))
+    push_field_hdr(mut f, 5, mut plid, CT_STRUCT)
+    let v1l: i16 = 0
+    push_field_hdr(mut f, 1, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(num_values))
+    push_field_hdr(mut f, 2, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(0))
+    push_field_hdr(mut f, 3, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(3))
+    push_field_hdr(mut f, 4, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(3))
+    f.push_byte(CT_STOP)
+    f.push_byte(CT_STOP)
+    let hdr_bytes = f.len().to_i64() - data_off
+    f.push_bytes(body.view_of())
+    let comp_size = f.len().to_i64() - data_off
+    let uncomp_size = hdr_bytes + raw_body.len().to_i64()
+    BuiltChunk {
+        pt_code,
+        codec_code: 1, // SNAPPY
+        name: name.clone(),
+        num_values,
+        data_off,
+        dict_off: .None,
+        data_encoding: 0,
+        comp_size,
+        uncomp_size,
+        null_count,
+        min_bytes: clone_opt_bytes(min_bytes),
+        max_bytes: clone_opt_bytes(max_bytes),
+        is_min_exact: if min_bytes.is_some() { .Some(true) } else { .None },
+        is_max_exact: if max_bytes.is_some() { .Some(true) } else { .None },
+    }
+}
+
+priv fn u64_le_vec(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds an edge-case Parquet fixture covering:
+/// - ubig: UINT_64 > i64::MAX (10_000_000_000_000_000_000, 12_000_000_000_000_000_000, 18_000_000_000_000_000_000)
+/// - amt: INT64 SNAPPY compressed [10, 20, 30]
+/// - flt: FLOAT (f32) [1.5, 2.5, 3.5]
+/// - flag: BOOLEAN [true, false, true]
+/// - dbl_nan: DOUBLE with NaN in stats (forces fallback to full scan!) [1.0, NaN, 4.0]
+/// - all_null: INT64 OPTIONAL all-NULL [NULL, NULL, NULL]
+priv fn build_edge_case_fixture() -> std.bytes.Bytes {
+    let f = std.bytes.Bytes.new()
+    f.push_str("PAR1")
+
+    let u0: u64 = 10_000_000_000_000_000_000u64
+    let u1: u64 = 12_000_000_000_000_000_000u64
+    let u2: u64 = 18_000_000_000_000_000_000u64
+    let ubig_raw = std.bytes.Bytes.new()
+    ubig_raw.push_u64_le(u0)
+    ubig_raw.push_u64_le(u1)
+    ubig_raw.push_u64_le(u2)
+    let c0 = write_v1_plain_chunk(mut f, "ubig", 2, 0, 3, ubig_raw, .Some(0), .Some(u64_le_vec(u0)), .Some(u64_le_vec(u2)))
+
+    let amt_raw = std.bytes.Bytes.new()
+    amt_raw.push_u64_le(10u64)
+    amt_raw.push_u64_le(20u64)
+    amt_raw.push_u64_le(30u64)
+    let c1 = write_v1_snappy_chunk(mut f, "amt", 2, 3, amt_raw, .Some(0), .Some(i64_le_vec(10)), .Some(i64_le_vec(30)))
+
+    let flt_raw = std.bytes.Bytes.new()
+    flt_raw.push_u32_le(std.f32.to_bits(1.5f32))
+    flt_raw.push_u32_le(std.f32.to_bits(2.5f32))
+    flt_raw.push_u32_le(std.f32.to_bits(3.5f32))
+    let c2 = write_v1_plain_chunk(mut f, "flt", 4, 0, 3, flt_raw, .Some(0), .None, .None)
+
+    // BOOLEAN PLAIN bit-packed LSB-first: [true, false, true] = 0b0000_0101 = 0x05
+    let flag_raw = std.bytes.Bytes.new()
+    flag_raw.push_byte(0x05u8)
+    let c3 = write_v1_plain_chunk(mut f, "flag", 0, 0, 3, flag_raw, .Some(0), .None, .None)
+
+    // DOUBLE with NaN in data AND NaN in stats (must fall back to full scan and return 1.0..4.0)
+    let nan_bits: u64 = 0x7ff8_0000_0000_0000u64
+    let nan_val = std.f64.from_bits(nan_bits)
+    let dbl_raw = std.bytes.Bytes.new()
+    dbl_raw.push_u64_le(std.f64.to_bits(1.0))
+    dbl_raw.push_u64_le(nan_bits)
+    dbl_raw.push_u64_le(std.f64.to_bits(4.0))
+    let c4 = write_v1_plain_chunk(mut f, "dbl_nan", 5, 0, 3, dbl_raw, .Some(0), .Some(f64_le_vec(nan_val)), .Some(f64_le_vec(nan_val)))
+
+    // All-null OPTIONAL INT64 (def_mask = 0x00, 3 nulls, 0 values)
+    let empty_vals: Vec<u8> = []
+    let c5 = write_v2_optional_plain_chunk(mut f, "all_null", 2, 3, 3, 0x00, empty_vals.view_of(), .None, .None)
+
+    let chunks: Vec<BuiltChunk> = []
+    chunks.push(move c0)
+    chunks.push(move c1)
+    chunks.push(move c2)
+    chunks.push(move c3)
+    chunks.push(move c4)
+    chunks.push(move c5)
+
+    let footer_start = f.len()
+    let flid: i16 = 0
+    push_field_hdr(mut f, 1, mut flid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(2))
+    push_field_hdr(mut f, 2, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 7)
+    let sl0: i16 = 0
+    push_field_hdr(mut f, 4, mut sl0, CT_BINARY)
+    push_tstr(mut f, "root")
+    push_field_hdr(mut f, 5, mut sl0, CT_I32)
+    push_uvarint(mut f, zigzag_i64(6))
+    f.push_byte(CT_STOP)
+    push_schema_leaf(mut f, "ubig", 2, 0, .Some(14))    // INT64 REQUIRED UINT_64
+    push_schema_leaf(mut f, "amt", 2, 0, .None)         // INT64 REQUIRED
+    push_schema_leaf(mut f, "flt", 4, 0, .None)         // FLOAT REQUIRED
+    push_schema_leaf(mut f, "flag", 0, 0, .None)        // BOOLEAN REQUIRED
+    push_schema_leaf(mut f, "dbl_nan", 5, 0, .None)     // DOUBLE REQUIRED
+    push_schema_leaf(mut f, "all_null", 2, 1, .None)    // INT64 OPTIONAL
+
+    push_field_hdr(mut f, 3, mut flid, CT_I64)
+    push_uvarint(mut f, zigzag_i64(3))
+    push_field_hdr(mut f, 4, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 1)
+    let rgl: i16 = 0
+    let total_uncomp: i64 = 0
+    let total_comp: i64 = 0
+    push_field_hdr(mut f, 1, mut rgl, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, chunks.len())
+    for ch in chunks {
+        total_uncomp += ch.uncomp_size
+        total_comp += ch.comp_size
+        push_chunk_meta(mut f, ch)
+    }
+    push_field_hdr(mut f, 2, mut rgl, CT_I64)
+    push_uvarint(mut f, zigzag_i64(total_uncomp))
+    push_field_hdr(mut f, 3, mut rgl, CT_I64)
+    push_uvarint(mut f, zigzag_i64(3))
+    push_field_hdr(mut f, 6, mut rgl, CT_I64)
+    push_uvarint(mut f, zigzag_i64(total_comp))
+    f.push_byte(CT_STOP)
+
+    // column_orders (6x TYPE_DEFINED_ORDER)
+    push_field_hdr(mut f, 7, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 6)
+    for _ in 0..6 {
+        f.push_byte(0x10 | CT_STRUCT)
+        f.push_byte(CT_STOP)
+        f.push_byte(CT_STOP)
+    }
+
+    f.push_byte(CT_STOP)
+    let footer_len = (f.len() - footer_start).to_u32()
+    f.push_u32_le(footer_len)
+    f.push_str("PAR1")
+    f
+}
+
+/// Builds a valid 0-row Parquet fixture (0 row groups).
+priv fn build_zero_row_fixture() -> std.bytes.Bytes {
+    let f = std.bytes.Bytes.new()
+    f.push_str("PAR1")
+    let footer_start = f.len()
+    let flid: i16 = 0
+    push_field_hdr(mut f, 1, mut flid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(2))
+    push_field_hdr(mut f, 2, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 2)
+    let sl0: i16 = 0
+    push_field_hdr(mut f, 4, mut sl0, CT_BINARY)
+    push_tstr(mut f, "root")
+    push_field_hdr(mut f, 5, mut sl0, CT_I32)
+    push_uvarint(mut f, zigzag_i64(1))
+    f.push_byte(CT_STOP)
+    push_schema_leaf(mut f, "id", 2, 0, .None)
+    push_field_hdr(mut f, 3, mut flid, CT_I64)
+    push_uvarint(mut f, zigzag_i64(0))
+    push_field_hdr(mut f, 4, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 0)
+    f.push_byte(CT_STOP)
+    let footer_len = (f.len() - footer_start).to_u32()
+    f.push_u32_le(footer_len)
+    f.push_str("PAR1")
+    f
+}
+
+test "bparq footer fast-path matches full-scan oracle for supported stats types (INT32/INT64/DOUBLE/BYTE_ARRAY) and edge cases" {
+    // 1. Differential parity on multi-RG fixture across all 5 supported columns
+    //    and proof that the footer fast path is actually engaged when exactness flags are true.
+    let multi = build_multi_rg_fixture()
+    let multi_meta = parquet.read_metadata_slice(multi.view_of())?
+    let cols: Vec<str> = ["region", "amount", "score", "tag", "big"]
+    for ci in 0..cols.len() {
+        let c = cols[ci]
+        let footer_opt = try_stats_from_footer("sample.parquet", multi.len(), multi_meta, ci)
+        assert footer_opt.is_some()
+        let fast = inspect_stats("sample.parquet", multi, c)?
+        let full = inspect_stats_full_scan("sample.parquet", multi, c)?
+        assert fast == full
+    }
+
+    // 2. Edge-case fixture: SNAPPY, all-null, NaN fallback, unsigned > i64::MAX
+    let edge = build_edge_case_fixture()
+    let edge_meta = parquet.read_metadata_slice(edge.view_of())?
+    assert try_stats_from_footer("edge.parquet", edge.len(), edge_meta, 0).is_some() // ubig (exact)
+    assert try_stats_from_footer("edge.parquet", edge.len(), edge_meta, 1).is_some() // amt (exact)
+    assert try_stats_from_footer("edge.parquet", edge.len(), edge_meta, 4).is_none() // dbl_nan (NaN fallback)
+    assert try_stats_from_footer("edge.parquet", edge.len(), edge_meta, 5).is_some() // all_null (optional)
+    let edge_cols: Vec<str> = ["ubig", "amt", "dbl_nan", "all_null"]
+    for c in edge_cols {
+        let fast = inspect_stats("edge.parquet", edge, c)?
+        let full = inspect_stats_full_scan("edge.parquet", edge, c)?
+        assert fast == full
+    }
+
+    let s_u = inspect_stats("edge.parquet", edge, "ubig")?
+    assert s_u.is_unsigned && s_u.min == .Some("10000000000000000000") && s_u.max == .Some("18000000000000000000")
+
+    let s_nan = inspect_stats("edge.parquet", edge, "dbl_nan")?
+    assert s_nan.count == 3 && s_nan.min == .Some("1.0") && s_nan.max == .Some("4.0")
+
+    let s_null = inspect_stats("edge.parquet", edge, "all_null")?
+    assert s_null.count == 0 && s_null.null_count == 3 && s_null.min is .None && s_null.max is .None
+
+    // 3. Extended --where predicates: unsigned > i64::MAX, Float, and Boolean
+    let sum_u = inspect_sum("edge.parquet", edge, "amt", ["ubig>11000000000000000000"])?
+    assert sum_u.count == 2 && sum_u.sum == "50" // rows 1 (20) + 2 (30)
+
+    let sum_flt = inspect_sum("edge.parquet", edge, "amt", ["flt>=2.5"])?
+    assert sum_flt.count == 2 && sum_flt.sum == "50"
+
+    let sum_bool = inspect_sum("edge.parquet", edge, "amt", ["flag=true"])?
+    assert sum_bool.count == 2 && sum_bool.sum == "40" // rows 0 (10) + 2 (30)
+
+    let sum_combo = inspect_sum("edge.parquet", edge, "amt", ["flag=true", "ubig>=15000000000000000000"])?
+    assert sum_combo.count == 1 && sum_combo.sum == "30"
+
+    // 4. 0-row Parquet file
+    let zero = build_zero_row_fixture()
+    let sz_fast = inspect_stats("zero.parquet", zero, "id")?
+    let sz_full = inspect_stats_full_scan("zero.parquet", zero, "id")?
+    assert sz_fast == sz_full
+    assert sz_fast.count == 0 && sz_fast.null_count == 0 && sz_fast.min is .None
+
+    // 5. Broken pipe exits 0 cleanly
+    let raw_vec = std.bytes.Bytes.into_vec(move multi)
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+        std.sys.Fs.write("/ok.parquet", raw_vec)?
+        assert run(["info", "/ok.parquet", "--json"]) == 0
+        assert run(["stats", "/ok.parquet", "--col", "amount", "--json"]) == 0
+    }
+}
+
+/// Builds a tiny Parquet Snappy OOM bomb (~167 bytes):
+/// - `val`: INT64 REQUIRED (1 row)
+/// - `flag`: BOOLEAN REQUIRED SNAPPY page claiming `uncompressed_page_size = 1_500_000_000`
+priv fn build_snappy_oom_bomb_fixture(claimed_uncomp: i64, claimed_num_values: i64) -> std.bytes.Bytes {
+    let f = std.bytes.Bytes.new()
+    f.push_str("PAR1")
+
+    // Column 0: val (INT64, 1 row = 42, uncompressed)
+    let val_raw = std.bytes.Bytes.new()
+    val_raw.push_u64_le(42u64)
+    let c0 = write_v1_plain_chunk(mut f, "val", 2, 0, 1, val_raw, .Some(0), .Some(i64_le_vec(42)), .Some(i64_le_vec(42)))
+
+    // Column 1: flag (BOOLEAN, SNAPPY, page header claims huge uncompressed_page_size or num_values)
+    let bomb_body = std.bytes.Bytes.new()
+    push_uvarint(mut bomb_body, claimed_uncomp.to_u64())
+    bomb_body.push_byte(0x00u8)
+    bomb_body.push_byte(0x01u8)
+
+    let data_off = f.len().to_i64()
+    let plid: i16 = 0
+    push_field_hdr(mut f, 1, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(0)) // DATA_PAGE V1
+    push_field_hdr(mut f, 2, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(claimed_uncomp))
+    push_field_hdr(mut f, 3, mut plid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(bomb_body.len().to_i64()))
+    push_field_hdr(mut f, 5, mut plid, CT_STRUCT)
+    let v1l: i16 = 0
+    push_field_hdr(mut f, 1, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(claimed_num_values))
+    push_field_hdr(mut f, 2, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(0)) // PLAIN
+    push_field_hdr(mut f, 3, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(3)) // RLE
+    push_field_hdr(mut f, 4, mut v1l, CT_I32)
+    push_uvarint(mut f, zigzag_i64(3)) // RLE
+    f.push_byte(CT_STOP)
+    f.push_byte(CT_STOP)
+    let hdr_bytes = f.len().to_i64() - data_off
+    f.push_bytes(bomb_body.view_of())
+    let comp_size = f.len().to_i64() - data_off
+    let c1 = BuiltChunk {
+        pt_code: 0, // BOOLEAN
+        codec_code: 1, // SNAPPY
+        name: "flag",
+        num_values: 1,
+        data_off,
+        dict_off: .None,
+        data_encoding: 0,
+        comp_size,
+        uncomp_size: hdr_bytes + claimed_uncomp,
+        null_count: .Some(0),
+        min_bytes: .None,
+        max_bytes: .None,
+        is_min_exact: .None,
+        is_max_exact: .None,
+    }
+
+    let chunks: Vec<BuiltChunk> = []
+    chunks.push(move c0)
+    chunks.push(move c1)
+
+    let footer_start = f.len()
+    let flid: i16 = 0
+    push_field_hdr(mut f, 1, mut flid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(2))
+    push_field_hdr(mut f, 2, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 3)
+    let sl0: i16 = 0
+    push_field_hdr(mut f, 4, mut sl0, CT_BINARY)
+    push_tstr(mut f, "root")
+    push_field_hdr(mut f, 5, mut sl0, CT_I32)
+    push_uvarint(mut f, zigzag_i64(2))
+    f.push_byte(CT_STOP)
+    push_schema_leaf(mut f, "val", 2, 0, .None)  // INT64 REQUIRED
+    push_schema_leaf(mut f, "flag", 0, 0, .None) // BOOLEAN REQUIRED
+
+    push_field_hdr(mut f, 3, mut flid, CT_I64)
+    push_uvarint(mut f, zigzag_i64(1))
+    push_field_hdr(mut f, 4, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 1)
+    let rgl: i16 = 0
+    let total_uncomp: i64 = 0
+    let total_comp: i64 = 0
+    push_field_hdr(mut f, 1, mut rgl, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, chunks.len())
+    for ch in chunks {
+        total_uncomp += ch.uncomp_size
+        total_comp += ch.comp_size
+        push_chunk_meta(mut f, ch)
+    }
+    push_field_hdr(mut f, 2, mut rgl, CT_I64)
+    push_uvarint(mut f, zigzag_i64(total_uncomp))
+    push_field_hdr(mut f, 3, mut rgl, CT_I64)
+    push_uvarint(mut f, zigzag_i64(1))
+    push_field_hdr(mut f, 6, mut rgl, CT_I64)
+    push_uvarint(mut f, zigzag_i64(total_comp))
+    f.push_byte(CT_STOP)
+    f.push_byte(CT_STOP)
+
+    let footer_len = (f.len() - footer_start).to_u32()
+    f.push_u32_le(footer_len)
+    f.push_str("PAR1")
+    f
+}
+
+test "bparq rejects Snappy OOM bomb, oversized page headers, and copy-overflow cleanly without trapping" {
+    // 1. Live regression for 1.5 GB uncompressed_page_size Snappy bomb on Boolean --where "flag=true"
+    let bomb = build_snappy_oom_bomb_fixture(1_500_000_000, 1)
+    let r_bomb: Result<SumReport, Error> = try {
+        .Ok(inspect_sum("bomb.parquet", bomb, "val", ["flag=true"])?)
+    } catch { e => .Err(e) }
+    assert r_bomb.is_err()
+    if r_bomb is .Err(err) {
+        assert err.message() == "Parquet allocation or row-group size limit exceeded"
+    }
+
+    // 2. Oversized num_values > parquet.MAX_PAGE_VALUES rejected in read_mini_page_header
+    let bomb_vals = build_snappy_oom_bomb_fixture(1, (parquet.MAX_PAGE_VALUES + 1).to_i64())
+    let r_vals: Result<SumReport, Error> = try {
+        .Ok(inspect_sum("bomb_vals.parquet", bomb_vals, "val", ["flag=true"])?)
+    } catch { e => .Err(e) }
+    assert r_vals.is_err()
+    if r_vals is .Err(err) {
+        assert err.message() == "Parquet allocation or row-group size limit exceeded"
+    }
+
+    // 3. Direct decompress_snappy_block rejects expected_len > MAX_PAGE_BYTES before allocation
+    let huge_snappy = std.bytes.Bytes.new()
+    push_uvarint(mut huge_snappy, 1_500_000_000u64)
+    let r_huge: Result<Vec<u8>, Error> = try {
+        .Ok(decompress_snappy_block(huge_snappy.view_of(), 1_500_000_000u64)?)
+    } catch { e => .Err(e) }
+    assert r_huge.is_err()
+
+    // 4. Snappy copy-overflow: header claims 8 bytes, 1 literal byte, then copy2 of 64 bytes (offset 1)
+    // tag for copy2 with len=64: ((64 - 1) << 2) | 2 = (63 << 2) | 2 = 254 = 0xfe; offset=1 (LE u16: 0x01, 0x00)
+    let copy_bomb: Vec<u8> = [0x08u8, 0x00u8, 0x41u8, 0xfeu8, 0x01u8, 0x00u8]
+    let r_copy: Result<Vec<u8>, Error> = try {
+        .Ok(decompress_snappy_block(copy_bomb.view_of(), 8u64)?)
+    } catch { e => .Err(e) }
+    assert r_copy.is_err()
+
+    // 5. decompress_page_body rejects oversized uncomp_len for Zstd and Gzip too
+    let tiny: [u8; 2] = [0u8, 0u8]
+    let r_zstd: Result<Vec<u8>, Error> = try {
+        .Ok(decompress_page_body(.Zstd, tiny, parquet.MAX_PAGE_BYTES + 1)?)
+    } catch { e => .Err(e) }
+    assert r_zstd.is_err()
+    let r_gzip: Result<Vec<u8>, Error> = try {
+        .Ok(decompress_page_body(.Gzip, tiny, parquet.MAX_PAGE_BYTES + 1)?)
+    } catch { e => .Err(e) }
+    assert r_gzip.is_err()
+}
+
+/// Helper to finalize a single-row-group Parquet fixture from built chunks and schema specs.
+priv fn finalize_single_rg_fixture(
+    mut f: std.bytes.Bytes,
+    num_rows: i64,
+    chunks: Vec<BuiltChunk>,
+    rep_codes: Vec<i32>,
+    conv_types: Vec<Option<i32>>,
+) {
+    let footer_start = f.len()
+    let flid: i16 = 0
+    push_field_hdr(mut f, 1, mut flid, CT_I32)
+    push_uvarint(mut f, zigzag_i64(2))
+    push_field_hdr(mut f, 2, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, chunks.len() + 1)
+    let sl0: i16 = 0
+    push_field_hdr(mut f, 4, mut sl0, CT_BINARY)
+    push_tstr(mut f, "root")
+    push_field_hdr(mut f, 5, mut sl0, CT_I32)
+    push_uvarint(mut f, zigzag_i64(chunks.len().to_i64()))
+    f.push_byte(CT_STOP)
+    for i in 0..chunks.len() {
+        push_schema_leaf(mut f, chunks[i].name, chunks[i].pt_code, rep_codes[i], conv_types[i])
+    }
+
+    push_field_hdr(mut f, 3, mut flid, CT_I64)
+    push_uvarint(mut f, zigzag_i64(num_rows))
+    push_field_hdr(mut f, 4, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, 1)
+    let rgl: i16 = 0
+    let total_uncomp: i64 = 0
+    let total_comp: i64 = 0
+    push_field_hdr(mut f, 1, mut rgl, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, chunks.len())
+    for ch in chunks {
+        total_uncomp += ch.uncomp_size
+        total_comp += ch.comp_size
+        push_chunk_meta(mut f, ch)
+    }
+    push_field_hdr(mut f, 2, mut rgl, CT_I64)
+    push_uvarint(mut f, zigzag_i64(total_uncomp))
+    push_field_hdr(mut f, 3, mut rgl, CT_I64)
+    push_uvarint(mut f, zigzag_i64(num_rows))
+    push_field_hdr(mut f, 6, mut rgl, CT_I64)
+    push_uvarint(mut f, zigzag_i64(total_comp))
+    f.push_byte(CT_STOP)
+
+    // column_orders (TYPE_DEFINED_ORDER for all columns)
+    push_field_hdr(mut f, 7, mut flid, CT_LIST)
+    push_list_hdr(mut f, CT_STRUCT, chunks.len())
+    for _ in 0..chunks.len() {
+        f.push_byte(0x10 | CT_STRUCT)
+        f.push_byte(CT_STOP)
+        f.push_byte(CT_STOP)
+    }
+
+    f.push_byte(CT_STOP)
+    let footer_len = (f.len() - footer_start).to_u32()
+    f.push_u32_le(footer_len)
+    f.push_str("PAR1")
+}
+
+test "bparq rejects footer stats without affirmative exactness flags and falls back to exact scan" {
+    // Counterexample 1: BYTE_ARRAY ["apple", "apricot"] with truncated footer bounds ["a", "b"]
+    // and absent exactness flags (is_min_value_exact = None, is_max_value_exact = None).
+    let f1 = std.bytes.Bytes.new()
+    f1.push_str("PAR1")
+    let raw_s = std.bytes.Bytes.new()
+    push_plain_str(mut raw_s, "apple")
+    push_plain_str(mut raw_s, "apricot")
+    let c_str = write_v1_plain_chunk(
+        mut f1, "fruit", 6, 0, 2, raw_s,
+        .Some(0), .Some(std.bytes.of_str("a")), .Some(std.bytes.of_str("b")),
+    )
+    c_str.is_min_exact = .None
+    c_str.is_max_exact = .None
+    let ch1: Vec<BuiltChunk> = []
+    ch1.push(move c_str)
+    finalize_single_rg_fixture(mut f1, 2, ch1, [0], [.Some(0)])
+    let m1 = parquet.read_metadata_slice(f1.view_of())?
+    assert try_stats_from_footer("trunc_str.parquet", f1.len(), m1, 0).is_none()
+    let st1 = inspect_stats("trunc_str.parquet", f1, "fruit")?
+    let full1 = inspect_stats_full_scan("trunc_str.parquet", f1, "fruit")?
+    assert st1 == full1
+    assert st1.min == .Some("apple")
+    assert st1.max == .Some("apricot")
+
+    // Counterexample 2: INT32 [1, 2, 3] with loose footer bounds [0, 10] and absent exactness flags,
+    // plus a sibling column with only one exactness flag set (is_min_exact = true, is_max_exact = None).
+    let f2 = std.bytes.Bytes.new()
+    f2.push_str("PAR1")
+    let raw_i = std.bytes.Bytes.new()
+    raw_i.push_u32_le(1u32)
+    raw_i.push_u32_le(2u32)
+    raw_i.push_u32_le(3u32)
+    let c_int = write_v1_plain_chunk(
+        mut f2, "num", 1, 0, 3, raw_i,
+        .Some(0), .Some(i32_le_vec(0)), .Some(i32_le_vec(10)),
+    )
+    c_int.is_min_exact = .None
+    c_int.is_max_exact = .None
+    let c_partial = write_v1_plain_chunk(
+        mut f2, "partial", 1, 0, 3, raw_i,
+        .Some(0), .Some(i32_le_vec(1)), .Some(i32_le_vec(99)),
+    )
+    c_partial.is_min_exact = .Some(true)
+    c_partial.is_max_exact = .None
+    let ch2: Vec<BuiltChunk> = []
+    ch2.push(move c_int)
+    ch2.push(move c_partial)
+    finalize_single_rg_fixture(mut f2, 3, ch2, [0, 0], [.None, .None])
+    let m2 = parquet.read_metadata_slice(f2.view_of())?
+    assert try_stats_from_footer("loose_int.parquet", f2.len(), m2, 0).is_none()
+    assert try_stats_from_footer("loose_int.parquet", f2.len(), m2, 1).is_none()
+
+    let st2 = inspect_stats("loose_int.parquet", f2, "num")?
+    let full2 = inspect_stats_full_scan("loose_int.parquet", f2, "num")?
+    assert st2 == full2
+    assert st2.min == .Some("1")
+    assert st2.max == .Some("3")
+
+    let st2p = inspect_stats("loose_int.parquet", f2, "partial")?
+    let full2p = inspect_stats_full_scan("loose_int.parquet", f2, "partial")?
+    assert st2p == full2p
+    assert st2p.min == .Some("1")
+    assert st2p.max == .Some("3")
+}
+
+test "bparq handles signed zero double bounds and contradictory REQUIRED null metadata via full scan" {
+    // 1. DOUBLE [-1.0, -0.0, -2.0] with exact footer max +0.0 -> must fall back to full scan and return "-0.0"
+    let f_zero = std.bytes.Bytes.new()
+    f_zero.push_str("PAR1")
+    let neg_zero_bits: u64 = 0x8000_0000_0000_0000u64
+    let raw_dbl = std.bytes.Bytes.new()
+    raw_dbl.push_u64_le(std.f64.to_bits(-1.0))
+    raw_dbl.push_u64_le(neg_zero_bits)
+    raw_dbl.push_u64_le(std.f64.to_bits(-2.0))
+    let c_dbl = write_v1_plain_chunk(
+        mut f_zero, "val", 5, 0, 3, raw_dbl,
+        .Some(0), .Some(f64_le_vec(-2.0)), .Some(f64_le_vec(0.0)),
+    )
+    // Explicitly mark footer bounds exact to verify zero-magnitude guard triggers fallback.
+    c_dbl.is_min_exact = .Some(true)
+    c_dbl.is_max_exact = .Some(true)
+    let ch_z: Vec<BuiltChunk> = []
+    ch_z.push(move c_dbl)
+    finalize_single_rg_fixture(mut f_zero, 3, ch_z, [0], [.None])
+    let mz = parquet.read_metadata_slice(f_zero.view_of())?
+    assert try_stats_from_footer("neg_zero.parquet", f_zero.len(), mz, 0).is_none()
+    let st_z = inspect_stats("neg_zero.parquet", f_zero, "val")?
+    let full_z = inspect_stats_full_scan("neg_zero.parquet", f_zero, "val")?
+    assert st_z == full_z
+    assert st_z.min == .Some("-2.0")
+    assert st_z.max == .Some("-0.0")
+
+    // 2. REQUIRED INT32 [1, 2, 3] with malformed footer claiming null_count = 3 (and another claiming null_count = 1)
+    let f_req = std.bytes.Bytes.new()
+    f_req.push_str("PAR1")
+    let raw_i = std.bytes.Bytes.new()
+    raw_i.push_u32_le(1u32)
+    raw_i.push_u32_le(2u32)
+    raw_i.push_u32_le(3u32)
+    let c_all_null_lie = write_v1_plain_chunk(
+        mut f_req, "req_all", 1, 0, 3, raw_i,
+        .Some(3), .None, .None,
+    )
+    let c_part_null_lie = write_v1_plain_chunk(
+        mut f_req, "req_part", 1, 0, 3, raw_i,
+        .Some(1), .Some(i32_le_vec(1)), .Some(i32_le_vec(3)),
+    )
+    let ch_r: Vec<BuiltChunk> = []
+    ch_r.push(move c_all_null_lie)
+    ch_r.push(move c_part_null_lie)
+    finalize_single_rg_fixture(mut f_req, 3, ch_r, [0, 0], [.None, .None])
+    let mr = parquet.read_metadata_slice(f_req.view_of())?
+    assert try_stats_from_footer("req_null.parquet", f_req.len(), mr, 0).is_none()
+    assert try_stats_from_footer("req_null.parquet", f_req.len(), mr, 1).is_none()
+
+    let st_r0 = inspect_stats("req_null.parquet", f_req, "req_all")?
+    let full_r0 = inspect_stats_full_scan("req_null.parquet", f_req, "req_all")?
+    assert st_r0 == full_r0
+    assert st_r0.count == 3
+    assert st_r0.null_count == 0
+    assert st_r0.min == .Some("1")
+    assert st_r0.max == .Some("3")
+
+    let st_r1 = inspect_stats("req_null.parquet", f_req, "req_part")?
+    let full_r1 = inspect_stats_full_scan("req_null.parquet", f_req, "req_part")?
+    assert st_r1 == full_r1
+    assert st_r1.count == 3
+    assert st_r1.null_count == 0
+}
+
+test "bparq sum supports dictionary-encoded columns with BOOL and FLOAT --where predicates" {
+    // Fixture (3 rows):
+    //   dict      (INT32 REQUIRED, RLE_DICTIONARY):     dictionary [1, 5], indices [0, 1, 0] -> [1, 5, 1]
+    //   flag      (BOOLEAN REQUIRED, PLAIN):            [true, false, true] (0x05)
+    //   flt_dict  (FLOAT REQUIRED, RLE_DICTIONARY):     dictionary [1.5f32, 3.5f32], indices [0, 1, 0] -> [1.5, 3.5, 1.5]
+    //   big_dict  (INT64 REQUIRED, PLAIN_DICTIONARY):   dictionary [100, 200], bit_width=1 RLE run of 2x0 + 1x1 -> [100, 100, 200]
+    //   const_col (INT32 REQUIRED, RLE_DICTIONARY):     dictionary [7], bit_width=0 -> [7, 7, 7]
+    let f = std.bytes.Bytes.new()
+    f.push_str("PAR1")
+
+    // dict: INT32 [1, 5, 1] via bit-packed 1-bit indices: width=1, hdr=0x03 (1 group of 8), byte=0b0000_0010 (0, 1, 0)
+    let dict_vals = std.bytes.Bytes.new()
+    dict_vals.push_u32_le(1u32)
+    dict_vals.push_u32_le(5u32)
+    let dict_idx = std.bytes.Bytes.new()
+    dict_idx.push_byte(1u8)   // bit_width = 1
+    dict_idx.push_byte(0x03u8) // 1 bit-packed group of 8
+    dict_idx.push_byte(0x02u8) // bits: row0=0, row1=1, row2=0
+    let c0 = write_v1_dict_chunk(
+        mut f, "dict", 1, 0, 2, dict_vals, 3, 8, dict_idx,
+        .Some(0), .Some(i32_le_vec(1)), .Some(i32_le_vec(5)),
+    )
+
+    // flag: BOOLEAN [true, false, true]
+    let flag_raw = std.bytes.Bytes.new()
+    flag_raw.push_byte(0x05u8)
+    let c1 = write_v1_plain_chunk(mut f, "flag", 0, 0, 3, flag_raw, .Some(0), .None, .None)
+
+    // flt_dict: FLOAT [1.5, 3.5, 1.5] via ZSTD compressed dictionary + RLE_DICTIONARY
+    let flt_dict_vals = std.bytes.Bytes.new()
+    flt_dict_vals.push_u32_le(std.f32.to_bits(1.5f32))
+    flt_dict_vals.push_u32_le(std.f32.to_bits(3.5f32))
+    let flt_idx = std.bytes.Bytes.new()
+    flt_idx.push_byte(1u8)
+    flt_idx.push_byte(0x03u8)
+    flt_idx.push_byte(0x02u8)
+    let c2 = write_v1_dict_chunk(
+        mut f, "flt_dict", 4, 6, 2, flt_dict_vals, 3, 8, flt_idx,
+        .Some(0), .None, .None,
+    )
+
+    // big_dict: INT64 [100, 100, 200] via PLAIN_DICTIONARY (encoding 2) + RLE runs (2x0, 1x1)
+    let big_dict_vals = std.bytes.Bytes.new()
+    big_dict_vals.push_u64_le(100u64)
+    big_dict_vals.push_u64_le(200u64)
+    let big_idx = std.bytes.Bytes.new()
+    big_idx.push_byte(1u8)   // bit_width = 1
+    big_idx.push_byte(0x04u8) // RLE run of length 2 (2 << 1)
+    big_idx.push_byte(0x00u8) // code 0
+    big_idx.push_byte(0x02u8) // RLE run of length 1 (1 << 1)
+    big_idx.push_byte(0x01u8) // code 1
+    let c3 = write_v1_dict_chunk(
+        mut f, "big_dict", 2, 0, 2, big_dict_vals, 3, 2, big_idx,
+        .Some(0), .Some(i64_le_vec(100)), .Some(i64_le_vec(200)),
+    )
+
+    // const_col: INT32 [7, 7, 7] via bit_width = 0 dictionary
+    let const_dict_vals = std.bytes.Bytes.new()
+    const_dict_vals.push_u32_le(7u32)
+    let const_idx = std.bytes.Bytes.new()
+    const_idx.push_byte(0u8) // bit_width = 0 (all codes = 0)
+    let c4 = write_v1_dict_chunk(
+        mut f, "const_col", 1, 0, 1, const_dict_vals, 3, 8, const_idx,
+        .Some(0), .Some(i32_le_vec(7)), .Some(i32_le_vec(7)),
+    )
+
+    // opt_dict: INT32 OPTIONAL [10, NULL, 30] via V1 RLE_DICTIONARY (2 non-null values, def_mask = 0x05)
+    let opt_dict_vals = std.bytes.Bytes.new()
+    opt_dict_vals.push_u32_le(10u32)
+    opt_dict_vals.push_u32_le(30u32)
+    let opt_idx = std.bytes.Bytes.new()
+    opt_idx.push_u32_le(2u32)   // V1 def-levels byte length = 2
+    opt_idx.push_byte(0x03u8)   // 1 bit-packed group of 8 (bit_width = 1)
+    opt_idx.push_byte(0x05u8)   // def levels: [1, 0, 1] -> [non-null, NULL, non-null]
+    opt_idx.push_byte(1u8)      // dict index bit_width = 1
+    opt_idx.push_byte(0x03u8)   // 1 bit-packed group of 8
+    opt_idx.push_byte(0x02u8)   // non-null codes: [0, 1] -> [10, 30]
+    let c5 = write_v1_dict_chunk(
+        mut f, "opt_dict", 1, 0, 2, opt_dict_vals, 3, 8, opt_idx,
+        .Some(1), .Some(i32_le_vec(10)), .Some(i32_le_vec(30)),
+    )
+
+    let chunks: Vec<BuiltChunk> = []
+    chunks.push(move c0)
+    chunks.push(move c1)
+    chunks.push(move c2)
+    chunks.push(move c3)
+    chunks.push(move c4)
+    chunks.push(move c5)
+    finalize_single_rg_fixture(mut f, 3, chunks, [0, 0, 0, 0, 0, 1], [.None, .None, .None, .None, .None, .None])
+
+    // Baseline unfiltered and standard predicate still work
+    let s_all = inspect_sum("dict.parquet", f, "dict", [])?
+    assert s_all.sum == "7"
+    let s_eq5 = inspect_sum("dict.parquet", f, "dict", ["dict=5"])?
+    assert s_eq5.sum == "5"
+
+    // Astra P2.2 repro: dictionary-encoded INT32 target + PLAIN BOOL predicate
+    let s_flag = inspect_sum("dict.parquet", f, "dict", ["flag=true"])?
+    assert s_flag.count == 2
+    assert s_flag.has_value
+    assert s_flag.sum == "2"
+
+    // Dictionary-encoded FLOAT predicate + dictionary-encoded INT32/INT64 target
+    let s_flt = inspect_sum("dict.parquet", f, "dict", ["flt_dict>2.0"])?
+    assert s_flt.count == 1
+    assert s_flt.sum == "5"
+
+    let s_big = inspect_sum("dict.parquet", f, "big_dict", ["flag=true"])?
+    assert s_big.count == 2
+    assert s_big.sum == "300" // row0 (100) + row2 (200)
+
+    // Optional dictionary-encoded INT32 with NULLs + BOOL predicate
+    let s_opt = inspect_sum("dict.parquet", f, "opt_dict", ["flag=true"])?
+    assert s_opt.count == 2
+    assert s_opt.has_value
+    assert s_opt.sum == "40" // row0 (10) + row2 (30)
+
+    // Optional dictionary-encoded INT32 selecting only NULL row -> has_value=false, sum=0
+    let s_opt_null = inspect_sum("dict.parquet", f, "opt_dict", ["flag=false"])?
+    assert s_opt_null.count == 1
+    assert !s_opt_null.has_value
+    assert s_opt_null.sum == "0"
+
+    // Combined BOOL + dictionary-encoded INT32 + dictionary-encoded FLOAT predicates
+    let s_combo = inspect_sum("dict.parquet", f, "const_col", ["flag=true", "dict=1", "flt_dict<2.0"])?
+    assert s_combo.count == 2
+    assert s_combo.sum == "14" // 7 + 7
+
+    // Out-of-bounds dictionary code fails cleanly with error (never traps)
+    let bad_codes: Vec<u32> = []
+    let bad_pay: [u8; 3] = [1u8, 0x02u8, 0x01u8] // bit_width=1, RLE run len=1, code=1 on dict_len=1
+    let r_oob: Result<(), Error> = try {
+        decode_rle_dict_codes(bad_pay, 1, 1, mut bad_codes)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert r_oob.is_err()
+}
+
+test "bparq honors -- option termination and uniform boolean flags" {
+    let cmd_dd = parse_args(["--", "--help"])?
+    match cmd_dd {
+        .Schema { file, .. } => assert file == "--help",
+        _ => assert false,
+    }
+    let cmd_jf = parse_args(["--json=false", "a.parquet"])?
+    match cmd_jf {
+        .Schema { json, .. } => assert !json,
+        _ => assert false,
+    }
+    let cmd_jt = parse_args(["--json=true", "a.parquet"])?
+    match cmd_jt {
+        .Schema { json, .. } => assert json,
+        _ => assert false,
+    }
+    assert (try parse_args(["--json=xyz", "a.parquet"])).is_err()
+    assert (try parse_args(["--help=true"])).is_err()
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run(["--", "--help"]) == 1u8
+    }
+}

@@ -1,0 +1,263 @@
+/// CLI entry point and argument parser for `bparq`.
+namespace bparq
+
+/// Parsed CLI command for `bparq`.
+@derive(Eq, Show)
+pub enum Command {
+    Help,
+    Schema {
+        file: str,
+        json: bool,
+    },
+    RowGroups {
+        file: str,
+        json: bool,
+    },
+    Stats {
+        file: str,
+        col: str,
+        json: bool,
+    },
+    Sum {
+        file: str,
+        col: str,
+        where_exprs: Vec<str>,
+        json: bool,
+    },
+}
+
+/// Returns usage text for `bparq --help`.
+pub fn help_text() -> str {
+    "bparq - Apache Parquet schema, row-group metadata, column stats, and 128-bit sum inspector\n\n"
+        .concat("Usage:\n")
+        .concat("  bparq [info|schema] FILE [--json]\n")
+        .concat("  bparq rowgroups FILE [--json]\n")
+        .concat("  bparq stats FILE --col NAME [--json]\n")
+        .concat("  bparq sum FILE --col NAME [--where EXPR]... [--json]\n")
+        .concat("  bparq --help\n\n")
+        .concat("Predicate syntax (--where):\n")
+        .concat("  COL=VAL, COL!=VAL, COL<VAL, COL<=VAL, COL>VAL, COL>=VAL\n")
+        .concat("  Repeat --where to combine multiple predicates with logical AND.\n")
+}
+
+/// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
+pub fn parse_args(args: Vec<str>) -> Command fails { Error } {
+    if args.is_empty() {
+        fail .Usage { msg: "missing file or subcommand (run 'bparq --help' for usage)" }
+    }
+    let cur = bcore.ArgCursor.new(args)
+    let sub: str = "schema"
+    if cur.peek() is .Some(first) {
+        if first == "help" {
+            return .Help
+        }
+        if first == "info" || first == "schema" {
+            sub = "schema"
+            cur.advance()
+        } else if first == "rowgroups" || first == "stats" || first == "sum" {
+            sub = move first
+            cur.advance()
+        }
+    }
+
+    let file: Option<str> = .None
+    let col: Option<str> = .None
+    let where_exprs: Vec<str> = []
+    let json = false
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "--help" || name == "-h" {
+                    bcore.reject_flag_value(name, inline) catch { e => fail .Usage { msg: e.msg } }
+                    return .Help
+                } else if name == "--json" {
+                    json = bcore.parse_bool_flag("--json", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if name == "--col" || name == "-c" {
+                    if sub != "stats" && sub != "sum" {
+                        fail .Usage { msg: "--col is only valid for 'stats' or 'sum'" }
+                    }
+                    let raw = cur.take_value("--col", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    col = .Some(raw)
+                } else if name == "--where" || name == "-w" {
+                    if sub != "sum" {
+                        fail .Usage { msg: "--where is only valid for 'sum'" }
+                    }
+                    let raw = cur.take_value("--where", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    where_exprs.push(raw)
+                } else {
+                    fail .Usage { msg: "unknown flag '$name'" }
+                }
+            },
+            .Pos { value, after_dd: _ } => {
+                if file is .Some(_) {
+                    fail .Usage { msg: "unexpected extra positional argument '$value'" }
+                }
+                file = .Some(value)
+            },
+        }
+    }
+
+    let .Some(path) = file else {
+        fail .Usage { msg: "missing FILE argument for '$sub'" }
+    }
+    if sub == "schema" {
+        .Schema { file: move path, json }
+    } else if sub == "rowgroups" {
+        .RowGroups { file: move path, json }
+    } else if sub == "stats" {
+        let .Some(col_name) = col else {
+            fail .Usage { msg: "missing required --col NAME option for 'stats'" }
+        }
+        .Stats { file: move path, col: move col_name, json }
+    } else {
+        let .Some(col_name) = col else {
+            fail .Usage { msg: "missing required --col NAME option for 'sum'" }
+        }
+        .Sum { file: move path, col: move col_name, where_exprs: move where_exprs, json }
+    }
+}
+
+priv fn join_csv(xs: Vec<str>) -> str {
+    if xs.is_empty() {
+        return "-"
+    }
+    let out: str = ""
+    for i in 0..xs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(xs[i])
+    }
+    out
+}
+
+/// Formats `SchemaReport` as compact plain text.
+pub fn format_schema_text(r: SchemaReport) -> str {
+    let out: str = ""
+    out.push("Parquet v${r.version} | rows=${r.num_rows} | row_groups=${r.num_row_groups} | cols=${r.num_columns} | file_size=${r.file_size} B\n")
+    out.push("file: ${r.file}\n")
+    if r.created_by is .Some(cb) {
+        out.push("created_by: $cb\n")
+    }
+    out.push("storage: compressed=${r.total_compressed_bytes} B | uncompressed=${r.total_uncompressed_bytes} B\n")
+    out.push("schema:\n")
+    for c in r.columns {
+        let conv = match c.converted_type {
+            .Some(ct) => ct.clone(),
+            .None => "-",
+        }
+        let codecs_s = join_csv(c.codecs)
+        out.push("  [${c.index}] ${c.name}\t${c.physical_type}\t${c.repetition}\t$conv\tcodecs=$codecs_s\tcomp=${c.total_compressed_bytes}B\tuncomp=${c.total_uncompressed_bytes}B\n")
+    }
+    if !r.key_value_metadata.is_empty() {
+        out.push("metadata_kv: ${r.key_value_metadata.len()} entries\n")
+    }
+    out
+}
+
+/// Formats `RowGroupsReport` as compact plain text.
+pub fn format_rowgroups_text(r: RowGroupsReport) -> str {
+    let out: str = "row_groups: ${r.num_row_groups} (total_rows=${r.num_rows}) in ${r.file}\n"
+    for rg in r.row_groups {
+        out.push("rg[${rg.index}] rows=${rg.num_rows} uncomp=${rg.total_byte_size}B comp=${rg.total_compressed_size}B\n")
+        for c in rg.columns {
+            let encs = join_csv(c.encodings)
+            let stats_s = match c.stats {
+                .Some(st) => {
+                    let parts: str = ""
+                    if st.null_count is .Some(nc) {
+                        parts.push(" nulls=$nc")
+                    }
+                    if st.min_value is .Some(mn) {
+                        parts.push(" min=$mn")
+                    }
+                    if st.max_value is .Some(mx) {
+                        parts.push(" max=$mx")
+                    }
+                    parts
+                },
+                .None => "",
+            }
+            out.push("  [${c.index}] ${c.name}\t${c.physical_type}\t${c.codec}\tenc=$encs\tvals=${c.num_values}\tcomp=${c.compressed_bytes}B\tuncomp=${c.uncompressed_bytes}B$stats_s\n")
+        }
+    }
+    out
+}
+
+/// Formats `StatsReport` as compact plain text.
+pub fn format_stats_text(r: StatsReport) -> str {
+    let min_s = match r.min {
+        .Some(v) => v.clone(),
+        .None => "null",
+    }
+    let max_s = match r.max {
+        .Some(v) => v.clone(),
+        .None => "null",
+    }
+    let sign_tag = if r.is_unsigned { " (unsigned)" } else { "" }
+    "column: ${r.column} [${r.col_index}] (${r.physical_type}$sign_tag)\n"
+        .concat("count=${r.count} null_count=${r.null_count} total=${r.total_rows}\n")
+        .concat("min=$min_s max=$max_s\n")
+}
+
+/// Formats `SumReport` as compact plain text.
+pub fn format_sum_text(r: SumReport) -> str {
+    let out: str = "column: ${r.column} [${r.col_index}] (${r.physical_type})\n"
+    if r.filtered {
+        let where_s = join_csv(r.predicates)
+        let val_s = if r.has_value { r.sum.clone() } else { "null" }
+        out.push("where: $where_s\n")
+        out.push("matched_rows=${r.count} sum=$val_s\n")
+    } else {
+        let nulls = r.null_count ?? 0
+        let val_s = if r.has_value { r.sum.clone() } else { "null" }
+        out.push("count=${r.count} null_count=$nulls sum=$val_s\n")
+    }
+    out
+}
+
+priv fn execute(cmd: Command) -> str needs { std.sys.Fs } fails { Error } {
+    match cmd {
+        .Help => help_text(),
+        .Schema { file, json } => {
+            let report = run_schema_file(file)?
+            if json { "${std.json.encode(report)}\n" } else { format_schema_text(report) }
+        },
+        .RowGroups { file, json } => {
+            let report = run_rowgroups_file(file)?
+            if json { "${std.json.encode(report)}\n" } else { format_rowgroups_text(report) }
+        },
+        .Stats { file, col, json } => {
+            let report = run_stats_file(file, col)?
+            if json { "${std.json.encode(report)}\n" } else { format_stats_text(report) }
+        },
+        .Sum { file, col, where_exprs, json } => {
+            let report = run_sum_file(file, col, where_exprs)?
+            if json { "${std.json.encode(report)}\n" } else { format_sum_text(report) }
+        },
+    }
+}
+
+/// Runs `bparq` against parsed `args`, returning the process exit code.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = parse_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("bparq: ${e.message()}")
+            return 2
+        }
+    }
+    let output = execute(cmd) catch {
+        e => {
+            std.sys.Stdio.eprintln("bparq: ${e.message()}")
+            return 1
+        }
+    }
+    bstdio.write_stdout("bparq", output)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        run(std.os.args())
+    }
+}

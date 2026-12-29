@@ -1,0 +1,34 @@
+/// Explicit scan completeness status preventing silent partial or truncated empty results.
+namespace bcore
+
+/// Algebraic completeness state for file scans and bounded traversals.
+@derive(Eq, Show)
+pub enum ScanStatus {
+    Complete,
+    Truncated { reason: str, shown: u64, matched: u64 },
+    Incomplete { reason: str, skipped: u64 },
+}
+
+/// Returns `true` iff the scan completed with no truncation or skipped inputs.
+pub fn ScanStatus.is_complete(s: ScanStatus) -> bool {
+    s is .Complete
+}
+
+/// Returns `true` iff the scan stopped early due to a limit or budget.
+pub fn ScanStatus.is_truncated(s: ScanStatus) -> bool {
+    s is .Truncated { .. }
+}
+
+/// Returns `true` iff one or more inputs were skipped or could not be read.
+pub fn ScanStatus.is_incomplete(s: ScanStatus) -> bool {
+    s is .Incomplete { .. }
+}
+
+/// Returns a compact lowercase status tag (`"complete"`, `"truncated"`, or `"incomplete"`).
+pub fn ScanStatus.label(s: ScanStatus) -> str {
+    match s {
+        .Complete => "complete",
+        .Truncated { .. } => "truncated",
+        .Incomplete { .. } => "incomplete",
+    }
+}

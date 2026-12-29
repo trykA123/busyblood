@@ -1,0 +1,531 @@
+/// Core rendering, validation, Markdown extraction, and JSON formatting for bmermaid.
+namespace bmermaid
+
+/// Built-in rendering theme selection.
+@derive(Copy, Eq, Show)
+pub enum Theme {
+    Light
+    Dark
+}
+
+/// Parses a case-insensitive theme name (`light` or `dark`).
+pub fn Theme.from_str(s: str) -> Option<Theme> {
+    if std.text.eq_ignore_ascii_case(s, "light") { return .Some(.Light) }
+    if std.text.eq_ignore_ascii_case(s, "dark") { return .Some(.Dark) }
+    .None
+}
+
+/// Returns the lowercase name of `t`.
+pub fn Theme.name(t: Theme) -> str {
+    match t {
+        .Light => "light",
+        .Dark => "dark",
+    }
+}
+
+/// Builds the corresponding `mermaid.Style` palette.
+pub fn Theme.style(t: Theme) -> mermaid.Style {
+    match t {
+        .Light => mermaid.Style.light(),
+        .Dark => mermaid.Style.dark(),
+    }
+}
+
+/// Returns a lowercase string name for a parsed Mermaid diagram kind.
+pub fn diagram_kind_name(kind: mermaid.DiagramKind) -> str {
+    match kind {
+        .Flowchart => "flowchart",
+        .Sequence => "sequence",
+        .State => "state",
+        .Pie => "pie",
+        .Class => "class",
+    }
+}
+
+/// Returns a lowercase label for a `mermaid.LimitKind`.
+priv fn limit_kind_name(kind: mermaid.LimitKind) -> str {
+    match kind {
+        .InputBytes => "input_bytes",
+        .Nodes => "nodes",
+        .Edges => "edges",
+        .Subgraphs => "subgraphs",
+        .Depth => "depth",
+        .Dummies => "dummies",
+        .Labels => "labels",
+        .Classes => "classes",
+        .Canvas => "canvas",
+    }
+}
+
+/// Formats a `mermaid.Error` as a concise human-readable message.
+pub fn format_mermaid_error(err: mermaid.Error) -> str {
+    match err {
+        .Empty => "empty diagram input",
+        .UnsupportedDiagram { header, .. } => "unsupported diagram header '${header}'",
+        .Syntax { message, .. } => "syntax error: ${message}",
+        .LimitExceeded { kind, limit, .. } => "limit exceeded (${limit_kind_name(kind)}, limit=${limit})",
+    }
+}
+
+/// Clamps and rounds an `f32` layout dimension to 2 decimal places in `f64` (overflow-safe).
+pub fn round2(v: f32) -> f64 {
+    if !std.f32.is_finite(v) || v <= 0.0 { return 0.0 }
+    let scaled = v.to_f64() * 100.0 + 0.5
+    if !scaled.is_finite() || scaled >= 9_007_199_254_740_992.0 {
+        return v.to_f64()
+    }
+    let rounded = scaled.to_u64()
+    rounded.to_f64() / 100.0
+}
+
+/// Formats an `f32` dimension with up to 2 trimmed decimal places.
+pub fn format_dim(v: f32) -> str {
+    let out = ""
+    std.text.push_f64_trimmed(mut out, round2(v), 2u8)
+    out
+}
+
+/// Result of parsing, laying out, and rendering a Mermaid diagram to SVG.
+pub struct RenderResult {
+    pub kind: str
+    pub width: f32
+    pub height: f32
+    pub nodes: u64
+    pub edges: u64
+    pub subgraphs: u64
+    pub svg: str
+    pub svg_bytes: u64
+}
+
+/// Result of parsing and laying out a Mermaid diagram without SVG export.
+pub struct CheckResult {
+    pub kind: str
+    pub width: f32
+    pub height: f32
+    pub nodes: u64
+    pub edges: u64
+    pub subgraphs: u64
+}
+
+/// Parses, lays out, and renders `src` to SVG using `theme`.
+pub fn render_source(src: str, theme: Theme, bare: bool) -> RenderResult fails { mermaid.Error } {
+    let style = theme.style()
+    let diagram = mermaid.parse_with_limits(src, style.limits)?
+    let scene = mermaid.layout(diagram, style)?
+    let svg = if bare { mermaid.to_svg_bare(scene, style) } else { mermaid.to_svg(scene, style) }
+    let svg_bytes = svg.len()
+    RenderResult {
+        kind: diagram_kind_name(scene.kind),
+        width: scene.width,
+        height: scene.height,
+        nodes: scene.nodes.len(),
+        edges: scene.edges.len(),
+        subgraphs: scene.subgraphs.len(),
+        svg: move svg,
+        svg_bytes,
+    }
+}
+
+/// Parses and lays out `src` without serializing SVG.
+pub fn check_source(src: str, theme: Theme) -> CheckResult fails { mermaid.Error } {
+    let style = theme.style()
+    let diagram = mermaid.parse_with_limits(src, style.limits)?
+    let scene = mermaid.layout(diagram, style)?
+    CheckResult {
+        kind: diagram_kind_name(scene.kind),
+        width: scene.width,
+        height: scene.height,
+        nodes: scene.nodes.len(),
+        edges: scene.edges.len(),
+        subgraphs: scene.subgraphs.len(),
+    }
+}
+
+/// One extracted fenced `mermaid` code block from a Markdown document.
+pub struct MarkdownBlock {
+    pub index: u64
+    pub line: u32
+    pub source: str
+}
+
+/// Checks whether a raw `[u8]` line starts a fenced code block (0..3 spaces + >=3 backticks or tildes).
+/// Returns `(fence_byte, fence_len, is_mermaid)` with zero heap allocations.
+priv fn parse_open_fence_bytes(line: [u8]) -> Option<(u8, u64, bool)> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line[i] == ' ' {
+        i += 1
+    }
+    if i >= n { return .None }
+    let ch = line[i]
+    if ch != '`' && ch != '~' { return .None }
+    let start = i
+    while i < n && line[i] == ch {
+        i += 1
+    }
+    let count = i - start
+    if count < 3 { return .None }
+    let rest = line[i..n]
+    // CommonMark: backtick info strings cannot contain backticks.
+    if ch == '`' {
+        if std.bytes.find_byte(rest, 0, rest.len(), '`') < rest.len() {
+            return .None
+        }
+    }
+    .Some((ch, count, is_mermaid_info_bytes(rest)))
+}
+
+/// Checks whether a raw `[u8]` line closes an open fence `(fence_ch, fence_len)`.
+priv fn is_close_fence_bytes(line: [u8], fence_ch: u8, fence_len: u64) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line[i] == ' ' {
+        i += 1
+    }
+    let start = i
+    while i < n && line[i] == fence_ch {
+        i += 1
+    }
+    if i - start < fence_len { return false }
+    while i < n {
+        let b = line[i]
+        if b != ' ' && b != '\t' { return false }
+        i += 1
+    }
+    true
+}
+
+/// True when a code fence info string selects Mermaid (`mermaid`, optionally followed by space/tab/`{`).
+priv fn is_mermaid_info_bytes(info: [u8]) -> bool {
+    let trimmed = std.bytes.trim_ascii(info)
+    if trimmed.len() < 7 { return false }
+    let target: [u8] = "mermaid"
+    for k in 0..7 {
+        if std.text.ascii_lower(trimmed[k]) != target[k] { return false }
+    }
+    if trimmed.len() == 7 { return true }
+    let next = trimmed[7]
+    next == ' ' || next == '\t' || next == '{'
+}
+
+/// Extracts all fenced `mermaid` blocks from Markdown text `md` via a zero-copy `[u8]` scanner.
+/// Tracks non-mermaid fences too so nested fences inside outer blocks are ignored.
+pub fn extract_markdown_blocks(md: str) -> Vec<MarkdownBlock> {
+    let blocks: Vec<MarkdownBlock> = []
+    let raw: [u8] = md
+    let n = raw.len()
+    let in_fence = false
+    let is_mermaid = false
+    let fence_ch: u8 = 0
+    let fence_len: u64 = 0
+    let block_line: u32 = 0
+    let body_buf = std.bytes.Bytes.new()
+    let body_lines: u64 = 0
+    let next_index: u64 = 1
+
+    let pos: u64 = 0
+    let line_idx: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(raw, pos, n, '\n')
+        let line_end = if nl > pos && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = raw[pos..line_end]
+        pos = if nl < n { nl + 1 } else { n }
+        line_idx += 1
+        let line_no = line_idx.to_u32()
+
+        if !in_fence {
+            if parse_open_fence_bytes(line) is .Some((ch, count, mmd)) {
+                in_fence = true
+                fence_ch = ch
+                fence_len = count
+                is_mermaid = mmd
+                block_line = line_no
+                body_buf.clear()
+                body_lines = 0
+            }
+        } else if is_close_fence_bytes(line, fence_ch, fence_len) {
+            if is_mermaid {
+                let source = std.text.from_utf8_lossy(body_buf.view_of())
+                blocks.push(MarkdownBlock { index: next_index, line: block_line, source })
+                next_index += 1
+            }
+            in_fence = false
+            is_mermaid = false
+            body_buf.clear()
+            body_lines = 0
+        } else if is_mermaid {
+            if body_lines > 0 {
+                body_buf.push_byte('\n')
+            }
+            body_buf.push_bytes(line)
+            body_lines += 1
+        }
+    }
+
+    // Handle an unclosed mermaid fence at EOF per CommonMark.
+    if in_fence && is_mermaid {
+        let source = std.text.from_utf8_lossy(body_buf.view_of())
+        blocks.push(MarkdownBlock { index: next_index, line: block_line, source })
+    }
+    blocks
+}
+
+/// Formats the zero-padded SVG output filename for 1-based diagram `index`.
+pub fn diagram_filename(index: u64) -> str {
+    if index < 10 {
+        "diagram-0${index}.svg"
+    } else {
+        "diagram-${index}.svg"
+    }
+}
+
+/// Validation and rendering outcome for one extracted Markdown Mermaid block.
+pub struct BlockOutcome {
+    pub index: u64
+    pub line: u32
+    pub ok: bool
+    pub kind: str
+    pub width: f32
+    pub height: f32
+    pub svg_bytes: u64
+    pub output: Option<str>
+    pub error: Option<str>
+    pub error_line: u32
+    pub error_col: u32
+}
+
+/// Aggregated report for `bmermaid extract-md`.
+pub struct ExtractReport {
+    pub file: str
+    pub total: u64
+    pub ok: u64
+    pub failed: u64
+    pub diagrams: Vec<BlockOutcome>
+}
+
+priv fn process_one_block(
+    blk: MarkdownBlock,
+    out_dir: Option<str>,
+    theme: Theme,
+    check_only: bool,
+) -> Result<BlockOutcome, std.sys.IoError> needs { std.sys.Fs } {
+    if check_only {
+        return match try check_source(blk.source, theme) {
+            .Ok(res) => .Ok(BlockOutcome {
+                index: blk.index,
+                line: blk.line,
+                ok: true,
+                kind: res.kind,
+                width: res.width,
+                height: res.height,
+                svg_bytes: 0,
+                output: .None,
+                error: .None,
+                error_line: 0,
+                error_col: 0,
+            }),
+            .Err(err) => .Ok(BlockOutcome {
+                index: blk.index,
+                line: blk.line,
+                ok: false,
+                kind: "",
+                width: 0.0,
+                height: 0.0,
+                svg_bytes: 0,
+                output: .None,
+                error: .Some(format_mermaid_error(err)),
+                error_line: err.line(),
+                error_col: err.col(),
+            }),
+        }
+    }
+    match try render_source(blk.source, theme, false) {
+        .Ok(res) => {
+            let out_path = match out_dir {
+                .Some(dir) => std.path.join(dir, diagram_filename(blk.index)),
+                .None => diagram_filename(blk.index),
+            }
+            match try std.sys.Fs.write_atomic(out_path, res.svg) {
+                .Ok(()) => .Ok(BlockOutcome {
+                    index: blk.index,
+                    line: blk.line,
+                    ok: true,
+                    kind: res.kind,
+                    width: res.width,
+                    height: res.height,
+                    svg_bytes: res.svg_bytes,
+                    output: .Some(out_path),
+                    error: .None,
+                    error_line: 0,
+                    error_col: 0,
+                }),
+                .Err(err) => .Err(err),
+            }
+        },
+        .Err(err) => .Ok(BlockOutcome {
+            index: blk.index,
+            line: blk.line,
+            ok: false,
+            kind: "",
+            width: 0.0,
+            height: 0.0,
+            svg_bytes: 0,
+            output: .None,
+            error: .Some(format_mermaid_error(err)),
+            error_line: err.line(),
+            error_col: err.col(),
+        }),
+    }
+}
+
+/// Validates and optionally writes all Mermaid blocks found in Markdown content `md`.
+/// Uses `std.tasks.par_map` and `Fs.write_atomic` while preserving exact deterministic output order.
+pub fn process_markdown(
+    file: str,
+    md: str,
+    out_dir: Option<str>,
+    theme: Theme,
+    check_only: bool,
+) -> ExtractReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let blocks = extract_markdown_blocks(md)
+    if !check_only {
+        if out_dir is .Some(dir) {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+
+    let total_src_bytes: u64 = 0
+    for i in 0..blocks.len() {
+        total_src_bytes += blocks[i].source.len()
+    }
+    // Avoid thread-pool wakeup overhead for tiny check-only batches; fan out via par_map
+    // whenever writing SVGs (parallel layout/render/atomic write) or checking large batches.
+    let use_parallel = blocks.len() >= 4 && (!check_only || total_src_bytes >= 65_536)
+
+    let results: Vec<Result<BlockOutcome, std.sys.IoError>> = if use_parallel {
+        std.tasks.par_map(blocks.view_of(), { blk =>
+            process_one_block(blk, out_dir, theme, check_only)
+        })
+    } else {
+        let seq: Vec<Result<BlockOutcome, std.sys.IoError>> = Vec.with_capacity(blocks.len())
+        for i in 0..blocks.len() {
+            seq.push(process_one_block(blocks[i], out_dir, theme, check_only))
+        }
+        move seq
+    }
+
+    let diagrams: Vec<BlockOutcome> = Vec.with_capacity(results.len())
+    let ok_count: u64 = 0
+    let failed_count: u64 = 0
+    for i in 0..results.len() {
+        match results[i] {
+            .Ok(outcome) => {
+                if outcome.ok { ok_count += 1 } else { failed_count += 1 }
+                diagrams.push(BlockOutcome {
+                    index: outcome.index,
+                    line: outcome.line,
+                    ok: outcome.ok,
+                    kind: outcome.kind.clone(),
+                    width: outcome.width,
+                    height: outcome.height,
+                    svg_bytes: outcome.svg_bytes,
+                    output: match outcome.output { .Some(p) => .Some(p.clone()), .None => .None },
+                    error: match outcome.error { .Some(e) => .Some(e.clone()), .None => .None },
+                    error_line: outcome.error_line,
+                    error_col: outcome.error_col,
+                })
+            },
+            .Err(err) => fail std.sys.IoError { kind: err.kind, path: err.path.clone() },
+        }
+    }
+
+    ExtractReport {
+        file: file.clone(),
+        total: blocks.len(),
+        ok: ok_count,
+        failed: failed_count,
+        diagrams: move diagrams,
+    }
+}
+
+/// Encodes `render` metadata JSON `{ok, kind, theme, width, height, svg_bytes, output}` (plus optional `svg`).
+pub fn render_json(res: RenderResult, output: Option<str>, theme: Theme, include_svg: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("kind", res.kind)
+    w.field_str("theme", theme.name())
+    w.field_f64("width", round2(res.width))
+    w.field_f64("height", round2(res.height))
+    w.field_u64("svg_bytes", res.svg_bytes)
+    match output {
+        .Some(path) => w.field_str("output", path),
+        .None => w.field_null("output"),
+    }
+    if include_svg {
+        w.field_str("svg", res.svg)
+    }
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Encodes `check` metadata JSON.
+pub fn check_json(input: str, res: CheckResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("input", input)
+    w.field_str("kind", res.kind)
+    w.field_f64("width", round2(res.width))
+    w.field_f64("height", round2(res.height))
+    w.field_u64("nodes", res.nodes)
+    w.field_u64("edges", res.edges)
+    w.field_u64("subgraphs", res.subgraphs)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Encodes `extract-md` report JSON `{file, total, ok, failed, diagrams:[...]}`.
+pub fn extract_json(rep: ExtractReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("file", rep.file)
+    w.field_u64("total", rep.total)
+    w.field_u64("ok", rep.ok)
+    w.field_u64("failed", rep.failed)
+    w.key("diagrams")
+    w.begin_array()
+    for i in 0..rep.diagrams.len() {
+        let item: view BlockOutcome = rep.diagrams[i]
+        w.begin_object()
+        w.field_u64("index", item.index)
+        w.field_u64("line", item.line.to_u64())
+        w.field_bool("ok", item.ok)
+        if item.ok {
+            w.field_str("kind", item.kind)
+            w.field_f64("width", round2(item.width))
+            w.field_f64("height", round2(item.height))
+            w.field_u64("svg_bytes", item.svg_bytes)
+            match item.output {
+                .Some(path) => w.field_str("output", path),
+                .None => w.field_null("output"),
+            }
+        } else {
+            w.field_str("error", item.error ?? "unknown error")
+            w.field_u64("error_line", item.error_line.to_u64())
+            w.field_u64("error_col", item.error_col.to_u64())
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Encodes a structured JSON error response via `bjson.encode_error_at`.
+pub fn error_json(message: str, line: Option<u32>, col: Option<u32>) -> str {
+    bjson.encode_error_at(message, line, col)
+}

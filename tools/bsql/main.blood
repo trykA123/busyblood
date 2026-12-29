@@ -1,0 +1,273 @@
+/// bsql: fast pure-Blood read-only SQLite 3 inspector, snapshotter, differ, and query CLI for AI agents.
+namespace bsql
+
+/// CLI subcommands supported by `bsql`.
+@derive(Copy, Eq, Show)
+pub enum Subcmd {
+    Info
+    Tables
+    Schema
+    Snap
+    Diff
+    Query
+    Help
+}
+
+/// Parsed CLI options for `bsql`.
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub cmd: Subcmd
+    pub db_path: str
+    pub extra: Option<str>
+    pub json: bool
+    pub ndjson: bool
+    pub limit: Option<u64>
+    pub sample: u64
+    pub max_cell: u64
+}
+
+/// Builds usage help text for `bsql`.
+pub fn usage_text() -> str {
+    let s: str = "bsql - fast pure-Blood read-only SQLite 3 inspector and query CLI for AI agents\n\n"
+    s.push("Usage:\n")
+    s.push("  bsql info <DB> [--json]\n")
+    s.push("  bsql tables <DB> [--json]\n")
+    s.push("  bsql schema <DB> [TABLE] [--json]\n")
+    s.push("  bsql snap <DB> [--sample N] [--max-cell N] [--json]\n")
+    s.push("  bsql diff <DB_A> <DB_B> [--json]\n")
+    s.push("  bsql query <DB> <SQL> [--json|--ndjson] [--limit N | --max-rows N] [--max-cell N]\n\n")
+    s.push("Options:\n")
+    s.push("  --json[=BOOL]   Emit structured JSON output\n")
+    s.push("  --ndjson[=BOOL] Emit newline-delimited JSON rows (for `query`)\n")
+    s.push("  --limit N       Maximum rows to emit (for `query`; alias: --max-rows, -n)\n")
+    s.push("  --max-rows N    Maximum rows to emit (for `query`)\n")
+    s.push("  --sample N      Sample rows per table (for `snap`; default: 3)\n")
+    s.push("  --max-cell N    UTF-8-safe byte cap per cell (`snap` default: 120; `query` default: 0 unlimited)\n")
+    s.push("  --              End of options; treat remaining args as positional\n")
+    s.push("  -h, --help      Show this help message\n")
+    s
+}
+
+/// Matches a known subcommand keyword.
+priv fn match_subcmd(word: str) -> Option<Subcmd> {
+    if word == "info" { return .Some(.Info) }
+    if word == "tables" { return .Some(.Tables) }
+    if word == "schema" { return .Some(.Schema) }
+    if word == "snap" { return .Some(.Snap) }
+    if word == "diff" { return .Some(.Diff) }
+    if word == "query" { return .Some(.Query) }
+    if word == "help" { return .Some(.Help) }
+    .None
+}
+
+priv fn parse_args_inner(args: Vec<str>) -> CliArgs fails { bcore.FlagError } {
+    let cur = bcore.ArgCursor.new(args)
+    let cmd_opt: Option<Subcmd> = .None
+    let json = false
+    let ndjson = false
+    let json_set = false
+    let ndjson_set = false
+    let limit: Option<u64> = .None
+    let sample_opt: Option<u64> = .None
+    let max_cell_opt: Option<u64> = .None
+    let help = false
+    let positionals: Vec<str> = []
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline)?
+                    help = true
+                } else if name == "--json" {
+                    let v = bcore.parse_bool_flag("--json", move inline)?
+                    json = v
+                    json_set = true
+                    if v { ndjson = false }
+                } else if name == "--ndjson" {
+                    let v = bcore.parse_bool_flag("--ndjson", move inline)?
+                    ndjson = v
+                    ndjson_set = true
+                    if v { json = false }
+                } else if name == "--limit" || name == "--max-rows" || name == "-n" {
+                    let n = cur.take_u64(name, move inline)?
+                    limit = .Some(n)
+                } else if name == "--sample" {
+                    let n = cur.take_u64("--sample", move inline)?
+                    sample_opt = .Some(n)
+                } else if name == "--max-cell" {
+                    let n = cur.take_u64("--max-cell", move inline)?
+                    max_cell_opt = .Some(n)
+                } else {
+                    fail bcore.FlagError { msg: "unknown flag '${name}' (use --help)" }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !after_dd && cmd_opt is .None && positionals.is_empty() {
+                    if match_subcmd(value) is .Some(sc) {
+                        cmd_opt = .Some(sc)
+                        continue
+                    }
+                    fail bcore.FlagError { msg: "unknown subcommand '${value}' (expected info, tables, schema, snap, diff, or query)" }
+                }
+                positionals.push(move value)
+            },
+        }
+    }
+
+    if help || cmd_opt is .Some(.Help) {
+        return CliArgs { cmd: .Help, db_path: "", extra: .None, json, ndjson, limit, sample: 3, max_cell: 0 }
+    }
+    let .Some(cmd) = cmd_opt else {
+        fail bcore.FlagError { msg: "missing subcommand (expected info, tables, schema, snap, diff, or query; use --help)" }
+    }
+    if sample_opt.is_some() && !(cmd is .Snap) {
+        fail bcore.FlagError { msg: "--sample is only valid for 'snap'" }
+    }
+    if max_cell_opt.is_some() && !(cmd is .Snap | .Query) {
+        fail bcore.FlagError { msg: "--max-cell is only valid for 'snap' or 'query'" }
+    }
+    if (limit.is_some() || ndjson_set) && !(cmd is .Query) {
+        fail bcore.FlagError { msg: "--limit/--max-rows/--ndjson are only valid for 'query'" }
+    }
+    if json_set && ndjson_set {
+        fail bcore.FlagError { msg: "--json and --ndjson are mutually exclusive" }
+    }
+    if sample_opt is .Some(sv) && sv > 9_223_372_036_854_775_807u64 {
+        fail bcore.FlagError { msg: "--sample must be <= 9223372036854775807" }
+    }
+    if positionals.is_empty() {
+        fail bcore.FlagError { msg: "missing <DB> file path" }
+    }
+
+    let sample = sample_opt ?? 3u64
+    let max_cell = match max_cell_opt {
+        .Some(v) => v,
+        .None => if cmd is .Snap { 120u64 } else { 0u64 },
+    }
+
+    match cmd {
+        .Info | .Tables | .Snap => {
+            if positionals.len() > 1 { fail bcore.FlagError { msg: "unexpected extra argument '${positionals[1]}'" } }
+            CliArgs { cmd, db_path: positionals[0].clone(), extra: .None, json, ndjson, limit, sample, max_cell }
+        },
+        .Schema => {
+            if positionals.len() > 2 { fail bcore.FlagError { msg: "unexpected extra argument '${positionals[2]}'" } }
+            let extra: Option<str> = if positionals.len() == 2 { .Some(positionals[1].clone()) } else { .None }
+            CliArgs { cmd, db_path: positionals[0].clone(), extra, json, ndjson, limit, sample, max_cell }
+        },
+        .Diff => {
+            if positionals.len() < 2 { fail bcore.FlagError { msg: "diff requires <DB_A> and <DB_B>" } }
+            if positionals.len() > 2 { fail bcore.FlagError { msg: "unexpected extra argument '${positionals[2]}'" } }
+            CliArgs {
+                cmd,
+                db_path: positionals[0].clone(),
+                extra: .Some(positionals[1].clone()),
+                json,
+                ndjson,
+                limit,
+                sample,
+                max_cell,
+            }
+        },
+        .Query => {
+            if positionals.len() < 2 { fail bcore.FlagError { msg: "query requires <DB> and <SQL>" } }
+            if positionals.len() > 2 { fail bcore.FlagError { msg: "unexpected extra argument '${positionals[2]}'" } }
+            CliArgs {
+                cmd,
+                db_path: positionals[0].clone(),
+                extra: .Some(positionals[1].clone()),
+                json,
+                ndjson,
+                limit,
+                sample,
+                max_cell,
+            }
+        },
+        .Help => CliArgs { cmd: .Help, db_path: "", extra: .None, json, ndjson, limit, sample, max_cell },
+    }
+}
+
+/// Parses CLI arguments (`std.os.args()` omits program name).
+pub fn parse_args(args: Vec<str>) -> Result<CliArgs, str> {
+    try {
+        .Ok(parse_args_inner(args)?)
+    } catch {
+        e => .Err("bsql: ${e.msg}"),
+    }
+}
+
+priv fn execute_cmd(parsed: CliArgs) -> (u8, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
+    match parsed.cmd {
+        .Info => {
+            let info = collect_info(parsed.db_path)?
+            let b = if parsed.json { format_info_json(info) } else { format_info_text(info) }
+            (0u8, move b)
+        },
+        .Tables => {
+            let rep = collect_tables(parsed.db_path)?
+            let b = if parsed.json { format_tables_json(rep) } else { format_tables_text(rep) }
+            (0u8, move b)
+        },
+        .Schema => {
+            let rep = collect_schema(parsed.db_path, parsed.extra)?
+            let b = if parsed.json { format_schema_json(rep) } else { format_schema_text(rep) }
+            (0u8, move b)
+        },
+        .Snap => {
+            let rep = collect_snap(parsed.db_path, parsed.sample, parsed.max_cell)?
+            let b = if parsed.json { format_snap_json(rep) } else { format_snap_text(rep) }
+            (0u8, move b)
+        },
+        .Diff => {
+            let db_b = parsed.extra ?? ""
+            let rep = collect_diff(parsed.db_path, db_b)?
+            let rc: u8 = if rep.identical { 0u8 } else { 1u8 }
+            let b = if parsed.json { format_diff_json(rep) } else { format_diff_text(rep) }
+            (rc, move b)
+        },
+        .Query => {
+            let sql = parsed.extra ?? ""
+            let fmt: QueryFormat = if parsed.ndjson { .Ndjson } else if parsed.json { .Json } else { .Tsv }
+            let b = execute_query(parsed.db_path, sql, fmt, parsed.limit, parsed.max_cell)?
+            (0u8, move b)
+        },
+        .Help => (0u8, std.bytes.Bytes.new()),
+    }
+}
+
+/// Executes `bsql` with the provided arguments.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let parsed = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2u8
+        },
+    }
+    if parsed.cmd is .Help {
+        return bstdio.write_stdout("bsql", usage_text())
+    }
+    let is_diff = parsed.cmd is .Diff
+    let (rc, out) = try {
+        execute_cmd(parsed)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bsql: ${format_error(e)}")
+            return if is_diff { 2u8 } else { 1u8 }
+        },
+    }
+    let wrc = bstdio.write_stdout_bytes("bsql", out.view_of())
+    if wrc != 0u8 {
+        // `diff` reserves exit 1 for detected differences; any output failure is an error (2).
+        if is_diff { 2u8 } else { wrc }
+    } else {
+        rc
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        run(std.os.args())
+    }
+}

@@ -1,0 +1,211 @@
+/// Single-pass streaming compact/pretty JSON writer over `std.bytes.Bytes` and `std.json.push_str`.
+namespace bjson
+
+priv const INDENT_SPACES: str = "                                                                "
+
+/// Appends `level * 2` ASCII spaces to `out` in 64-byte chunks.
+@inline(always)
+pub fn push_json_indent(mut out: std.bytes.Bytes, level: u64) {
+    let rem = level * 2
+    while rem > 0 {
+        let step = if rem > 64 { 64 } else { rem }
+        out.push_str_range(INDENT_SPACES, 0, step)
+        rem -= step
+    }
+}
+
+/// Single-pass streaming JSON writer supporting compact and 2-space pretty output with zero intermediate DOM.
+pub struct PrettyJson {
+    pub out: std.bytes.Bytes,
+    pub pretty: bool,
+    pub indent: u64,
+}
+
+/// Creates a new `PrettyJson` writer with default capacity.
+pub fn PrettyJson.new(pretty: bool) -> PrettyJson {
+    PrettyJson {
+        out: std.bytes.Bytes.new(),
+        pretty,
+        indent: 0,
+    }
+}
+
+/// Creates a new `PrettyJson` writer with pre-allocated byte capacity `cap`.
+pub fn PrettyJson.with_capacity(cap: u64, pretty: bool) -> PrettyJson {
+    PrettyJson {
+        out: std.bytes.Bytes.with_capacity(cap),
+        pretty,
+        indent: 0,
+    }
+}
+
+/// Wraps an existing `std.bytes.Bytes` buffer as a `PrettyJson` writer.
+pub fn PrettyJson.from_bytes(move out: std.bytes.Bytes, pretty: bool) -> PrettyJson {
+    PrettyJson {
+        out: move out,
+        pretty,
+        indent: 0,
+    }
+}
+
+/// Consumes the writer and returns the underlying `std.bytes.Bytes` buffer.
+pub fn PrettyJson.into_bytes(move w: PrettyJson) -> std.bytes.Bytes {
+    w.out
+}
+
+/// Consumes the writer and returns a UTF-8 `str` (lossy fallback only on invalid raw bytes).
+pub fn PrettyJson.into_str(move w: PrettyJson) -> str {
+    w.out.into_str_lossy()
+}
+
+/// Appends current indentation when `pretty` is enabled.
+@inline(always)
+pub fn PrettyJson.push_indent(mut w: PrettyJson) {
+    if w.pretty {
+        push_json_indent(mut w.out, w.indent)
+    }
+}
+
+/// Writes `{` (plus newline in pretty mode) and increments the indentation depth.
+@inline(always)
+pub fn PrettyJson.begin_object(mut w: PrettyJson) {
+    w.out.push_byte('{')
+    if w.pretty {
+        w.out.push_byte('\n')
+    }
+    w.indent += 1
+}
+
+/// Decrements the indentation depth and writes closing `}` (with preceding newline + indent in pretty mode).
+@inline(always)
+pub fn PrettyJson.end_object(mut w: PrettyJson) {
+    if w.indent > 0 {
+        w.indent -= 1
+    }
+    if w.pretty {
+        w.out.push_byte('\n')
+        push_json_indent(mut w.out, w.indent)
+    }
+    w.out.push_byte('}')
+}
+
+/// Writes an empty JSON object `{}`.
+@inline(always)
+pub fn PrettyJson.empty_object(mut w: PrettyJson) {
+    w.out.push_str("{}")
+}
+
+/// Writes `[` (plus newline in pretty mode) and increments the indentation depth.
+@inline(always)
+pub fn PrettyJson.begin_array(mut w: PrettyJson) {
+    w.out.push_byte('[')
+    if w.pretty {
+        w.out.push_byte('\n')
+    }
+    w.indent += 1
+}
+
+/// Decrements the indentation depth and writes closing `]` (with preceding newline + indent in pretty mode).
+@inline(always)
+pub fn PrettyJson.end_array(mut w: PrettyJson) {
+    if w.indent > 0 {
+        w.indent -= 1
+    }
+    if w.pretty {
+        w.out.push_byte('\n')
+        push_json_indent(mut w.out, w.indent)
+    }
+    w.out.push_byte(']')
+}
+
+/// Writes an empty JSON array `[]`.
+@inline(always)
+pub fn PrettyJson.empty_array(mut w: PrettyJson) {
+    w.out.push_str("[]")
+}
+
+/// Emits comma/newline/indentation separator before an array element or object field.
+@inline(always)
+pub fn PrettyJson.sep(mut w: PrettyJson, first: bool) {
+    if !first {
+        w.out.push_byte(',')
+        if w.pretty {
+            w.out.push_byte('\n')
+        }
+    }
+    if w.pretty {
+        push_json_indent(mut w.out, w.indent)
+    }
+}
+
+/// Emits separator, JSON-escaped object key `name`, and `:` (or `: ` in pretty mode).
+@inline(always)
+pub fn PrettyJson.key(mut w: PrettyJson, name: str, first: bool) {
+    w.sep(first)
+    std.json.push_str(mut w.out, name)
+    if w.pretty {
+        w.out.push_str(": ")
+    } else {
+        w.out.push_byte(':')
+    }
+}
+
+/// Emits separator, JSON-escaped byte-slice object key `name`, and `:` (or `: ` in pretty mode).
+@inline(always)
+pub fn PrettyJson.key_bytes(mut w: PrettyJson, name: [u8], first: bool) {
+    w.sep(first)
+    std.json.push_str_bytes(mut w.out, name)
+    if w.pretty {
+        w.out.push_str(": ")
+    } else {
+        w.out.push_byte(':')
+    }
+}
+
+/// Emits a JSON-escaped string value.
+@inline(always)
+pub fn PrettyJson.str_val(mut w: PrettyJson, s: str) {
+    std.json.push_str(mut w.out, s)
+}
+
+/// Emits a JSON-escaped string value directly from raw bytes.
+@inline(always)
+pub fn PrettyJson.str_bytes_val(mut w: PrettyJson, bytes: [u8]) {
+    std.json.push_str_bytes(mut w.out, bytes)
+}
+
+/// Emits a decimal unsigned integer value.
+@inline(always)
+pub fn PrettyJson.u64_val(mut w: PrettyJson, v: u64) {
+    w.out.push_u64(v)
+}
+
+/// Emits a decimal signed integer value.
+@inline(always)
+pub fn PrettyJson.i64_val(mut w: PrettyJson, v: i64) {
+    w.out.push_i64(v)
+}
+
+/// Emits a JSON boolean literal (`true` or `false`).
+@inline(always)
+pub fn PrettyJson.bool_val(mut w: PrettyJson, v: bool) {
+    w.out.push_str(if v { "true" } else { "false" })
+}
+
+/// Emits a JSON `null` literal.
+@inline(always)
+pub fn PrettyJson.null_val(mut w: PrettyJson) {
+    w.out.push_str("null")
+}
+
+/// Appends raw pre-formatted JSON text directly to the underlying buffer.
+@inline(always)
+pub fn PrettyJson.raw(mut w: PrettyJson, s: str) {
+    w.out.push_str(s)
+}
+
+/// Appends a single trailing newline (`'\n'`).
+@inline(always)
+pub fn PrettyJson.newline(mut w: PrettyJson) {
+    w.out.push_byte('\n')
+}

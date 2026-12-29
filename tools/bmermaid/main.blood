@@ -1,0 +1,295 @@
+/// Native Mermaid diagram to static SVG renderer, validator, and Markdown extractor CLI.
+namespace bmermaid
+
+priv const USAGE: str = """
+bmermaid - native Mermaid diagram to static SVG renderer and linter
+
+Usage:
+  bmermaid [render] [FILE|-] [-o OUT.svg] [--theme light|dark] [--bare] [--include-svg] [--json]
+  bmermaid check [FILE|-] [--theme light|dark] [--json]
+  bmermaid extract-md FILE.md --out-dir DIR [--theme light|dark] [--check-only] [--json]
+
+Subcommands:
+  render       Parse, lay out, and render Mermaid diagram to SVG 1.1 (default)
+  check        Validate Mermaid parsing and layout without writing SVG
+  extract-md   Extract and validate/render fenced ```mermaid blocks from Markdown
+
+Options:
+  -o, --out PATH       Output SVG path (for render) or directory (for extract-md)
+  --out-dir DIR        Output directory for extract-md (writes diagram-01.svg, ...)
+  --theme light|dark   Theme palette (default: light)
+  --bare               Emit bare <svg> fragment without background rect
+  --include-svg        Include raw svg string in render --json output
+  --check-only         Validate extracted Markdown blocks without writing SVG files
+  --json               Emit machine-readable JSON output
+  -h, --help           Show this help message
+"""
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Render,
+    Check,
+    ExtractMd,
+}
+
+priv struct SubcmdOpts {
+    priv help: bool,
+    priv input_path: Option<str>,
+    priv out_path: Option<str>,
+    priv theme: Theme,
+    priv bare: bool,
+    priv include_svg: bool,
+    priv check_only: bool,
+    priv json_mode: bool,
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    bstdio.write_stdout("bmermaid", text) == 0u8
+}
+
+priv fn emit_error(json_mode: bool, message: str, line: Option<u32>, col: Option<u32>) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        let _ = write_stdout(error_json(message, line, col))
+    } else {
+        std.sys.Stdio.eprintln("error: ${message}")
+    }
+    1
+}
+
+priv fn emit_usage_error(json_mode: bool, message: str) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        let _ = write_stdout(error_json(message, .None, .None))
+    } else {
+        std.sys.Stdio.eprintln("error: ${message}")
+        std.sys.Stdio.eprintln("run 'bmermaid --help' for usage")
+    }
+    2
+}
+
+priv fn parse_subcmd_opts(mode: Mode, args: Vec<str>, start: u64) -> SubcmdOpts fails { bcore.UsageError } {
+    let cur = bcore.ArgCursor.from_index(args, start)
+    let input_path: Option<str> = .None
+    let out_path: Option<str> = .None
+    let theme: Theme = .Light
+    let bare = false
+    let include_svg = false
+    let check_only = false
+    let json_mode = false
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    return SubcmdOpts {
+                        help: true,
+                        input_path: .None,
+                        out_path: .None,
+                        theme: .Light,
+                        bare: false,
+                        include_svg: false,
+                        check_only: false,
+                        json_mode: false,
+                    }
+                } else if name == "--json" {
+                    json_mode = bcore.parse_bool_flag("--json", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if name == "--theme" || name == "-t" {
+                    let val = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    let .Some(parsed) = Theme.from_str(val) else {
+                        fail bcore.UsageError { msg: "invalid theme '${val}' (expected light or dark)" }
+                    }
+                    theme = parsed
+                } else if (mode is .Render) && name == "--bare" {
+                    bare = bcore.parse_bool_flag("--bare", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if (mode is .Render) && name == "--include-svg" {
+                    include_svg = bcore.parse_bool_flag("--include-svg", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if (mode is .Render) && (name == "-o" || name == "--out" || name == "--output") {
+                    let val = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    out_path = .Some(val)
+                } else if (mode is .ExtractMd) && name == "--check-only" {
+                    check_only = bcore.parse_bool_flag("--check-only", move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                } else if (mode is .ExtractMd) && (name == "--out-dir" || name == "-o" || name == "--out") {
+                    let val = cur.take_value(name, move inline) catch { e => fail bcore.UsageError { msg: e.msg } }
+                    out_path = .Some(val)
+                } else {
+                    fail bcore.UsageError { msg: "unknown option '${name}'" }
+                }
+            },
+            .Pos { value, after_dd: _ } => {
+                if input_path is .None {
+                    input_path = .Some(move value)
+                } else {
+                    fail bcore.UsageError { msg: "unexpected extra argument '${value}'" }
+                }
+            },
+        }
+    }
+
+    SubcmdOpts {
+        help: false,
+        input_path: move input_path,
+        out_path: move out_path,
+        theme,
+        bare,
+        include_svg,
+        check_only,
+        json_mode,
+    }
+}
+
+priv fn read_input_text(path: Option<str>, max_bytes: u64) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Stdio } {
+    let label = match path {
+        .None => "<stdin>",
+        .Some(p) => if p == "-" { "<stdin>" } else { p.clone() },
+    }
+    let rmap = try {
+        binput.open_input_map(path, max_bytes)?
+    } catch {
+        bcore.TtyInputError {} => {
+            return .Err("no input file provided and stdin is a terminal (pass FILE, '-', or pipe stdin)")
+        },
+        e => return .Err(bcore.format_io_error(e)),
+    }
+    defer bcore.close_read_map_quiet(move rmap)
+    match try std.text.from_utf8_slice(rmap.view_of()) {
+        .Ok(text) => .Ok((move label, move text)),
+        .Err(_) => .Err("invalid UTF-8 in ${label}"),
+    }
+}
+
+priv fn execute_mode(mode: Mode, opts: SubcmdOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    match mode {
+        .Render => {
+            let read_cap = mermaid.MAX_INPUT_BYTES_CEILING + 1
+            let (label, src) = match read_input_text(opts.input_path, read_cap) {
+                .Ok(pair) => move pair,
+                .Err(msg) => return emit_error(opts.json_mode, msg, .None, .None),
+            }
+            let res = match try render_source(src, opts.theme, opts.bare) {
+                .Ok(r) => move r,
+                .Err(err) => {
+                    let msg = "${label}:${err.line()}:${err.col()}: ${format_mermaid_error(err)}"
+                    return emit_error(opts.json_mode, msg, .Some(err.line()), .Some(err.col()))
+                },
+            }
+            match opts.out_path {
+                .Some(dest) => {
+                    match try std.sys.Fs.write_atomic(dest, res.svg) {
+                        .Ok(()) => {},
+                        .Err(err) => return emit_error(opts.json_mode, bcore.format_io_error(err), .None, .None),
+                    }
+                    if opts.json_mode {
+                        return if write_stdout(render_json(res, .Some(dest.clone()), opts.theme, opts.include_svg)) { 0 } else { 1 }
+                    }
+                    let line = "ok: ${res.kind} ${format_dim(res.width)}x${format_dim(res.height)} (${res.svg_bytes} bytes) -> ${dest}\n"
+                    if write_stdout(line) { 0 } else { 1 }
+                },
+                .None => {
+                    if opts.json_mode {
+                        return if write_stdout(render_json(res, .None, opts.theme, opts.include_svg)) { 0 } else { 1 }
+                    }
+                    if write_stdout(res.svg) { 0 } else { 1 }
+                },
+            }
+        },
+        .Check => {
+            let read_cap = mermaid.MAX_INPUT_BYTES_CEILING + 1
+            let (label, src) = match read_input_text(opts.input_path, read_cap) {
+                .Ok(pair) => move pair,
+                .Err(msg) => return emit_error(opts.json_mode, msg, .None, .None),
+            }
+            let res = match try check_source(src, opts.theme) {
+                .Ok(r) => move r,
+                .Err(err) => {
+                    let msg = "${label}:${err.line()}:${err.col()}: ${format_mermaid_error(err)}"
+                    return emit_error(opts.json_mode, msg, .Some(err.line()), .Some(err.col()))
+                },
+            }
+            if opts.json_mode {
+                return if write_stdout(check_json(label, res)) { 0 } else { 1 }
+            }
+            let line = "ok: ${label} (${res.kind}, ${format_dim(res.width)}x${format_dim(res.height)}, ${res.nodes} nodes, ${res.edges} edges)\n"
+            if write_stdout(line) { 0 } else { 1 }
+        },
+        .ExtractMd => {
+            let .Some(md_path) = opts.input_path else {
+                return emit_usage_error(opts.json_mode, "extract-md requires a Markdown input file (or '-')")
+            }
+            if !opts.check_only && opts.out_path is .None {
+                return emit_usage_error(opts.json_mode, "extract-md requires --out-dir DIR unless --check-only is set")
+            }
+            let (label, md_text) = match read_input_text(.Some(md_path.clone()), 16_777_216) {
+                .Ok(pair) => move pair,
+                .Err(msg) => return emit_error(opts.json_mode, msg, .None, .None),
+            }
+            let report = match try process_markdown(label, md_text, opts.out_path, opts.theme, opts.check_only) {
+                .Ok(rep) => move rep,
+                .Err(err) => return emit_error(opts.json_mode, bcore.format_io_error(err), .None, .None),
+            }
+            if opts.json_mode {
+                if !write_stdout(extract_json(report)) { return 1 }
+                return if report.failed == 0 { 0 } else { 1 }
+            }
+            let out = std.bytes.Bytes.new()
+            for j in 0..report.diagrams.len() {
+                let d: view BlockOutcome = report.diagrams[j]
+                let tag = if d.index < 10 { "diagram-0${d.index}" } else { "diagram-${d.index}" }
+                if d.ok {
+                    if d.output is .Some(p) {
+                        out.push_str("${tag}: ok ${d.kind} ${format_dim(d.width)}x${format_dim(d.height)} (${d.svg_bytes} bytes) -> ${p}\n")
+                    } else {
+                        out.push_str("${tag}: ok ${d.kind} ${format_dim(d.width)}x${format_dim(d.height)} (line ${d.line})\n")
+                    }
+                } else {
+                    let msg = d.error ?? "unknown error"
+                    out.push_str("${tag}: error line ${d.line} (${d.error_line}:${d.error_col}): ${msg}\n")
+                }
+            }
+            out.push_str("summary: ${report.file} total=${report.total} ok=${report.ok} failed=${report.failed}\n")
+            let summary_text = match try out.to_str() {
+                .Ok(s) => move s,
+                .Err(_) => return 1,
+            }
+            if !write_stdout(summary_text) { return 1 }
+            if report.failed == 0 { 0 } else { 1 }
+        },
+    }
+}
+
+/// Runs the bmermaid CLI given `args` (first element is the first argument, not argv[0]).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let mode: Mode = .Render
+    let start: u64 = 0
+    if !args.is_empty() {
+        let first = args[0]
+        if first == "-h" || first == "--help" || first == "help" {
+            return if write_stdout(USAGE) { 0 } else { 1 }
+        }
+        if first == "render" {
+            mode = .Render
+            start = 1
+        } else if first == "check" {
+            mode = .Check
+            start = 1
+        } else if first == "extract-md" {
+            mode = .ExtractMd
+            start = 1
+        }
+    }
+    let json_hint = bcore.prescan_json(args.view_of(), start)
+    let opts = try {
+        parse_subcmd_opts(mode, args, start)?
+    } catch {
+        bcore.UsageError { msg } => return emit_usage_error(json_hint, msg),
+    }
+    if opts.help {
+        return if write_stdout(USAGE) { 0 } else { 1 }
+    }
+    execute_mode(mode, opts)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        run_cli(std.os.args())
+    }
+}

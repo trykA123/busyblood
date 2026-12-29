@@ -1,0 +1,246 @@
+/// Unit and CLI integration tests for bmermaid.
+namespace bmermaid
+
+test "renders flowchart in light and dark themes with distinct backgrounds" {
+    let src = "flowchart TD\n    A[Start] --> B{Valid?}\n    B -->|Yes| C[Done]\n    B -->|No| D[Retry]\n"
+    let light = render_source(src, .Light, false)?
+    let dark = render_source(src, .Dark, false)?
+
+    assert light.kind == "flowchart"
+    assert light.width > 0.0 && light.height > 0.0
+    assert light.nodes == 4
+    assert light.edges == 3
+    assert light.svg_bytes == light.svg.len()
+    assert light.svg.starts_with("<svg ")
+    assert light.svg.contains("#ffffff")
+    assert light.svg.contains("Start")
+    assert light.svg.contains("</svg>")
+
+    assert dark.kind == "flowchart"
+    assert dark.svg.contains("#0d1117")
+    assert dark.svg != light.svg
+}
+
+test "renders sequenceDiagram and stateDiagram-v2" {
+    let seq_src = "sequenceDiagram\n    participant A as Client\n    participant B as Server\n    A->>B: GET /health\n    B-->>A: 200 OK\n"
+    let seq = render_source(seq_src, .Dark, false)?
+    assert seq.kind == "sequence"
+    assert seq.width > 0.0 && seq.height > 0.0
+    assert seq.svg.contains("Client")
+    assert seq.svg.contains("GET /health")
+
+    let st_src = "stateDiagram-v2\n    [*] --> Idle\n    Idle --> Running : start\n    Running --> [*]\n"
+    let st = render_source(st_src, .Light, false)?
+    assert st.kind == "state"
+    assert st.width > 0.0 && st.height > 0.0
+    assert st.svg.contains("Idle")
+    assert st.svg.contains("Running")
+
+    let chk = check_source(st_src, .Light)?
+    assert chk.kind == "state"
+    assert chk.width == st.width && chk.height == st.height
+}
+
+test "rejects empty, unsupported, and invalid Mermaid input" {
+    assert (try render_source("   \n\n", .Light, false)) is .Err(.Empty)
+    assert (try check_source("erDiagram\n    USER ||--o{ ORDER : places\n", .Light)) is .Err(.UnsupportedDiagram { .. })
+    assert (try check_source("flowchart TD\n    subgraph Broken\n    A --> B\n", .Light)) is .Err(.Syntax { .. })
+}
+
+test "extracts multiple mermaid blocks from Markdown and ignores non-mermaid and nested fences" {
+    let md = """
+# Architecture
+
+Intro text.
+
+```blood
+fn ignore_me() {}
+```
+
+```mermaid
+flowchart LR
+    A[Ingest] --> B[Store]
+```
+
+````markdown
+Example showing a nested block that must not be extracted:
+```mermaid
+flowchart TD
+    X --> Y
+```
+````
+
+~~~mermaid
+sequenceDiagram
+    Alice->>Bob: Ping
+    Bob-->>Alice: Pong
+~~~
+
+```MERMAID
+stateDiagram-v2
+    [*] --> Ready
+```
+"""
+    let blocks = extract_markdown_blocks(md)
+    assert blocks.len() == 3
+    assert blocks[0].index == 1
+    assert blocks[0].source.contains("flowchart LR")
+    assert blocks[1].index == 2
+    assert blocks[1].source.contains("sequenceDiagram")
+    assert blocks[2].index == 3
+    assert blocks[2].source.contains("stateDiagram-v2")
+    assert diagram_filename(1) == "diagram-01.svg"
+    assert diagram_filename(9) == "diagram-09.svg"
+    assert diagram_filename(10) == "diagram-10.svg"
+}
+
+test "CLI render, check, and extract-md work end-to-end with MemFs and Stdio.Capture" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let diag_src = "flowchart LR\n    A[One] --> B[Two]\n"
+        std.sys.write_text("/in.mmd", diag_src)?
+
+        // 1. render to file with --json
+        let rc1 = run_cli(["render", "/in.mmd", "-o", "/out.svg", "--theme", "dark", "--json"])
+        assert rc1 == 0
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        let doc1 = std.json.Cursor.new(out1)
+        assert doc1.field("ok")?.as_bool()?
+        assert doc1.field("kind")?.as_str()? == "flowchart"
+        assert doc1.field("output")?.as_str()? == "/out.svg"
+        assert doc1.field("svg_bytes")?.as_u64()? > 100
+        assert doc1.field("width")?.as_f64()? > 0.0
+        assert doc1.field("height")?.as_f64()? > 0.0
+        assert doc1.get_field("svg")? is .None
+        let saved_svg = std.sys.Fs.read_text("/out.svg")?
+        assert saved_svg.starts_with("<svg ")
+        assert saved_svg.contains("#0d1117")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. check via stdin with --json
+        std.sys.Stdio.Capture.feed_text("stateDiagram-v2\n    [*] --> Active\n")
+        let rc2 = run_cli(["check", "-", "--json"])
+        assert rc2 == 0
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        let doc2 = std.json.Cursor.new(out2)
+        assert doc2.field("ok")?.as_bool()?
+        assert doc2.field("kind")?.as_str()? == "state"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 3. extract-md with 2 valid + 1 invalid block
+        let md = "# Docs\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\n```mermaid\nsequenceDiagram\n  U->>S: Hi\n```\n\n```mermaid\nerDiagram\n  A ||--|| B : x\n```\n"
+        std.sys.write_text("/doc.md", md)?
+        let rc3 = run_cli(["extract-md", "/doc.md", "--out-dir", "/svgs", "--json"])
+        assert rc3 == 1
+        let out3 = std.sys.Stdio.Capture.stdout_text()?
+        let doc3 = std.json.Cursor.new(out3)
+        assert doc3.field("file")?.as_str()? == "/doc.md"
+        assert doc3.field("total")?.as_u64()? == 3
+        assert doc3.field("ok")?.as_u64()? == 2
+        assert doc3.field("failed")?.as_u64()? == 1
+        assert std.sys.Fs.exists("/svgs/diagram-01.svg")?
+        assert std.sys.Fs.exists("/svgs/diagram-02.svg")?
+        assert !std.sys.Fs.exists("/svgs/diagram-03.svg")?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 4. extract-md --check-only on valid markdown exits 0 without writing files
+        let valid_md = "```mermaid\nflowchart TD\n  A --> B\n```\n"
+        std.sys.write_text("/ok.md", valid_md)?
+        let rc4 = run_cli(["extract-md", "/ok.md", "--check-only", "--json"])
+        assert rc4 == 0
+        let out4 = std.sys.Stdio.Capture.stdout_text()?
+        let doc4 = std.json.Cursor.new(out4)
+        assert doc4.field("total")?.as_u64()? == 1
+        assert doc4.field("ok")?.as_u64()? == 1
+        assert doc4.field("failed")?.as_u64()? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 5. --help exits 0
+        let rc5 = run_cli(["--help"])
+        assert rc5 == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("extract-md")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 6. implicit render to stdout (without "render" subcommand)
+        let rc6 = run_cli(["/in.mmd", "--bare"])
+        assert rc6 == 0
+        let raw_svg = std.sys.Stdio.Capture.stdout_text()?
+        assert raw_svg.starts_with("<svg ")
+        assert !raw_svg.contains("role=\"img\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 7. invalid input with --json returns structured error and exit code 1
+        std.sys.write_text("/bad.mmd", "erDiagram\n  A ||--|| B : x\n")?
+        let rc7 = run_cli(["check", "/bad.mmd", "--json"])
+        assert rc7 == 1
+        let err_doc = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !err_doc.field("ok")?.as_bool()?
+        assert err_doc.field("line")?.as_u64()? == 1
+        assert err_doc.field("error")?.as_str()?.contains("unsupported")
+    }
+}
+
+test "renders pie and class diagrams, handles unclosed EOF fence, CRLF, 0-block Markdown, 60-node scale, round2 clamp, --, TTY and broken pipe" {
+    // 1. pie and class diagrams
+    let pie_src = "pie title Drinks\n    \"Coffee\" : 60\n    \"Tea\" : 40\n"
+    let pie = render_source(pie_src, .Light, false)?
+    assert pie.kind == "pie" && pie.svg.contains("<svg ") && pie.svg.contains("Coffee")
+
+    let cls_src = "classDiagram\n    class Animal {\n        +String name\n    }\n    class Dog\n    Animal <|-- Dog\n"
+    let cls = render_source(cls_src, .Dark, false)?
+    assert cls.kind == "class" && cls.svg.contains("<svg ") && cls.svg.contains("Animal")
+
+    // 2. Unclosed EOF fence & CRLF line endings
+    let crlf_unclosed = "# Title\r\n\r\n```mermaid\r\nflowchart LR\r\n  A --> B\r\n```\r\n\r\n```mermaid\r\nflowchart TD\r\n  C --> D"
+    let blocks = extract_markdown_blocks(crlf_unclosed)
+    assert blocks.len() == 2
+    assert blocks[0].line == 3 && blocks[0].source == "flowchart LR\n  A --> B"
+    assert blocks[1].line == 8 && blocks[1].source == "flowchart TD\n  C --> D"
+
+    // 3. 0-block Markdown
+    let zero_blocks = extract_markdown_blocks("# No diagrams here\n\nJust plain text.\n")
+    assert zero_blocks.is_empty()
+
+    // 4. 60-node scale flowchart
+    let scale_b = std.bytes.Bytes.new()
+    scale_b.push_str("flowchart TD\n")
+    for k in 0..59 {
+        scale_b.push_str("  N${k}[Node ${k}] --> N${k + 1}[Node ${k + 1}]\n")
+    }
+    let scale_src = scale_b.to_str()?
+    let scale_res = render_source(scale_src, .Light, false)?
+    assert scale_res.kind == "flowchart" && scale_res.nodes == 60 && scale_res.edges == 59
+
+    // 5. round2 clamp on huge/negative/NaN f32 (must not trap!)
+    assert round2(-5.0f32) == 0.0
+    assert round2(0.0f32) == 0.0
+    assert round2(1.0e30f32) > 0.0
+
+    // 6. -- end-of-flags, TTY refusal, and broken pipe
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("-dash.mmd", "flowchart LR\n  A --> B\n")?
+        assert run_cli(["check", "--json", "--", "-dash.mmd"]) == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("/empty.md", "# Plain\n")?
+        assert run_cli(["extract-md", "/empty.md", "--check-only", "--json"]) == 0
+        let zdoc = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert zdoc.field("total")?.as_u64()? == 0 && zdoc.field("failed")?.as_u64()? == 0
+    }
+
+    provide { std.sys.MemFs, btest.TtyStdio, std.tasks.Tasks.Deterministic } {
+        assert run_cli([]) == 1
+        assert run_cli(["check"]) == 1
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("/ok.mmd", "flowchart LR\n  A --> B\n")?
+        assert run_cli(["render", "/ok.mmd"]) == 0
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("/ok.mmd", "flowchart LR\n  A --> B\n")?
+        assert run_cli(["check", "--json=false", "/ok.mmd"]) == 0
+        assert !std.sys.Stdio.Capture.stdout_text()?.starts_with("{")
+        assert run_cli(["check", "--json=xyz", "/ok.mmd"]) == 2
+        assert run_cli(["check", "--", "--help"]) == 1
+    }
+}

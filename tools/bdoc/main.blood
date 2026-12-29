@@ -1,0 +1,368 @@
+/// CLI entry point for `bdoc`: surgical GFM Markdown slicer, table extractor, and offline auditor.
+namespace bdoc
+
+priv const MAX_INPUT_BYTES: u64 = 134_217_728
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Toc,
+    Slice,
+    Tables,
+    Check,
+    Help,
+}
+
+priv struct CliConfig {
+    priv mode: Mode,
+    priv files: Vec<str>,
+    priv as_json: bool,
+    priv max_level: Option<u64>,
+    priv section: Option<str>,
+    priv no_children: bool,
+    priv table_index: Option<u64>,
+    priv root_dir: Option<str>,
+}
+
+priv struct ReadError {
+    priv msg: str,
+}
+
+@cold
+priv fn help_text() -> str {
+    "bdoc - surgical GFM Markdown TOC, slicer, table extractor, and offline auditor\n\nUSAGE:\n  bdoc toc [FILE|-] [--max-level N] [--json]\n  bdoc slice [FILE|-] --section <HEADING_OR_SLUG> [--no-children] [--json]\n  bdoc tables [FILE|-] [--section <HEADING_OR_SLUG>] [--index N] [--json]\n  bdoc check <FILE...> [--root DIR] [--json]\n\nOPTIONS:\n  --json[=true|false]          Emit structured JSON output\n  --max-level N                Maximum heading level 1..6 (toc)\n  --section <HEADING_OR_SLUG>  Target heading title or slug (slice, tables)\n  --no-children[=true|false]   Exclude child subsections (slice)\n  --index N                    Select 0-based table index (tables)\n  --root DIR                   Root directory for /abs links (check)\n  --                           Terminate option parsing\n  -h, --help                   Show this help message\n"
+}
+
+@inline(never)
+priv fn parse_args(args: Vec<str>) -> CliConfig fails { bcore.FlagError } {
+    if args.is_empty() {
+        fail bcore.FlagError { msg: "missing subcommand (expected toc, slice, tables, or check)" }
+    }
+    let cur = bcore.ArgCursor.new(args)
+    let mode_set = false
+    let mode: Mode = .Toc
+    let files: Vec<str> = []
+    let as_json = false
+    let max_level: Option<u64> = .None
+    let section: Option<str> = .None
+    let no_children = false
+    let table_index: Option<u64> = .None
+    let root_dir: Option<str> = .None
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline)?
+                    return CliConfig {
+                        mode: .Help, files: [], as_json: false,
+                        max_level: .None, section: .None, no_children: false,
+                        table_index: .None, root_dir: .None,
+                    }
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline)?
+                } else if name == "--no-children" {
+                    no_children = bcore.parse_bool_flag("--no-children", move inline)?
+                } else if name == "--max-level" {
+                    let v = cur.take_u64("--max-level", move inline)?
+                    if v < 1 || v > 6 {
+                        fail bcore.FlagError { msg: "--max-level must be between 1 and 6" }
+                    }
+                    max_level = .Some(v)
+                } else if name == "--section" {
+                    let raw = cur.take_value("--section", move inline)?
+                    if raw.trim().is_empty() {
+                        fail bcore.FlagError { msg: "--section cannot be empty" }
+                    }
+                    section = .Some(move raw)
+                } else if name == "--index" {
+                    table_index = .Some(cur.take_u64("--index", move inline)?)
+                } else if name == "--root" {
+                    root_dir = .Some(cur.take_value("--root", move inline)?)
+                } else {
+                    fail bcore.FlagError { msg: cat2("unknown option: ", name) }
+                }
+            },
+            .Pos { value, after_dd } => {
+                if !mode_set {
+                    if !after_dd && value == "help" {
+                        return CliConfig {
+                            mode: .Help, files: [], as_json: false,
+                            max_level: .None, section: .None, no_children: false,
+                            table_index: .None, root_dir: .None,
+                        }
+                    }
+                    if value == "toc" { mode = .Toc; mode_set = true; continue }
+                    if value == "slice" { mode = .Slice; mode_set = true; continue }
+                    if value == "tables" { mode = .Tables; mode_set = true; continue }
+                    if value == "check" { mode = .Check; mode_set = true; continue }
+                    fail bcore.FlagError { msg: cat2("unknown subcommand: ", value) }
+                }
+                files.push(move value)
+            },
+        }
+    }
+
+    if !mode_set {
+        fail bcore.FlagError { msg: "missing subcommand (expected toc, slice, tables, or check)" }
+    }
+
+    match mode {
+        .Toc => {
+            if files.len() > 1 { fail bcore.FlagError { msg: "bdoc toc accepts at most one [FILE|-]" } }
+            if section is .Some(_) || no_children || table_index is .Some(_) || root_dir is .Some(_) {
+                fail bcore.FlagError { msg: "option not supported by bdoc toc" }
+            }
+        },
+        .Slice => {
+            if files.len() > 1 { fail bcore.FlagError { msg: "bdoc slice accepts at most one [FILE|-]" } }
+            if section is .None { fail bcore.FlagError { msg: "bdoc slice requires --section <HEADING_OR_SLUG>" } }
+            if max_level is .Some(_) || table_index is .Some(_) || root_dir is .Some(_) {
+                fail bcore.FlagError { msg: "option not supported by bdoc slice" }
+            }
+        },
+        .Tables => {
+            if files.len() > 1 { fail bcore.FlagError { msg: "bdoc tables accepts at most one [FILE|-]" } }
+            if max_level is .Some(_) || no_children || root_dir is .Some(_) {
+                fail bcore.FlagError { msg: "option not supported by bdoc tables" }
+            }
+        },
+        .Check => {
+            if files.is_empty() { fail bcore.FlagError { msg: "bdoc check requires at least one <FILE>" } }
+            if max_level is .Some(_) || section is .Some(_) || no_children || table_index is .Some(_) {
+                fail bcore.FlagError { msg: "option not supported by bdoc check" }
+            }
+        },
+        .Help => (),
+    }
+
+    CliConfig {
+        mode,
+        files: move files,
+        as_json,
+        max_level,
+        section: move section,
+        no_children,
+        table_index,
+        root_dir: move root_dir,
+    }
+}
+
+@inline(never)
+priv fn eprint_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(cat2("bdoc: ", msg))
+}
+
+@inline(never)
+priv fn write_stdout_bytes(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    if bstdio.write_stdout_bytes("bdoc", bytes) != 0u8 { 2u8 } else { 0u8 }
+}
+
+@inline(never)
+priv fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { ReadError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => fail ReadError { msg: bcore.format_io_error_with_path(e, path) },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => fail ReadError { msg: bcore.format_io_error_with_path(e, path) },
+    }
+    if st.kind == .Dir {
+        fail ReadError { msg: cat2(path, ": is a directory") }
+    }
+    if st.len > MAX_INPUT_BYTES {
+        fail ReadError { msg: cat2(path, ": file exceeds 128 MiB limit") }
+    }
+    let out = bfile.read_fd_bounded(fd, path, MAX_INPUT_BYTES) catch {
+        bcore.StreamLimitError { .. } => fail ReadError { msg: cat2(path, ": file exceeds 128 MiB limit") },
+        e => fail ReadError { msg: bcore.format_io_error_with_path(e, path) },
+    }
+    std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => fail ReadError { msg: cat2(path, ": file is not valid UTF-8") },
+    }
+}
+
+@inline(never)
+priv fn read_stdin_text(reject_tty: bool) -> (str, str) needs { std.sys.Stdio } fails { ReadError } {
+    let raw = bstdio.read_stdin_bounded(MAX_INPUT_BYTES, reject_tty) catch {
+        bcore.TtyInputError {} => {
+            fail ReadError { msg: "no input file and stdin is a TTY (pass a file, '-', or pipe stdin)" }
+        },
+        e => fail ReadError { msg: bcore.format_io_error_with_path(e, "stdin") },
+    }
+    let text = std.text.from_utf8_slice(raw.view_of()) catch {
+        std.Malformed { .. } => fail ReadError { msg: "stdin: input is not valid UTF-8" },
+    }
+    ("<stdin>", move text)
+}
+
+@cold
+priv fn read_input_doc(file_opt: Option<str>) -> (str, str) needs { std.sys.Fs, std.sys.Stdio } fails { ReadError } {
+    match file_opt {
+        .None => read_stdin_text(true)?,
+        .Some(path) => {
+            if path == "-" {
+                read_stdin_text(false)?
+            } else {
+                let text = read_file_text(path)?
+                (path.clone(), move text)
+            }
+        },
+    }
+}
+
+@inline(never)
+priv fn run_toc(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let fopt: Option<str> = if cfg.files.len() == 1 { .Some(cfg.files[0].clone()) } else { .None }
+    let (source, text) = read_input_doc(fopt) catch {
+        ReadError { msg } => { eprint_err(msg); return 2u8 },
+    }
+    let doc = parse_markdown(text, ParseOptions {})
+    let max_lvl = cfg.max_level ?? 6u64
+    let out = if cfg.as_json {
+        format_toc_json(source, doc.headings.view_of(), max_lvl)
+    } else {
+        format_toc_text(doc.headings.view_of(), max_lvl)
+    }
+    write_stdout_bytes(out.view_of())
+}
+
+@inline(never)
+priv fn run_slice(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let fopt: Option<str> = if cfg.files.len() == 1 { .Some(cfg.files[0].clone()) } else { .None }
+    let (source, text) = read_input_doc(fopt) catch {
+        ReadError { msg } => { eprint_err(msg); return 2u8 },
+    }
+    let doc = parse_markdown(text, ParseOptions {})
+    let query = cfg.section ?? ""
+    match find_section(doc.headings.view_of(), query) {
+        .NotFound => {
+            eprint_err(cat2("section not found: ", query))
+            1u8
+        },
+        .Ambiguous { .. } => {
+            eprint_err(cat2("ambiguous section query (use exact slug): ", query))
+            1u8
+        },
+        .Found { index } => {
+            let h = doc.headings[index]
+            let end_b = if cfg.no_children { h.own_end_byte } else { h.end_byte }
+            let end_l = if cfg.no_children { h.own_end_line } else { h.end_line }
+            let raw: [u8] = text
+            let slice = raw[h.start_byte..end_b]
+            if cfg.as_json {
+                let out = format_slice_json(source, h, end_l, end_b, cfg.no_children, slice)
+                write_stdout_bytes(out.view_of())
+            } else {
+                write_stdout_bytes(slice)
+            }
+        },
+    }
+}
+
+@inline(never)
+priv fn run_tables(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let fopt: Option<str> = if cfg.files.len() == 1 { .Some(cfg.files[0].clone()) } else { .None }
+    let (source, text) = read_input_doc(fopt) catch {
+        ReadError { msg } => { eprint_err(msg); return 2u8 },
+    }
+    let doc = parse_markdown(text, ParseOptions { collect_tables: true, collect_links: false })
+    let matched: Vec<u64> = []
+    if cfg.section is .Some(query) {
+        match find_section(doc.headings.view_of(), query) {
+            .NotFound => {
+                eprint_err(cat2("section not found: ", query))
+                return 1u8
+            },
+            .Ambiguous { .. } => {
+                eprint_err(cat2("ambiguous section query (use exact slug): ", query))
+                return 1u8
+            },
+            .Found { index } => {
+                let sec = doc.headings[index]
+                for ti in 0..doc.tables.len() {
+                    let tb = doc.tables[ti]
+                    if tb.start_byte >= sec.start_byte && tb.start_byte < sec.end_byte {
+                        matched.push(ti)
+                    }
+                }
+            },
+        }
+    } else {
+        for ti in 0..doc.tables.len() {
+            matched.push(ti)
+        }
+    }
+
+    let selected: Vec<u64> = []
+    if cfg.table_index is .Some(idx) {
+        if idx >= matched.len() {
+            eprint_err("table index out of range")
+            return 1u8
+        }
+        selected.push(matched[idx])
+    } else {
+        selected = move matched
+    }
+
+    let out = if cfg.as_json {
+        format_tables_json(source, doc.tables.view_of(), selected.view_of())
+    } else {
+        format_tables_text(doc.tables.view_of(), selected.view_of())
+    }
+    write_stdout_bytes(out.view_of())
+}
+
+@inline(never)
+priv fn run_check(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let results: Vec<FileCheckResult> = []
+    let line_cache: Vec<LineCacheEntry> = []
+    let all_ok = true
+    for i in 0..cfg.files.len() {
+        let p = cfg.files[i]
+        let text = read_file_text(p) catch {
+            ReadError { msg } => { eprint_err(msg); return 2u8 },
+        }
+        let res = check_markdown_file(p, text, cfg.root_dir, mut line_cache)
+        if !res.ok {
+            all_ok = false
+        }
+        results.push(move res)
+    }
+    let out = if cfg.as_json {
+        format_check_json(results.view_of())
+    } else {
+        format_check_text(results.view_of())
+    }
+    let wrc = write_stdout_bytes(out.view_of())
+    if wrc != 0u8 {
+        return wrc
+    }
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+/// Runs the `bdoc` CLI with explicit arguments (testable under virtual `Fs`/`Stdio` layers).
+@inline(never)
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = try {
+        parse_args(args)?
+    } catch {
+        e => return bstdio.fail_usage("bdoc", e.msg),
+    }
+
+    match cfg.mode {
+        .Help => {
+            let b: [u8] = help_text()
+            write_stdout_bytes(b)
+        },
+        .Toc => run_toc(cfg),
+        .Slice => run_slice(cfg),
+        .Tables => run_tables(cfg),
+        .Check => run_check(cfg),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        run_cli(std.os.args())
+    }
+}

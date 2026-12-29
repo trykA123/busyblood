@@ -1,0 +1,774 @@
+/// Unit, adversarial security, and end-to-end MemFs/Stdio tests for `barc`.
+namespace barc
+
+priv fn make_raw_tar_block(
+    name: [u8],
+    size: u64,
+    typeflag: u8,
+    linkname: [u8],
+    magic: [u8],
+) -> Vec<u8> {
+    let b = Vec.filled<u8>(512, 0u8)
+    for i in 0..name.len {
+        if i < 100 { b[i] = name[i] }
+    }
+    let mode_s = "0000644"
+    for i in 0..mode_s.len() { b[100 + i] = mode_s.byte(i) }
+    let zero7 = "0000000"
+    for i in 0..zero7.len() { b[108 + i] = zero7.byte(i); b[116 + i] = zero7.byte(i) }
+    let v = size
+    for i in 0..11 {
+        let shift = (10 - i) * 3
+        b[124 + i] = 48u8 + ((v >> shift) & 7u64).to_u8()
+    }
+    let mtime_s = "14524274200"
+    for i in 0..mtime_s.len() { b[136 + i] = mtime_s.byte(i) }
+    for i in 148..156 { b[i] = ' ' }
+    b[156] = typeflag
+    for i in 0..linkname.len {
+        if i < 100 { b[157 + i] = linkname[i] }
+    }
+    for i in 0..magic.len {
+        if i < 8 { b[257 + i] = magic[i] }
+    }
+    let sum: u64 = 0
+    for i in 0..512 { sum += b[i].to_u64() }
+    for i in 0..6 {
+        let shift = (5 - i) * 3
+        b[148 + i] = 48u8 + ((sum >> shift) & 7u64).to_u8()
+    }
+    b[154] = 0u8
+    b[155] = ' '
+    b
+}
+
+priv fn append_tar_entry(mut out: Vec<u8>, name: [u8], typeflag: u8, linkname: [u8], body: [u8]) {
+    let hdr = make_raw_tar_block(name, body.len, typeflag, linkname, b"ustar\x0000")
+    out.push_bytes(hdr.view_of())
+    if body.len > 0 {
+        out.push_bytes(body)
+        let rem = body.len % 512
+        if rem != 0 {
+            let pad = Vec.filled<u8>(512 - rem, 0u8)
+            out.push_bytes(pad.view_of())
+        }
+    }
+}
+
+priv fn append_tar_eoa(mut out: Vec<u8>, blocks: u64) {
+    let z = Vec.filled<u8>(blocks * 512, 0u8)
+    out.push_bytes(z.view_of())
+}
+
+priv fn make_pax_record(key: str, val: [u8]) -> Vec<u8> {
+    let tail = std.bytes.Bytes.new()
+    tail.push_byte(' ')
+    tail.push_str(key)
+    tail.push_byte('=')
+    tail.push_bytes(val)
+    tail.push_byte('\n')
+    let len = tail.len() + 1
+    loop {
+        let digits = "$len".len()
+        if digits + tail.len() == len { break }
+        len = digits + tail.len()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u64(len)
+    out.push_bytes(tail.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a minimal raw ZIP with custom raw entry names, external attrs, method (0 or 8),
+/// optional duplicate entry, optional overlapping local offset, and optional trailing bytes.
+priv fn make_raw_zip(
+    name: [u8],
+    payload: [u8],
+    deflated: bool,
+    ext_attrs: u32,
+    duplicate_second: bool,
+    overlap_second: bool,
+    extra_tail: [u8],
+) -> Vec<u8> {
+    let method: u16 = if deflated { 8u16 } else { 0u16 }
+    let comp: Vec<u8> = if deflated {
+        std.compress.deflate.deflate(payload)
+    } else {
+        let v: Vec<u8> = []
+        v.push_bytes(payload)
+        v
+    }
+    let crc = std.hash.crc32(payload)
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = []
+    let local_copies: u64 = if duplicate_second && !overlap_second { 2 } else { 1 }
+    for _ in 0..local_copies {
+        offsets.push(out.len())
+        out.push_u32_le(0x0403_4b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0x0800u16)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(33u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(comp.len().to_u32())
+        out.push_u32_le(payload.len.to_u32())
+        out.push_u16_le(name.len.to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name)
+        out.push_bytes(comp.view_of())
+    }
+    let cd_copies: u64 = if duplicate_second || overlap_second { 2 } else { 1 }
+    let cd_start = out.len()
+    for i in 0..cd_copies {
+        let entry_name: [u8] = if overlap_second && i == 1 { b"alias.txt" } else { name }
+        let entry_off = if overlap_second { offsets[0] } else { offsets[i] }
+        out.push_u32_le(0x0201_4b50u32)
+        out.push_u16_le((3u16 << 8u16) | 20u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0x0800u16)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(33u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(comp.len().to_u32())
+        out.push_u32_le(payload.len.to_u32())
+        out.push_u16_le(entry_name.len.to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(ext_attrs)
+        out.push_u32_le(entry_off.to_u32())
+        out.push_bytes(entry_name)
+    }
+    let cd_size = out.len() - cd_start
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(cd_copies.to_u16())
+    out.push_u16_le(cd_copies.to_u16())
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_start.to_u32())
+    out.push_u16_le(0u16)
+    if extra_tail.len > 0 {
+        out.push_bytes(extra_tail)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_sample_tar() -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    w.write_entry(tar.Header.dir("repo"), b"", mut out)?
+    w.write_entry(tar.Header.dir("repo/src"), b"", mut out)?
+    w.write_entry(tar.Header.file("repo/README.md", 12), b"hello world\n", mut out)?
+    w.write_entry(tar.Header.file("repo/src/main.blood", 200), Vec.filled<u8>(200, 'a').view_of(), mut out)?
+    w.write_entry(tar.Header.file("repo/Makefile", 50), Vec.filled<u8>(50, 'm').view_of(), mut out)?
+    w.write_entry(tar.Header.symlink("repo/src/doc", "../README.md"), b"", mut out)?
+    w.write_entry(tar.Header.hardlink("repo/README.hard", "repo/README.md"), b"", mut out)?
+    w.finish(mut out)?
+    out
+}
+
+priv fn build_sample_zip() -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    a.put("app/README.md", b"# Hello\n", .Deflated)?
+    a.put("app/code.rs", Vec.filled<u8>(400, 'x').view_of(), .Deflated)?
+    a.put("app/data.bin", b"0123456789", .Stored)?
+    zip.Archive.to_bytes(a)
+}
+
+priv fn parse_args_fails(args: Vec<str>) -> bool {
+    let res: Result<Command, Error> = try { .Ok(parse_args(args)?) } catch { e => .Err(e) }
+    res.is_err()
+}
+
+test "cli: -- option termination and boolean --json=true|false contract" {
+    let c1 = parse_args(["--", "--help"])?
+    assert(c1 is .Inspect { archive: .Some("--help"), .. })
+
+    let c2 = parse_args(["inspect", "--", "--help"])?
+    assert(c2 is .Inspect { archive: .Some("--help"), .. })
+
+    let c3 = parse_args(["audit", "--", "--help"])?
+    assert(c3 is .Audit { archive: .Some("--help"), .. })
+
+    let c4 = parse_args(["inspect", "a.tar", "--json=true", "--top=5", "--prefix", "src/"])?
+    assert(c4 is .Inspect { archive: .Some("a.tar"), top_n: 5, prefix: .Some("src/"), json: true })
+
+    let c5 = parse_args(["inspect", "a.tar", "--json=false"])?
+    assert(c5 is .Inspect { json: false, .. })
+
+    let c6 = parse_args(["--help"])?
+    assert(c6 is .Help)
+
+    assert(parse_args_fails(["inspect", "a.tar", "--json=yes"]))
+    assert(parse_args_fails(["inspect", "a.tar", "--bogus"]))
+    assert(parse_args_fails(["inspect", "a.tar", "--max-ratio", "10"]))
+    assert(parse_args_fails(["audit", "a.tar", "--top", "5"]))
+    assert(parse_args_fails(["audit", "a.tar", "--max-ratio", "0"]))
+    assert(parse_args_fails(["audit", "a.tar", "--max-total-mib", "-2"]))
+    assert(parse_args_fails([]))
+}
+
+test "path_audit: zip-slip, absolute, nul, drive prefix, and symlink escape rules" {
+    assert(has_parent_traversal(b"../evil.txt"))
+    assert(has_parent_traversal(b"a/b/../../../etc/passwd"))
+    assert(has_parent_traversal(b"a\\..\\b"))
+    assert(!has_parent_traversal(b"a/b/..hidden/file..txt"))
+
+    assert(is_absolute_path(b"/etc/passwd"))
+    assert(is_absolute_path(b"\\Windows\\System32"))
+    assert(is_absolute_path(b"C:evil.txt"))
+    assert(!is_absolute_path(b"src/main.blood"))
+
+    assert(bytes_have_nul(b"good\x00.txt"))
+    assert(!bytes_have_nul(b"good.txt"))
+
+    assert(check_symlink_escape(b"a/b/link", b"../sibling.txt") is .None)
+    assert(check_symlink_escape(b"a/b/link", b"../../root_ok.txt") is .None)
+    assert(check_symlink_escape(b"a/b/link", b"../../../escape.txt") is .Some(_))
+    assert(check_symlink_escape(b"top_link", b"../escape.txt") is .Some(_))
+    assert(check_symlink_escape(b"a/link", b"/etc/passwd") is .Some(_))
+}
+
+test "extension extraction and prefix matching" {
+    assert(extract_extension("src/MAIN.BLOOD") == ".blood")
+    assert(extract_extension("Makefile") == "(none)")
+    assert(extract_extension(".gitignore") == "(none)")
+    assert(extract_extension("dir/sub/file.tar.gz") == ".gz")
+    assert(matches_prefix("./src/main.blood", .Some("src/")))
+    assert(matches_prefix("src/main.blood", .Some("src/")))
+    assert(!matches_prefix("docs/readme.md", .Some("src/")))
+}
+
+test "inspect: tar, tar.gz, tar.zst, and zip with prefix & unknown_sizes via MemFs" {
+    let raw_tar = build_sample_tar()?
+    let raw_gz = std.compress.gzip.compress(raw_tar.view_of())
+    let raw_zst = std.compress.zstd.compress(raw_tar.view_of())
+    let raw_zip = build_sample_zip()?
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Fs.write("/sample.tar", raw_tar)?
+        std.sys.Fs.write("/sample.tar.gz", raw_gz)?
+        std.sys.Fs.write("/sample.tar.zst", raw_zst)?
+        std.sys.Fs.write("/sample.zip", raw_zip)?
+
+        // 1. Plain TAR inspect JSON with --top 2
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["inspect", "/sample.tar", "--top", "2", "--json"]) == 0u8)
+        let j_tar = std.sys.Stdio.Capture.stdout_text()?
+        assert(j_tar.contains("\"format\":\"tar\""))
+        assert(j_tar.contains("\"complete\":true"))
+        assert(j_tar.contains("\"unknown_sizes\":false"))
+        assert(j_tar.contains("\"files\":3"))
+        assert(j_tar.contains("\"dirs\":2"))
+        assert(j_tar.contains("\"symlinks\":1"))
+        assert(j_tar.contains("\"other\":1"))
+        assert(j_tar.contains("\"total_uncompressed_bytes\":262"))
+
+        // 2. TAR.GZ inspect with --prefix sets unknown_sizes=true and compressed=null
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["inspect", "/sample.tar.gz", "--prefix", "repo/src/", "--json=true"]) == 0u8)
+        let j_gz = std.sys.Stdio.Capture.stdout_text()?
+        assert(j_gz.contains("\"format\":\"tar.gz\""))
+        assert(j_gz.contains("\"unknown_sizes\":true"))
+        assert(j_gz.contains("\"total_compressed_bytes\":null"))
+        assert(j_gz.contains("\"matched_entries\":3"))
+
+        // 3. TAR.ZST full inspect has known compressed bytes
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["inspect", "/sample.tar.zst", "--top", "0", "--json"]) == 0u8)
+        let j_zst = std.sys.Stdio.Capture.stdout_text()?
+        assert(j_zst.contains("\"format\":\"tar.zst\""))
+        assert(j_zst.contains("\"unknown_sizes\":false"))
+        assert(j_zst.contains("\"total_entries\":7"))
+        assert(j_zst.contains("\"top_entries\":[]"))
+
+        // 4. ZIP inspect plain text (--json=false)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["inspect", "/sample.zip", "--json=false"]) == 0u8)
+        let t_zip = std.sys.Stdio.Capture.stdout_text()?
+        assert(t_zip.starts_with("format: zip | source: /sample.zip | complete: true | unknown_sizes: false"))
+        assert(t_zip.contains("files=3"))
+        assert(t_zip.contains(".rs: 1 files"))
+
+        // 5. All 4 safe archives pass `barc audit` with rc=0
+        assert(run(["audit", "/sample.tar"]) == 0u8)
+        assert(run(["audit", "/sample.tar.gz"]) == 0u8)
+        assert(run(["audit", "/sample.tar.zst"]) == 0u8)
+        assert(run(["audit", "/sample.zip"]) == 0u8)
+    }
+}
+
+test "audit: detects all tar security hazards with rc=1" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        // 1. Zip-Slip
+        let t1: Vec<u8> = []
+        append_tar_entry(mut t1, b"../evil.txt", '0', b"", b"pwn")
+        append_tar_eoa(mut t1, 2)
+        std.sys.Fs.write("/zipslip.tar", t1)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/zipslip.tar", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"zip_slip\""))
+
+        // 2. Absolute path
+        let t2: Vec<u8> = []
+        append_tar_entry(mut t2, b"/etc/passwd", '0', b"", b"root")
+        append_tar_eoa(mut t2, 2)
+        std.sys.Fs.write("/abs.tar", t2)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/abs.tar", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"absolute_path\""))
+
+        // 3. Escaping symlink + symlink-ancestor write
+        let t3: Vec<u8> = []
+        append_tar_entry(mut t3, b"a/esc", '2', b"../../etc/shadow", b"")
+        append_tar_entry(mut t3, b"sub", '2', b"real", b"")
+        append_tar_entry(mut t3, b"sub/payload.txt", '0', b"", b"x")
+        append_tar_eoa(mut t3, 2)
+        std.sys.Fs.write("/sym.tar", t3)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/sym.tar", "--json"]) == 1u8)
+        let o3 = std.sys.Stdio.Capture.stdout_text()?
+        assert(o3.contains("\"kind\":\"symlink_escape\""))
+        assert(o3.contains("\"findings_total\":2"))
+
+        // 4. Duplicate member (normalized ./dup.txt vs dup.txt)
+        let t4: Vec<u8> = []
+        append_tar_entry(mut t4, b"dup.txt", '0', b"", b"1")
+        append_tar_entry(mut t4, b"./dup.txt", '0', b"", b"2")
+        append_tar_eoa(mut t4, 2)
+        std.sys.Fs.write("/dup.tar", t4)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/dup.tar", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"duplicate_member\""))
+
+        // 5. PAX NUL byte in member path
+        let t5: Vec<u8> = []
+        let pax = make_pax_record("path", b"good\x00evil.txt")
+        append_tar_entry(mut t5, b"PaxHeader", 'x', b"", pax.view_of())
+        append_tar_entry(mut t5, b"fallback.txt", '0', b"", b"x")
+        append_tar_eoa(mut t5, 2)
+        std.sys.Fs.write("/paxnul.tar", t5)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/paxnul.tar", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"nul_byte\""))
+
+        // 6. Truncated tar trailer (only 1 zero block instead of 2)
+        let t6: Vec<u8> = []
+        append_tar_entry(mut t6, b"ok.txt", '0', b"", b"hi")
+        append_tar_eoa(mut t6, 1)
+        std.sys.Fs.write("/trunc_trailer.tar", t6)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/trunc_trailer.tar", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"truncated_trailer\""))
+
+        // 7. Regression: malformed PAX record with >=20-digit length must return rc=2 (never overflow trap)
+        let t7: Vec<u8> = []
+        append_tar_entry(mut t7, b"PaxHeader", 'x', b"", b"999999999999999999999999999999 path=evil\n")
+        append_tar_entry(mut t7, b"ok.txt", '0', b"", b"hi")
+        append_tar_eoa(mut t7, 2)
+        std.sys.Fs.write("/pax_overflow.tar", t7)?
+        assert(run(["audit", "/pax_overflow.tar", "--json"]) == 2u8)
+        assert(run(["inspect", "/pax_overflow.tar", "--json"]) == 2u8)
+    }
+}
+
+test "audit: detects all zip hazards (zip-slip, absolute, deflated symlink, duplicate, overlap, nul, bomb, trailing junk)" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        // 1. ZIP Zip-Slip
+        let z1 = make_raw_zip(b"../escape.txt", b"bad", true, 0o100644u32 << 16u32, false, false, b"")
+        std.sys.Fs.write("/z_slip.zip", z1)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/z_slip.zip", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"zip_slip\""))
+
+        // 2. ZIP absolute path
+        let z2 = make_raw_zip(b"/etc/passwd", b"x", false, 0o100644u32 << 16u32, false, false, b"")
+        std.sys.Fs.write("/z_abs.zip", z2)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/z_abs.zip", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"absolute_path\""))
+
+        // 3. ZIP deflated escaping Unix symlink (verifies RFC 1952 GZIP-wrapped inflate)
+        let z3 = make_raw_zip(b"dir/badlink", b"../../etc/passwd", true, 0o120777u32 << 16u32, false, false, b"")
+        std.sys.Fs.write("/z_sym.zip", z3)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/z_sym.zip", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"symlink_escape\""))
+
+        // 4. ZIP duplicate member
+        let z4 = make_raw_zip(b"same.txt", b"hello", true, 0o100644u32 << 16u32, true, false, b"")
+        std.sys.Fs.write("/z_dup.zip", z4)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/z_dup.zip", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"duplicate_member\""))
+
+        // 5. ZIP overlapping local entry regions (zbsm-style bomb)
+        let z5 = make_raw_zip(b"a.txt", b"shared_payload_bytes", true, 0o100644u32 << 16u32, false, true, b"")
+        std.sys.Fs.write("/z_overlap.zip", z5)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/z_overlap.zip", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"zip_overlap\""))
+
+        // 6. ZIP NUL byte in member name
+        let z6 = make_raw_zip(b"a\x00b.txt", b"x", false, 0o100644u32 << 16u32, false, false, b"")
+        std.sys.Fs.write("/z_nul.zip", z6)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/z_nul.zip", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"nul_byte\""))
+
+        // 7. ZIP compression-ratio bomb & --max-total-mib
+        let big_zeros = Vec.filled<u8>(262_144, 0u8)
+        let z7 = make_raw_zip(b"bomb.bin", big_zeros.view_of(), true, 0o100644u32 << 16u32, false, false, b"")
+        std.sys.Fs.write("/z_bomb.zip", z7)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/z_bomb.zip", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"compression_ratio\""))
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/z_bomb.zip", "--max-ratio", "10000", "--max-total-mib", "0.1", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"max_total_mib\""))
+
+        // 8. ZIP non-zero trailing garbage after EOCD
+        let z8 = make_raw_zip(b"ok.txt", b"hi", false, 0o100644u32 << 16u32, false, false, b"JUNK")
+        std.sys.Fs.write("/z_tail.zip", z8)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/z_tail.zip", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"truncated_trailer\""))
+    }
+}
+
+test "audit: gzip and zstd streaming bombs abort early with rc=1" {
+    let payload = Vec.filled<u8>(2_097_152, 0u8)
+    let raw_tar: Vec<u8> = []
+    append_tar_entry(mut raw_tar, b"zeros.bin", '0', b"", payload.view_of())
+    append_tar_eoa(mut raw_tar, 2)
+    let gz_bomb = std.compress.gzip.compress(raw_tar.view_of())
+    let zst_bomb = std.compress.zstd.compress(raw_tar.view_of())
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Fs.write("/bomb.tar.gz", gz_bomb)?
+        std.sys.Fs.write("/bomb.tar.zst", zst_bomb)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/bomb.tar.gz", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"compression_ratio\""))
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/bomb.tar.zst", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"compression_ratio\""))
+    }
+}
+
+test "stdin piping and malformed/missing/tty inputs return exact exit codes" {
+    let raw_tar = build_sample_tar()?
+    let raw_gz = std.compress.gzip.compress(raw_tar.view_of())
+    let raw_zip = build_sample_zip()?
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        // Piped tar.gz via `-`
+        std.sys.Stdio.Capture.feed(raw_gz.view_of())
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["inspect", "-", "--json"]) == 0u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"format\":\"tar.gz\""))
+
+        // Piped zip via implicit stdin (non-TTY)
+        std.sys.Stdio.Capture.set_tty(false)
+        std.sys.Stdio.Capture.feed(raw_zip.view_of())
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "--json"]) == 0u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"safe\":true"))
+
+        // Interactive TTY with omitted archive fails cleanly with rc=2
+        std.sys.Stdio.Capture.set_tty(true)
+        assert(run(["inspect"]) == 2u8)
+        std.sys.Stdio.Capture.set_tty(false)
+
+        // Missing file, 0-byte file, random garbage, and `-- --help` all exit 2
+        std.sys.Fs.write("/empty.bin", [])?
+        std.sys.Fs.write("/junk.bin", b"not an archive at all")?
+        assert(run(["inspect", "/missing.tar"]) == 2u8)
+        assert(run(["audit", "/missing.tar"]) == 2u8)
+        assert(run(["inspect", "/empty.bin"]) == 2u8)
+        assert(run(["audit", "/empty.bin"]) == 2u8)
+        assert(run(["inspect", "/junk.bin"]) == 2u8)
+        assert(run(["audit", "/junk.bin"]) == 2u8)
+        assert(run(["--", "--help"]) == 2u8)
+    }
+}
+
+test "regression: zip64 unresolved sentinel, local header mismatch/extra overlap, tar raw NUL, budgets, and FailingRandom" {
+    // 1. P2 #9: FailingRandom fails closed with rc=2
+    let raw_tar = build_sample_tar()?
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, btest.FailingRandom } {
+        std.sys.Fs.write("/safe.tar", raw_tar)?
+        assert(run(["audit", "/safe.tar", "--json"]) == 2u8)
+        assert(std.sys.Stdio.Capture.stderr_text()?.contains("randomness"))
+    }
+
+    // 2. P1 #4: AuditState member-count budget, retained-byte budget, and deep path (>128 components)
+    let st_cnt = AuditState.new(.Tar, "mem.tar", AuditOpts {}, btest.test_sip_key())
+    st_cnt.max_tracked_members = 2
+    st_cnt.audit_member(b"a.txt", .File, b"", false, 1, .None)
+    st_cnt.audit_member(b"b.txt", .File, b"", false, 1, .None)
+    st_cnt.audit_member(b"c.txt", .File, b"", false, 1, .None)
+    let rep_cnt = st_cnt.finish()
+    assert(!rep_cnt.complete && !rep_cnt.safe)
+    assert(rep_cnt.findings.len() == 1 && rep_cnt.findings[0].kind == .BudgetExceeded)
+
+    let st_bytes = AuditState.new(.Tar, "mem.tar", AuditOpts {}, btest.test_sip_key())
+    st_bytes.max_tracked_bytes = 12
+    st_bytes.audit_member(b"1234567890.txt", .File, b"", false, 1, .None)
+    let rep_bytes = st_bytes.finish()
+    assert(!rep_bytes.complete && !rep_bytes.safe)
+    assert(rep_bytes.findings.len() == 1 && rep_bytes.findings[0].kind == .BudgetExceeded)
+
+    let deep_path = std.bytes.Bytes.new()
+    for _ in 0u64..135u64 {
+        deep_path.push_str("d/")
+    }
+    deep_path.push_str("leaf.txt")
+    let st_deep = AuditState.new(.Tar, "mem.tar", AuditOpts {}, btest.test_sip_key())
+    st_deep.audit_member(deep_path.view_of(), .File, b"", false, 1, .None)
+    let rep_deep = st_deep.finish()
+    assert(!rep_deep.complete && !rep_deep.safe)
+    assert(rep_deep.findings.len() == 1 && rep_deep.findings[0].kind == .BudgetExceeded)
+
+    // 3. P2 #8: Raw fixed-field embedded NUL on 2nd entry in plain TAR AND in TAR.GZ
+    let t_nul: Vec<u8> = []
+    append_tar_entry(mut t_nul, b"first.txt", '0', b"", b"ok")
+    append_tar_entry(mut t_nul, b"good\x00hidden.txt", '0', b"", b"bad")
+    append_tar_eoa(mut t_nul, 2)
+    let gz_nul = std.compress.gzip.compress(t_nul.view_of())
+
+    let t_link_nul: Vec<u8> = []
+    append_tar_entry(mut t_link_nul, b"a.txt", '0', b"", b"ok")
+    append_tar_entry(mut t_link_nul, b"lnk", '2', b"target\x00evil", b"")
+    append_tar_eoa(mut t_link_nul, 2)
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Fs.write("/raw_nul.tar", t_nul)?
+        std.sys.Fs.write("/raw_nul.tar.gz", gz_nul)?
+        std.sys.Fs.write("/link_nul.tar", t_link_nul)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/raw_nul.tar", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"nul_byte\""))
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/raw_nul.tar.gz", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"nul_byte\""))
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/link_nul.tar", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"nul_byte\""))
+
+        // 4. P1 #3: Unresolved ZIP64 sentinel (0xFFFFFFFF with no ZIP64 extra field) fails closed (rc=2)
+        let z_sent = make_raw_zip(b"ok.txt", b"hello", false, 0o100644u32 << 16u32, false, false, b"")
+        // CD starts at 30 + 6 + 5 = 41; CD uncompressed size field is at cd_start + 24 = 65
+        let cd_pos: u64 = 30 + 6 + 5
+        z_sent[cd_pos + 24] = 0xffu8
+        z_sent[cd_pos + 25] = 0xffu8
+        z_sent[cd_pos + 26] = 0xffu8
+        z_sent[cd_pos + 27] = 0xffu8
+        std.sys.Fs.write("/z64_unresolved.zip", z_sent)?
+        assert(run(["inspect", "/z64_unresolved.zip", "--json"]) == 2u8)
+        assert(run(["audit", "/z64_unresolved.zip", "--json"]) == 2u8)
+
+        // 5. P1 #3: Local file header filename mismatch detected as local_header_mismatch (rc=1)
+        let z_lhm = make_raw_zip(b"safe.txt", b"hello", false, 0o100644u32 << 16u32, false, false, b"")
+        // Mutate local header filename byte (offset 30) from 's' to 'x'
+        z_lhm[30] = 'x'
+        std.sys.Fs.write("/z_lhm.zip", z_lhm)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/z_lhm.zip", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"local_header_mismatch\""))
+
+        // 6. P1 #3: Local header inflated extra_len overlapping next entry detected via real local extra_len
+        let z_ex = std.bytes.Bytes.new()
+        // Entry 0 local header at 0: name "a.txt" (5), extra_len=40 (overlaps entry 1 at offset 40!)
+        let crc_a = std.hash.crc32(b"12345")
+        z_ex.push_u32_le(0x0403_4b50u32)
+        z_ex.push_u16_le(20u16)
+        z_ex.push_u16_le(0x0800u16)
+        z_ex.push_u16_le(0u16)
+        z_ex.push_u16_le(0u16)
+        z_ex.push_u16_le(33u16)
+        z_ex.push_u32_le(crc_a)
+        z_ex.push_u32_le(5u32)
+        z_ex.push_u32_le(5u32)
+        z_ex.push_u16_le(5u16)
+        z_ex.push_u16_le(15u16) // extra_len=15 makes entry 0 span [0..55), overlapping entry 1 at 40
+        z_ex.push_bytes(b"a.txt")
+        z_ex.push_bytes(b"12345")
+        // Entry 1 local header at offset 40
+        let off1 = z_ex.len()
+        z_ex.push_u32_le(0x0403_4b50u32)
+        z_ex.push_u16_le(20u16)
+        z_ex.push_u16_le(0x0800u16)
+        z_ex.push_u16_le(0u16)
+        z_ex.push_u16_le(0u16)
+        z_ex.push_u16_le(33u16)
+        z_ex.push_u32_le(crc_a)
+        z_ex.push_u32_le(5u32)
+        z_ex.push_u32_le(5u32)
+        z_ex.push_u16_le(5u16)
+        z_ex.push_u16_le(0u16)
+        z_ex.push_bytes(b"b.txt")
+        z_ex.push_bytes(b"12345")
+        let cd_start = z_ex.len()
+        let names: Vec<str> = ["a.txt", "b.txt"]
+        let offs: Vec<u64> = [0, off1]
+        for idx in 0u64..2u64 {
+            let nm: [u8] = names[idx]
+            z_ex.push_u32_le(0x0201_4b50u32)
+            z_ex.push_u16_le((3u16 << 8u16) | 20u16)
+            z_ex.push_u16_le(20u16)
+            z_ex.push_u16_le(0x0800u16)
+            z_ex.push_u16_le(0u16)
+            z_ex.push_u16_le(0u16)
+            z_ex.push_u16_le(33u16)
+            z_ex.push_u32_le(crc_a)
+            z_ex.push_u32_le(5u32)
+            z_ex.push_u32_le(5u32)
+            z_ex.push_u16_le(nm.len.to_u16())
+            z_ex.push_u16_le(0u16)
+            z_ex.push_u16_le(0u16)
+            z_ex.push_u16_le(0u16)
+            z_ex.push_u16_le(0u16)
+            z_ex.push_u32_le(0o100644u32 << 16u32)
+            z_ex.push_u32_le(offs[idx].to_u32())
+            z_ex.push_bytes(nm)
+        }
+        let cd_sz = z_ex.len() - cd_start
+        z_ex.push_u32_le(0x0605_4b50u32)
+        z_ex.push_u16_le(0u16)
+        z_ex.push_u16_le(0u16)
+        z_ex.push_u16_le(2u16)
+        z_ex.push_u16_le(2u16)
+        z_ex.push_u32_le(cd_sz.to_u32())
+        z_ex.push_u32_le(cd_start.to_u32())
+        z_ex.push_u16_le(0u16)
+        std.sys.Fs.write("/z_extra_ovl.zip", std.bytes.Bytes.into_vec(move z_ex))?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/z_extra_ovl.zip", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"zip_overlap\""))
+    }
+}
+
+/// Recomputes a raw USTAR header checksum after manual field patching.
+priv fn retar_checksum(mut b: Vec<u8>) {
+    for i in 148..156 { b[i] = ' ' }
+    let sum: u64 = 0
+    for i in 0..512 { sum += b[i].to_u64() }
+    for i in 0..6 {
+        let shift = (5 - i) * 3
+        b[148 + i] = 48u8 + ((sum >> shift) & 7u64).to_u8()
+    }
+    b[154] = 0u8
+    b[155] = ' '
+}
+
+/// Builds a one-entry stored ZIP (`a` -> `OK`) with explicit local/central flag bits and a data
+/// descriptor mode: 0 = omitted, 1 = with `0x08074b50` signature, 2 = without signature.
+priv fn make_dd_zip(local_flags: u16, cd_flags: u16, dd_mode: u8) -> Vec<u8> {
+    let payload: [u8] = b"OK"
+    let crc = std.hash.crc32(payload)
+    let local_dd = (local_flags & 0x0008u16) != 0u16
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x0403_4b50u32)
+    out.push_u16_le(20u16)
+    out.push_u16_le(local_flags)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(33u16)
+    out.push_u32_le(if local_dd { 0u32 } else { crc })
+    out.push_u32_le(if local_dd { 0u32 } else { 2u32 })
+    out.push_u32_le(if local_dd { 0u32 } else { 2u32 })
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_bytes(b"a")
+    out.push_bytes(payload)
+    if dd_mode == 1u8 { out.push_u32_le(0x0807_4b50u32) }
+    if dd_mode != 0u8 {
+        out.push_u32_le(crc)
+        out.push_u32_le(2u32)
+        out.push_u32_le(2u32)
+    }
+    let cd_start = out.len()
+    out.push_u32_le(0x0201_4b50u32)
+    out.push_u16_le((3u16 << 8u16) | 20u16)
+    out.push_u16_le(20u16)
+    out.push_u16_le(cd_flags)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(33u16)
+    out.push_u32_le(crc)
+    out.push_u32_le(2u32)
+    out.push_u32_le(2u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0o100644u32 << 16u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(b"a")
+    let cd_size = out.len() - cd_start
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_start.to_u32())
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "regression r2: ZIP data-descriptor flag/descriptor validation and USTAR prefix NUL" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        // H1a: local bit 3 set, central bit 3 clear, no descriptor -> fail closed
+        std.sys.Fs.write("/dd_mismatch.zip", make_dd_zip(0x0808u16, 0x0800u16, 0u8))?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/dd_mismatch.zip", "--json"]) == 1u8)
+        let o1 = std.sys.Stdio.Capture.stdout_text()?
+        assert(o1.contains("\"kind\":\"local_header_mismatch\""))
+        assert(o1.contains("\"complete\":false"))
+        assert(o1.contains("\"safe\":false"))
+
+        // H1b: both flags set but descriptor omitted -> fail closed
+        std.sys.Fs.write("/dd_missing.zip", make_dd_zip(0x0808u16, 0x0808u16, 0u8))?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run(["audit", "/dd_missing.zip", "--json"]) == 1u8)
+        assert(std.sys.Stdio.Capture.stdout_text()?.contains("data descriptor missing"))
+
+        // H1c/d: both flags set with valid descriptor (with and without signature) -> safe
+        std.sys.Fs.write("/dd_sig.zip", make_dd_zip(0x0808u16, 0x0808u16, 1u8))?
+        std.sys.Fs.write("/dd_nosig.zip", make_dd_zip(0x0808u16, 0x0808u16, 2u8))?
+        assert(run(["audit", "/dd_sig.zip", "--json"]) == 0u8)
+        assert(run(["audit", "/dd_nosig.zip", "--json"]) == 0u8)
+
+        // M1: USTAR prefix field with hidden bytes after NUL (plain, gz, zst)
+        let blk = make_raw_tar_block(b"file.txt", 0, '0', b"", b"ustar\x0000")
+        let pre: [u8] = b"pre"
+        for i in 0..3 { blk[345 + i] = pre[i] }
+        blk[348] = 0u8
+        let hid: [u8] = b"hidden"
+        for i in 0..6 { blk[349 + i] = hid[i] }
+        retar_checksum(mut blk)
+        let t: Vec<u8> = []
+        t.push_bytes(blk.view_of())
+        append_tar_eoa(mut t, 2)
+        std.sys.Fs.write("/prefix_nul.tar", t)?
+        std.sys.Fs.write("/prefix_nul.tar.gz", std.compress.gzip.compress(t.view_of()))?
+        std.sys.Fs.write("/prefix_nul.tar.zst", std.compress.zstd.compress(t.view_of()))?
+        for p in ["/prefix_nul.tar", "/prefix_nul.tar.gz", "/prefix_nul.tar.zst"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert(run(["audit", p.clone(), "--json"]) == 1u8)
+            assert(std.sys.Stdio.Capture.stdout_text()?.contains("ustar prefix field"))
+        }
+    }
+}

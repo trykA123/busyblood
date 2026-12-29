@@ -1,0 +1,2105 @@
+/// Core log triage, ANSI stripping, zero-regex byte normalization, and formatting for `blog`.
+namespace blog
+
+/// Normalized severity levels ordered from lowest to highest.
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Info,
+    Warn,
+    Error,
+}
+
+/// Numeric priority for sorting (`Error` > `Warn` > `Info`).
+@inline(always)
+pub fn severity_rank(s: Severity) -> u64 {
+    match s {
+        .Info => 0,
+        .Warn => 1,
+        .Error => 2,
+    }
+}
+
+/// Lowercase label used in JSON output.
+pub fn severity_lower(s: Severity) -> str {
+    match s {
+        .Info => "info",
+        .Warn => "warn",
+        .Error => "error",
+    }
+}
+
+/// Uppercase label used in compact text output.
+pub fn severity_upper(s: Severity) -> str {
+    match s {
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+    }
+}
+
+/// Single-byte severity prefix used in deduplication keys.
+@inline(always)
+priv fn severity_prefix_byte(s: Severity) -> u8 {
+    match s {
+        .Error => 'E',
+        .Warn => 'W',
+        .Info => 'I',
+    }
+}
+
+/// Parse `--min-level` value (`all`, `info`, `warn`, `warning`, `error`, `err`).
+pub fn parse_min_level(s: str) -> Option<Severity> {
+    if std.text.eq_fold(s, "all") || std.text.eq_fold(s, "info") {
+        .Some(.Info)
+    } else if std.text.eq_fold(s, "warn") || std.text.eq_fold(s, "warning") {
+        .Some(.Warn)
+    } else if std.text.eq_fold(s, "error") || std.text.eq_fold(s, "err") {
+        .Some(.Error)
+    } else {
+        .None
+    }
+}
+
+/// Configuration for log triage.
+@derive(Copy, Eq)
+pub struct TriageOptions {
+    pub top: u64 = 20,
+    pub min_level: Severity = .Info,
+    pub keep_ansi: bool = false,
+}
+
+/// Deduplicated group of log lines sharing a normalized signature template.
+pub struct LogGroup {
+    pub severity: Severity,
+    pub count: u64,
+    pub first_line: u64,
+    pub last_line: u64,
+    pub folded_lines: u64,
+    pub template: str,
+    pub sample: str,
+}
+
+/// High-level metrics for a triage run.
+@derive(Eq)
+pub struct TriageSummary {
+    pub lines: u64,
+    pub non_empty: u64,
+    pub unique: u64,
+    pub matched: u64,
+    pub shown: u64,
+    pub errors: u64,
+    pub warns: u64,
+    pub folded_lines: u64,
+    pub reduction_pct: u64,
+}
+
+/// Complete triage output ready for text or JSON rendering.
+pub struct TriageReport {
+    pub summary: TriageSummary,
+    pub groups: Vec<LogGroup>,
+}
+
+/// Compact per-group metadata stored inside `SecureMap<Vec<u8>, GroupMeta>`.
+/// Template bytes live in the map key (after the 2-byte severity prefix); sample bytes are
+/// reconstructed lazily from `raw[sample_start..sample_end]` only for the `shown` top-K groups.
+@derive(Copy)
+priv struct GroupMeta {
+    priv severity: Severity,
+    priv count: u64,
+    priv first_line: u64,
+    priv last_line: u64,
+    priv folded_lines: u64,
+    priv sample_start: u64,
+    priv sample_end: u64,
+    priv sample_pending: ansi.Pending,
+}
+
+/// Strip ANSI escape sequences from raw bytes using `ansi.strip_into`.
+pub fn strip_ansi_bytes(raw: [u8]) -> std.bytes.Bytes {
+    let dst = std.bytes.Bytes.with_capacity(raw.len())
+    if ansi.find_control(raw, 0, raw.len()) == raw.len() {
+        dst.push_bytes(raw)
+        return dst
+    }
+    let pending: ansi.Pending = .None
+    ansi.strip_into(raw, mut pending, .All, mut dst)
+    dst
+}
+
+/// Strip ANSI escape sequences from a UTF-8 string.
+priv fn strip_ansi_str(s: str) -> str {
+    let bytes: [u8] = s
+    let dst = strip_ansi_bytes(bytes)
+    std.text.from_utf8_lossy(dst.view_of())
+}
+
+// ============================================================================
+// Fast ASCII byte predicates, 256-byte lookup table, and L1-tiled SIMD scan
+// ============================================================================
+
+/// Lookup table classifying every byte `0..256`:
+///   0 = non-word
+///   1 = non-hex word (`g-z`, `G-Z`, `_`)
+///   2 = hex alpha (`a-f`, `A-F`)
+///   3 = ASCII digit (`0-9`)
+priv const CHAR_CLASS: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    0u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// L1-friendly tile size for combined ESC + non-ASCII SIMD scanning (16 KiB).
+priv const SPECIAL_TILE: u64 = 16384u64
+
+/// Minimum input size (bytes) to engage parallel multi-worker chunked triage.
+priv const PARALLEL_MIN_BYTES: u64 = 256u64 * 1024u64
+
+/// Find the first byte in `b[from..to]` that is either ESC (`0x1B`) or non-ASCII (`>= 0x80`).
+/// A clean result (`== to`) simultaneously proves zero ANSI/C1 controls and pure ASCII valid UTF-8.
+@overflow(wrap)
+priv fn find_esc_or_non_ascii(b: [u8], from: u64, to: u64) -> u64 requires from <= to && to <= b.len {
+    let i = from
+    let esc_v: simd<u8, 32> = std.simd.u8x32.splat(0x1Bu8)
+    let hi_v: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+    while i + 32u64 <= to {
+        let v: simd<u8, 32> = std.simd.u8x32.load_slice(b, i)
+        let m: u32 = ((v == esc_v) | (v >= hi_v)).bitmask()
+        if m != 0u32 {
+            return i + m.trailing_zeros().to_u64()
+        }
+        i += 32u64
+    }
+    while i < to {
+        let c = b[i]
+        if c == 0x1Bu8 || c >= 0x80u8 {
+            return i
+        }
+        i += 1u64
+    }
+    to
+}
+
+/// Returns true for ASCII digits `'0'..'9'`.
+@inline(always)
+@overflow(wrap)
+priv fn is_ascii_digit(c: u8) -> bool {
+    (c - '0') <= 9u8
+}
+
+/// Returns true for ASCII letters `'a'..'z'` or `'A'..'Z'`.
+@inline(always)
+@overflow(wrap)
+priv fn is_ascii_alpha(c: u8) -> bool {
+    ((c | 0x20u8) - 'a') <= 25u8
+}
+
+/// Returns true for ASCII hex letters `'a'..'f'` or `'A'..'F'`.
+@inline(always)
+@overflow(wrap)
+priv fn is_hex_alpha(c: u8) -> bool {
+    ((c | 0x20u8) - 'a') <= 5u8
+}
+
+/// Returns true for ASCII hex digits `'0'..'9'`, `'a'..'f'`, `'A'..'F'`.
+@inline(always)
+@overflow(wrap)
+priv fn is_hex_digit(c: u8) -> bool {
+    CHAR_CLASS[c.to_u64()] >= 2u8
+}
+
+/// Returns true for ASCII regex word bytes (`[0-9A-Za-z_]`).
+@inline(always)
+@overflow(wrap)
+priv fn is_word(c: u8) -> bool {
+    CHAR_CLASS[c.to_u64()] != 0u8
+}
+
+/// Scan forward from `p` until the end of the current `[0-9A-Za-z_]` word.
+@inline(always)
+@overflow(wrap)
+priv fn scan_word_end(b: [u8], p: u64) -> u64 {
+    let n = b.len()
+    let i = p
+    while i < n && CHAR_CLASS[b[i].to_u64()] != 0u8 {
+        i += 1
+    }
+    i
+}
+
+/// Case-insensitive match of `b[off..off+lit.len()]` against lowercase ASCII literal `lit`.
+@inline(always)
+@overflow(wrap)
+priv fn eq_ci_at(b: [u8], off: u64, lit: [u8]) -> bool requires off + lit.len <= b.len {
+    let m = lit.len()
+    let i: u64 = 0
+    while i < m {
+        if (b[off + i] | 0x20u8) != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Exact byte equality via `std.bytes.eq`.
+@inline(always)
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+/// Check if byte slice `b` starts with exact prefix `pre`.
+@inline(always)
+priv fn starts_with_bytes(b: [u8], pre: [u8]) -> bool {
+    let m = pre.len()
+    if b.len() < m {
+        return false
+    }
+    let i: u64 = 0
+    while i < m {
+        if b[i] != pre[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// ============================================================================
+// Single-pass zero-regex normalizer & severity classifier
+// ============================================================================
+
+/// Try matching ISO-8601 timestamp `\b[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:?[0-9]{2})?\b`
+/// at word boundary `pos` where `is_ascii_digit(b[pos])`. Returns end offset or `0`.
+@overflow(wrap)
+priv fn try_match_ts(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    if pos + 19 > n || b[pos + 4] != '-' {
+        return 0
+    }
+    if b[pos + 7] != '-' || (b[pos + 10] != 'T' && b[pos + 10] != ' ') || b[pos + 13] != ':' || b[pos + 16] != ':' {
+        return 0
+    }
+    if !is_ascii_digit(b[pos + 1]) || !is_ascii_digit(b[pos + 2]) || !is_ascii_digit(b[pos + 3])
+        || !is_ascii_digit(b[pos + 5]) || !is_ascii_digit(b[pos + 6])
+        || !is_ascii_digit(b[pos + 8]) || !is_ascii_digit(b[pos + 9])
+        || !is_ascii_digit(b[pos + 11]) || !is_ascii_digit(b[pos + 12])
+        || !is_ascii_digit(b[pos + 14]) || !is_ascii_digit(b[pos + 15])
+        || !is_ascii_digit(b[pos + 17]) || !is_ascii_digit(b[pos + 18])
+    {
+        return 0
+    }
+
+    let p0 = pos + 19
+    let best_end: u64 = if p0 == n || !is_word(b[p0]) { p0 } else { 0 }
+
+    let after_frac = p0
+    if p0 < n && (b[p0] == '.' || b[p0] == ',') {
+        let d: u64 = 0
+        while p0 + 1 + d < n && is_ascii_digit(b[p0 + 1 + d]) && d < 10 {
+            d += 1
+        }
+        if d >= 1 && d <= 9 {
+            let p1 = p0 + 1 + d
+            after_frac = p1
+            if p1 == n || !is_word(b[p1]) {
+                best_end = p1
+            }
+        }
+    }
+
+    if after_frac < n {
+        let tc = b[after_frac]
+        if tc == 'Z' || tc == 'z' {
+            let p2 = after_frac + 1
+            if p2 == n || !is_word(b[p2]) {
+                best_end = p2
+            }
+        } else if tc == '+' || tc == '-' {
+            if after_frac + 5 <= n && is_ascii_digit(b[after_frac + 1]) && is_ascii_digit(b[after_frac + 2]) {
+                if b[after_frac + 3] == ':' {
+                    if after_frac + 6 <= n && is_ascii_digit(b[after_frac + 4]) && is_ascii_digit(b[after_frac + 5]) {
+                        let p2 = after_frac + 6
+                        if p2 == n || !is_word(b[p2]) {
+                            best_end = p2
+                        }
+                    }
+                } else if is_ascii_digit(b[after_frac + 3]) && is_ascii_digit(b[after_frac + 4]) {
+                    let p2 = after_frac + 5
+                    if p2 == n || !is_word(b[p2]) {
+                        best_end = p2
+                    }
+                }
+            }
+        }
+    }
+    best_end
+}
+
+/// Try matching UUID `(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`
+/// at word boundary `pos` where `is_hex_digit(b[pos])`. Returns `pos + 36` or `0`.
+@overflow(wrap)
+priv fn try_match_uuid(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    if pos + 36 > n
+        || b[pos + 8] != '-'
+        || b[pos + 13] != '-'
+        || b[pos + 18] != '-'
+        || b[pos + 23] != '-'
+    {
+        return 0
+    }
+    if pos + 36 < n && is_word(b[pos + 36]) {
+        return 0
+    }
+    let u = b[pos..pos + 36]
+    let i: u64 = 1
+    while i < 36 {
+        if i != 8 && i != 13 && i != 18 && i != 23 {
+            if !is_hex_digit(u[i]) {
+                return 0
+            }
+        }
+        i += 1
+    }
+    pos + 36
+}
+
+/// Scan a single IPv4 octet `(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])`.
+/// Returns end offset after valid octet, or `0`.
+@inline(always)
+@overflow(wrap)
+priv fn scan_ipv4_octet(b: [u8], p: u64) -> u64 {
+    let n = b.len()
+    if p >= n || !is_ascii_digit(b[p]) {
+        return 0
+    }
+    let c0 = b[p]
+    if c0 == '0' {
+        return p + 1
+    }
+    if p + 1 >= n || !is_ascii_digit(b[p + 1]) {
+        return p + 1
+    }
+    if p + 2 >= n || !is_ascii_digit(b[p + 2]) {
+        return p + 2
+    }
+    if c0 == '1' {
+        return p + 3
+    }
+    if c0 == '2' {
+        let c1 = b[p + 1]
+        if c1 < '5' || (c1 == '5' && b[p + 2] <= '5') {
+            return p + 3
+        }
+    }
+    0
+}
+
+/// Try matching IPv4 `\b<octet>(?:\.<octet>){3}\b` at word boundary `pos`. Returns end offset or `0`.
+@overflow(wrap)
+priv fn try_match_ipv4(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    let p = scan_ipv4_octet(b, pos)
+    if p == 0 || p >= n || b[p] != '.' { return 0 }
+    p = scan_ipv4_octet(b, p + 1)
+    if p == 0 || p >= n || b[p] != '.' { return 0 }
+    p = scan_ipv4_octet(b, p + 1)
+    if p == 0 || p >= n || b[p] != '.' { return 0 }
+    p = scan_ipv4_octet(b, p + 1)
+    if p == 0 { return 0 }
+    if p < n && is_word(b[p]) { return 0 }
+    p
+}
+
+/// Check if maximal word `b[pos..word_end]` is a hex token:
+/// `0x[0-9a-fA-F]+` OR >=8 hex chars containing at least one `a-f`/`A-F`.
+@overflow(wrap)
+priv fn try_match_hex(b: [u8], pos: u64, word_end: u64) -> bool requires pos <= word_end && word_end <= b.len {
+    let w = b[pos..word_end]
+    let wlen = w.len()
+    if wlen >= 3 && w[0] == '0' && (w[1] == 'x' || w[1] == 'X') {
+        let i: u64 = 2
+        while i < wlen {
+            if !is_hex_digit(w[i]) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if wlen < 8 {
+        return false
+    }
+    let has_alpha: bool = false
+    let i: u64 = 0
+    while i < wlen {
+        let c = w[i]
+        if is_hex_alpha(c) {
+            has_alpha = true
+        } else if !is_ascii_digit(c) {
+            return false
+        }
+        i += 1
+    }
+    has_alpha
+}
+
+/// Match `\b[0-9]+(?:\.[0-9]+)?` at `pos` while honoring higher-priority tokens after `.`
+/// (such as `1.0x12`, `1.2026-12-28T10:00:00`, `1.550e8400-...`, `999.1.2.3.4`, `123.4567890a`).
+@overflow(wrap)
+priv fn match_num_end(b: [u8], pos: u64) -> u64 requires pos < b.len {
+    let n = b.len()
+    let p = pos + 1
+    while p < n && is_ascii_digit(b[p]) {
+        p += 1
+    }
+    if p + 1 < n && b[p] == '.' && is_ascii_digit(b[p + 1]) {
+        let next_pos = p + 1
+        if try_match_ts(b, next_pos) > 0
+            || try_match_uuid(b, next_pos) > 0
+            || try_match_ipv4(b, next_pos) > 0
+        {
+            return p
+        }
+        let next_we = scan_word_end(b, next_pos + 1)
+        if next_we - next_pos >= 3 && try_match_hex(b, next_pos, next_we) {
+            return p
+        }
+        let q = next_pos + 1
+        while q < n && is_ascii_digit(b[q]) {
+            q += 1
+        }
+        return q
+    }
+    p
+}
+
+/// Classify a single maximal word `b[ws..we]` against `err_kw` and `warn_kw`.
+@overflow(wrap)
+priv fn classify_word(b: [u8], ws: u64, we: u64, cur: Severity) -> Severity requires ws <= we && we <= b.len {
+    let w = b[ws..we]
+    let wlen = w.len()
+    if wlen < 3 {
+        return cur
+    }
+    let c0 = w[0] | 0x20u8
+    if c0 == 'e' {
+        if wlen == 3 && eq_ci_at(w, 0, "err") { return .Error }
+        if wlen == 5 && (eq_ci_at(w, 0, "error") || eq_ci_at(w, 0, "emerg")) { return .Error }
+        if wlen >= 5 && w[3] == '_' && (w[1] | 0x20u8) == 'r' && (w[2] | 0x20u8) == 'r' {
+            return .Error
+        }
+        if wlen == 9 && eq_ci_at(w, 0, "exception") { return .Error }
+    } else if c0 == 'f' {
+        if wlen == 5 && eq_ci_at(w, 0, "fatal") { return .Error }
+    } else if c0 == 'p' {
+        if wlen == 5 && eq_ci_at(w, 0, "panic") { return .Error }
+        if wlen == 8 && eq_ci_at(w, 0, "panicked") { return .Error }
+    } else if c0 == 't' {
+        if wlen == 9 && eq_ci_at(w, 0, "traceback") { return .Error }
+    } else if c0 == 'c' {
+        if wlen == 4 && eq_ci_at(w, 0, "crit") { return .Error }
+        if wlen == 8 && eq_ci_at(w, 0, "critical") { return .Error }
+    } else if c0 == 'a' {
+        if wlen == 5 && eq_ci_at(w, 0, "alert") { return .Error }
+    } else if c0 == 's' {
+        if wlen == 8 && eq_ci_at(w, 0, "segfault") { return .Error }
+    } else if c0 == 'o' {
+        if wlen == 3 && eq_ci_at(w, 0, "oom") { return .Error }
+    }
+
+    let clast = w[wlen - 1] | 0x20u8
+    if clast == 'r' && wlen >= 6 && is_ascii_alpha(w[wlen - 6]) && eq_ci_at(w, wlen - 5, "error") {
+        return .Error
+    }
+    if clast == 'n' && wlen >= 10 && is_ascii_alpha(w[wlen - 10]) && eq_ci_at(w, wlen - 9, "exception") {
+        return .Error
+    }
+
+    if cur is .Info && c0 == 'w' {
+        if wlen == 3 && eq_ci_at(w, 0, "wrn") { return .Warn }
+        if wlen == 4 && eq_ci_at(w, 0, "warn") { return .Warn }
+        if wlen == 7 && eq_ci_at(w, 0, "warning") { return .Warn }
+    }
+    cur
+}
+
+/// Single-pass normalizer and optional severity classifier writing directly into `dst`.
+/// Appends normalized bytes to `dst` via `SpareWriter` (single reserve, zero per-token growth checks).
+@overflow(wrap)
+priv fn normalize_and_classify_into(src: [u8], do_classify: bool, mut dst: std.bytes.Bytes) -> Severity {
+    let n = src.len()
+    let sev: Severity = .Info
+    let max_out = n * 5 + 16
+    let _ = dst.write_spare(max_out) { w =>
+        let pos: u64 = 0
+        let lit_start: u64 = 0
+
+        while pos < n {
+            let c = src[pos]
+            let cls = CHAR_CLASS[c.to_u64()]
+            if cls == 0u8 {
+                pos += 1
+                continue
+            }
+
+            if cls == 3u8 {
+                if pos + 19 <= n && src[pos + 4] == '-' {
+                    let ts_end = try_match_ts(src, pos)
+                    if ts_end > 0 {
+                        if pos > lit_start { w.push_bytes(src[lit_start..pos]) }
+                        w.push_bytes("<TS>")
+                        pos = ts_end
+                        lit_start = ts_end
+                        continue
+                    }
+                }
+                if pos + 36 <= n && src[pos + 8] == '-' {
+                    let uuid_end = try_match_uuid(src, pos)
+                    if uuid_end > 0 {
+                        if pos > lit_start { w.push_bytes(src[lit_start..pos]) }
+                        w.push_bytes("<UUID>")
+                        pos = uuid_end
+                        lit_start = uuid_end
+                        continue
+                    }
+                }
+                if pos + 7 <= n && (src[pos + 1] == '.' || src[pos + 2] == '.' || src[pos + 3] == '.') {
+                    let ip_end = try_match_ipv4(src, pos)
+                    if ip_end > 0 {
+                        if pos > lit_start { w.push_bytes(src[lit_start..pos]) }
+                        w.push_bytes("<IP>")
+                        pos = ip_end
+                        lit_start = ip_end
+                        continue
+                    }
+                }
+                let word_end = scan_word_end(src, pos + 1)
+                let wlen = word_end - pos
+                if (wlen >= 8 || (wlen >= 3 && c == '0' && (src[pos + 1] | 0x20u8) == 'x'))
+                    && try_match_hex(src, pos, word_end)
+                {
+                    if pos > lit_start { w.push_bytes(src[lit_start..pos]) }
+                    w.push_bytes("<HEX>")
+                    pos = word_end
+                    lit_start = word_end
+                    continue
+                }
+                if do_classify && !(sev is .Error) && wlen >= 6 {
+                    sev = classify_word(src, pos, word_end, sev)
+                }
+                let num_end = if word_end + 1 < n && src[word_end] == '.' && is_ascii_digit(src[word_end + 1]) {
+                    match_num_end(src, pos)
+                } else {
+                    let p = pos + 1
+                    while p < word_end && is_ascii_digit(src[p]) {
+                        p += 1
+                    }
+                    p
+                }
+                if pos > lit_start { w.push_bytes(src[lit_start..pos]) }
+                w.push_bytes("<NUM>")
+                if num_end < word_end {
+                    lit_start = num_end
+                    pos = word_end
+                } else if num_end > word_end {
+                    let tail_end = scan_word_end(src, num_end)
+                    if do_classify && !(sev is .Error) && tail_end - (word_end + 1) >= 6 {
+                        sev = classify_word(src, word_end + 1, tail_end, sev)
+                    }
+                    lit_start = num_end
+                    pos = tail_end
+                } else {
+                    lit_start = num_end
+                    pos = num_end
+                }
+                continue
+            }
+
+            if cls == 2u8 {
+                if pos + 36 <= n && src[pos + 8] == '-' {
+                    let uuid_end = try_match_uuid(src, pos)
+                    if uuid_end > 0 {
+                        if pos > lit_start { w.push_bytes(src[lit_start..pos]) }
+                        w.push_bytes("<UUID>")
+                        pos = uuid_end
+                        lit_start = uuid_end
+                        continue
+                    }
+                }
+                let word_end = scan_word_end(src, pos + 1)
+                if word_end - pos >= 8 && try_match_hex(src, pos, word_end) {
+                    if pos > lit_start { w.push_bytes(src[lit_start..pos]) }
+                    w.push_bytes("<HEX>")
+                    pos = word_end
+                    lit_start = word_end
+                    continue
+                }
+                if do_classify && !(sev is .Error) && word_end - pos >= 3 {
+                    sev = classify_word(src, pos, word_end, sev)
+                }
+                pos = word_end
+                continue
+            }
+
+            let word_end = scan_word_end(src, pos + 1)
+            if do_classify && !(sev is .Error) && word_end - pos >= 3 {
+                sev = classify_word(src, pos, word_end, sev)
+            }
+            pos = word_end
+        }
+
+        if lit_start < n {
+            w.push_bytes(src[lit_start..n])
+        }
+    }
+    sev
+}
+
+/// Normalize volatile tokens in a single log line (`<TS>`, `<UUID>`, `<IP>`, `<HEX>`, `<NUM>`).
+priv fn normalize_line(line: str) -> str {
+    let raw: [u8] = line
+    let dst = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    let _ = normalize_and_classify_into(raw, false, mut dst)
+    std.text.from_utf8_lossy(dst.view_of())
+}
+
+/// Classify plain text severity using zero-regex word scanning.
+@overflow(wrap)
+priv fn classify_text_severity(text: str) -> Severity {
+    let b: [u8] = text
+    let n = b.len()
+    let sev: Severity = .Info
+    let pos: u64 = 0
+    while pos < n {
+        if !is_word(b[pos]) {
+            pos += 1
+            continue
+        }
+        let we = scan_word_end(b, pos + 1)
+        sev = classify_word(b, pos, we, sev)
+        if sev is .Error {
+            return .Error
+        }
+        pos = we
+    }
+    sev
+}
+
+// ============================================================================
+// Single-pass zero-alloc JSONL prober (eliminates 2x-3x DOM re-parse)
+// ============================================================================
+
+/// Map an explicit JSONL level byte slice to a Severity (case-insensitive).
+priv fn parse_json_level_bytes(lvl: [u8]) -> Option<Severity> {
+    let n = lvl.len()
+    if n < 2 || n > 9 {
+        return .None
+    }
+    let c0 = lvl[0] | 0x20u8
+    if c0 == 'e' {
+        if n == 5 && (eq_ci_at(lvl, 0, "error") || eq_ci_at(lvl, 0, "emerg")) { return .Some(.Error) }
+        if n == 3 && eq_ci_at(lvl, 0, "err") { return .Some(.Error) }
+        if n == 9 && eq_ci_at(lvl, 0, "emergency") { return .Some(.Error) }
+    } else if c0 == 'w' {
+        if n == 4 && eq_ci_at(lvl, 0, "warn") { return .Some(.Warn) }
+        if n == 7 && eq_ci_at(lvl, 0, "warning") { return .Some(.Warn) }
+        if n == 3 && eq_ci_at(lvl, 0, "wrn") { return .Some(.Warn) }
+    } else if c0 == 'i' {
+        if n == 4 && eq_ci_at(lvl, 0, "info") { return .Some(.Info) }
+        if n == 3 && eq_ci_at(lvl, 0, "inf") { return .Some(.Info) }
+    } else if c0 == 'f' {
+        if n == 5 && eq_ci_at(lvl, 0, "fatal") { return .Some(.Error) }
+    } else if c0 == 'p' {
+        if n == 5 && eq_ci_at(lvl, 0, "panic") { return .Some(.Error) }
+    } else if c0 == 'c' {
+        if n == 4 && eq_ci_at(lvl, 0, "crit") { return .Some(.Error) }
+        if n == 8 && eq_ci_at(lvl, 0, "critical") { return .Some(.Error) }
+    } else if c0 == 'a' {
+        if n == 5 && eq_ci_at(lvl, 0, "alert") { return .Some(.Error) }
+    } else if c0 == 'd' {
+        if n == 5 && eq_ci_at(lvl, 0, "debug") { return .Some(.Info) }
+        if n == 3 && eq_ci_at(lvl, 0, "dbg") { return .Some(.Info) }
+    } else if c0 == 't' {
+        if n == 5 && eq_ci_at(lvl, 0, "trace") { return .Some(.Info) }
+    } else if c0 == 'n' {
+        if n == 6 && eq_ci_at(lvl, 0, "notice") { return .Some(.Info) }
+    } else if c0 == 'o' {
+        if n == 2 && eq_ci_at(lvl, 0, "ok") { return .Some(.Info) }
+    }
+    .None
+}
+
+/// Map numeric pino/bunyan log levels (40=warn, 50+=error).
+@inline(always)
+priv fn parse_json_level_num(n: i64) -> Option<Severity> {
+    if n >= 50 {
+        .Some(.Error)
+    } else if n >= 40 {
+        .Some(.Warn)
+    } else if n >= 0 {
+        .Some(.Info)
+    } else {
+        .None
+    }
+}
+
+/// Classify a JSON object key into one of our 34 target key IDs:
+///   0..9   = msg_keys (priority order)
+///   10..18 = err_keys (priority order)
+///   19..29 = level_keys (priority order)
+///   30..33 = status_keys (priority order)
+///   255    = non-target key
+@inline(always)
+priv fn match_json_key_id(k: [u8]) -> u64 {
+    let n = k.len()
+    if n < 3 || n > 13 {
+        return 255
+    }
+    let c0 = k[0]
+    if n == 3 {
+        if c0 == 'm' && k[1] == 's' && k[2] == 'g' { return 0 }
+        if c0 == 'M' {
+            if k[1] == 'S' && k[2] == 'G' { return 1 }
+            if k[1] == 's' && k[2] == 'g' { return 2 }
+        }
+        if c0 == 'e' && k[1] == 'r' && k[2] == 'r' { return 13 }
+        if c0 == 'E' {
+            if k[1] == 'R' && k[2] == 'R' { return 14 }
+            if k[1] == 'r' && k[2] == 'r' { return 15 }
+        }
+        if c0 == 'l' && k[1] == 'v' && k[2] == 'l' { return 25 }
+        if c0 == 'L' && k[1] == 'V' && k[2] == 'L' { return 26 }
+        return 255
+    }
+    if n == 5 {
+        if c0 == 'l' && eq_bytes(k, "level") { return 19 }
+        if c0 == 'L' {
+            if eq_bytes(k, "LEVEL") { return 20 }
+            if eq_bytes(k, "Level") { return 21 }
+        }
+        if c0 == 'e' {
+            if eq_bytes(k, "error") { return 10 }
+            if eq_bytes(k, "event") { return 9 }
+        }
+        if c0 == 'E' {
+            if eq_bytes(k, "ERROR") { return 11 }
+            if eq_bytes(k, "Error") { return 12 }
+        }
+        return 255
+    }
+    if n == 7 {
+        if c0 == 'm' && eq_bytes(k, "message") { return 3 }
+        if c0 == 'M' {
+            if eq_bytes(k, "MESSAGE") { return 4 }
+            if eq_bytes(k, "Message") { return 5 }
+        }
+        return 255
+    }
+    if n == 6 {
+        if c0 == 's' && eq_bytes(k, "status") { return 30 }
+        if c0 == 'd' && eq_bytes(k, "detail") { return 7 }
+        if c0 == 'r' && eq_bytes(k, "reason") { return 8 }
+        return 255
+    }
+    if n == 4 {
+        if c0 == 't' && eq_bytes(k, "text") { return 6 }
+        return 255
+    }
+    if n == 8 {
+        if c0 == 's' && eq_bytes(k, "severity") { return 22 }
+        if c0 == 'S' {
+            if eq_bytes(k, "SEVERITY") { return 23 }
+            if eq_bytes(k, "Severity") { return 24 }
+        }
+        if c0 == 'l' {
+            if eq_bytes(k, "loglevel") { return 28 }
+            if eq_bytes(k, "logLevel") { return 29 }
+        }
+        return 255
+    }
+    if n == 9 {
+        if c0 == 'e' && eq_bytes(k, "exception") { return 16 }
+        if c0 == 'E' && eq_bytes(k, "Exception") { return 17 }
+        if c0 == 'l' && eq_bytes(k, "log.level") { return 27 }
+        return 255
+    }
+    if n == 10 {
+        if c0 == 's' && eq_bytes(k, "statusCode") { return 32 }
+        return 255
+    }
+    if n == 11 {
+        if c0 == 's' && eq_bytes(k, "status_code") { return 31 }
+        if c0 == 'h' && eq_bytes(k, "http_status") { return 33 }
+        return 255
+    }
+    if n == 13 && c0 == 'e' && eq_bytes(k, "error.message") {
+        return 18
+    }
+    255
+}
+
+/// Result of single-pass JSONL probing on a trimmed line.
+@derive(Copy)
+priv enum JsonProbeResult {
+    /// Not a valid JSON object `{...}`.
+    NotJson,
+    /// Valid JSON object; message bytes are in `msg_scratch` (if `use_scratch`) or `raw[lo..hi]`.
+    JsonObj {
+        sev_known: bool,
+        sev: Severity,
+        use_scratch: bool,
+        slice_lo: u64,
+        slice_hi: u64,
+    },
+}
+
+/// Fallback DOM-based extractor used only when a JSON object has escaped or duplicate target keys.
+priv fn probe_json_dom_fallback(trimmed: [u8], mut msg_scratch: std.bytes.Bytes) -> JsonProbeResult {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse_bytes(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(val) = parsed else {
+        return .NotJson
+    }
+    if !val.is_object() {
+        return .NotJson
+    }
+
+    let msg_keys: [str; 10] = [
+        "msg", "MSG", "Msg",
+        "message", "MESSAGE", "Message",
+        "text", "detail", "reason", "event",
+    ]
+    let err_keys: [str; 9] = [
+        "error", "ERROR", "Error",
+        "err", "ERR", "Err",
+        "exception", "Exception", "error.message",
+    ]
+    let msg_opt: Option<str> = .None
+    for k in msg_keys {
+        if val.get_view(k) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                let tr = s.trim()
+                if !tr.is_empty() {
+                    msg_opt = .Some(tr)
+                    break
+                }
+            }
+        }
+    }
+    let err_opt: Option<str> = .None
+    for k in err_keys {
+        if val.get_view(k) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                let tr = s.trim()
+                if !tr.is_empty() {
+                    err_opt = .Some(tr)
+                    break
+                }
+            }
+        }
+    }
+
+    msg_scratch.clear()
+    let has_msg_bytes = match msg_opt {
+        .Some(m) => match err_opt {
+            .Some(e) => {
+                if m.contains(e) {
+                    msg_scratch.push_str(m)
+                } else {
+                    msg_scratch.push_str(m)
+                    msg_scratch.push_str(": ")
+                    msg_scratch.push_str(e)
+                }
+                true
+            },
+            .None => {
+                msg_scratch.push_str(m)
+                true
+            },
+        },
+        .None => match err_opt {
+            .Some(e) => {
+                msg_scratch.push_str(e)
+                true
+            },
+            .None => false,
+        },
+    }
+
+    let lvl_keys: [str; 11] = [
+        "level", "LEVEL", "Level",
+        "severity", "SEVERITY", "Severity",
+        "lvl", "LVL",
+        "log.level", "loglevel", "logLevel",
+    ]
+    let sev_opt: Option<Severity> = .None
+    for k in lvl_keys {
+        if val.get_view(k) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                let tr = s.trim()
+                let tb: [u8] = tr
+                if parse_json_level_bytes(tb) is .Some(sv) {
+                    sev_opt = .Some(sv)
+                    break
+                }
+            } else if v.as_i64() is .Some(num) {
+                if parse_json_level_num(num) is .Some(sv) {
+                    sev_opt = .Some(sv)
+                    break
+                }
+            }
+        }
+    }
+    if sev_opt.is_none() {
+        let status_keys: [str; 4] = ["status", "status_code", "statusCode", "http_status"]
+        for sk in status_keys {
+            if val.get_view(sk) is .Some(sv) {
+                if sv.as_i64() is .Some(code) {
+                    if code >= 500 && code <= 599 {
+                        sev_opt = .Some(.Error)
+                        break
+                    } else if code >= 400 && code <= 499 {
+                        sev_opt = .Some(.Warn)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let sev_known: bool = match sev_opt {
+        .Some(_) => true,
+        .None => err_opt.is_some(),
+    }
+    let sev: Severity = match sev_opt {
+        .Some(s) => s,
+        .None => if err_opt.is_some() { .Error } else { .Info },
+    }
+    if has_msg_bytes {
+        .JsonObj { sev_known: sev_known, sev: sev, use_scratch: true, slice_lo: 0, slice_hi: 0 }
+    } else {
+        .JsonObj { sev_known: sev_known, sev: sev, use_scratch: false, slice_lo: 0, slice_hi: trimmed.len() }
+    }
+}
+
+/// Probe a trimmed line once via zero-alloc `std.json.Cursor`.
+/// Caller ensures `trimmed.len() >= 2 && trimmed[0] == '{' && trimmed[trimmed.len() - 1] == '}'`.
+@overflow(wrap)
+priv fn probe_json_line(trimmed: [u8], mut msg_scratch: std.bytes.Bytes) -> JsonProbeResult {
+    let c = std.json.Cursor.new(trimmed)
+    let seen_mask: u64 = 0
+    let need_fallback: bool = false
+
+    let best_msg_rank: u64 = 255
+    let best_msg_lo: u64 = 0
+    let best_msg_hi: u64 = 0
+    let best_msg_escaped: bool = false
+    let best_msg_str: str = ""
+
+    let best_err_rank: u64 = 255
+    let best_err_lo: u64 = 0
+    let best_err_hi: u64 = 0
+    let best_err_escaped: bool = false
+    let best_err_str: str = ""
+
+    let best_lvl_rank: u64 = 255
+    let best_lvl: Option<Severity> = .None
+
+    let best_status_rank: u64 = 255
+    let best_status: Option<Severity> = .None
+
+    let ok: bool = try {
+        while true {
+            let field_opt = c.next_field()?
+            let .Some(f) = field_opt else {
+                break
+            }
+            if std.bytes.find_byte(f.key_raw, 0, f.key_raw.len(), '\\') < f.key_raw.len() {
+                need_fallback = true
+                break
+            }
+            let kid = match_json_key_id(f.key_raw)
+            if kid == 255 {
+                continue
+            }
+            let bit = 1u64 << kid
+            if (seen_mask & bit) != 0 {
+                need_fallback = true
+                break
+            }
+            seen_mask = seen_mask | bit
+
+            if kid < 10 {
+                if kid < best_msg_rank {
+                    if f.value.kind()? is .Str {
+                        let raw_s = f.value.as_str_raw()?
+                        if std.bytes.find_byte(raw_s, 0, raw_s.len(), '\\') == raw_s.len() {
+                            let tr = std.bytes.trim_ascii(raw_s)
+                            if tr.len() > 0 {
+                                // Compute byte offsets within `trimmed` using cursor offset.
+                                // Since `raw_s` is inside `f.value.raw()` inside `trimmed`, compute exact span:
+                                let val_raw = f.value.raw()?
+                                // Find offset of `tr` inside `trimmed` using `c.offset() - val_raw.len()`.
+                                // `c.offset()` points right after `val_raw`!
+                                let val_start = c.offset() - val_raw.len()
+                                let inner_start = val_start + 1
+                                let lead = trim_start_offset(raw_s)
+                                best_msg_rank = kid
+                                best_msg_lo = inner_start + lead
+                                best_msg_hi = best_msg_lo + tr.len()
+                                best_msg_escaped = false
+                            }
+                        } else {
+                            let dec = f.value.as_str()?
+                            let tr_s = dec.trim()
+                            if !tr_s.is_empty() {
+                                best_msg_rank = kid
+                                best_msg_str = move tr_s
+                                best_msg_escaped = true
+                            }
+                        }
+                    }
+                }
+            } else if kid < 19 {
+                let rank = kid - 10
+                if rank < best_err_rank {
+                    if f.value.kind()? is .Str {
+                        let raw_s = f.value.as_str_raw()?
+                        if std.bytes.find_byte(raw_s, 0, raw_s.len(), '\\') == raw_s.len() {
+                            let tr = std.bytes.trim_ascii(raw_s)
+                            if tr.len() > 0 {
+                                let val_raw = f.value.raw()?
+                                let val_start = c.offset() - val_raw.len()
+                                let inner_start = val_start + 1
+                                let lead = trim_start_offset(raw_s)
+                                best_err_rank = rank
+                                best_err_lo = inner_start + lead
+                                best_err_hi = best_err_lo + tr.len()
+                                best_err_escaped = false
+                            }
+                        } else {
+                            let dec = f.value.as_str()?
+                            let tr_s = dec.trim()
+                            if !tr_s.is_empty() {
+                                best_err_rank = rank
+                                best_err_str = move tr_s
+                                best_err_escaped = true
+                            }
+                        }
+                    }
+                }
+            } else if kid < 30 {
+                let rank = kid - 19
+                if rank < best_lvl_rank {
+                    let vk = f.value.kind()?
+                    if vk is .Str {
+                        let raw_s = f.value.as_str_raw()?
+                        if std.bytes.find_byte(raw_s, 0, raw_s.len(), '\\') == raw_s.len() {
+                            let tr = std.bytes.trim_ascii(raw_s)
+                            if parse_json_level_bytes(tr) is .Some(sv) {
+                                best_lvl_rank = rank
+                                best_lvl = .Some(sv)
+                            }
+                        } else {
+                            let dec = f.value.as_str()?
+                            let tr_s = dec.trim()
+                            let tb: [u8] = tr_s
+                            if parse_json_level_bytes(tb) is .Some(sv) {
+                                best_lvl_rank = rank
+                                best_lvl = .Some(sv)
+                            }
+                        }
+                    } else if vk is .Number {
+                        let num_opt: Option<i64> = try {
+                            .Some(f.value.as_i64()?)
+                        } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        if num_opt is .Some(num) {
+                            if parse_json_level_num(num) is .Some(sv) {
+                                best_lvl_rank = rank
+                                best_lvl = .Some(sv)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let rank = kid - 30
+                if rank < best_status_rank {
+                    if f.value.kind()? is .Number {
+                        let code_opt: Option<i64> = try {
+                            .Some(f.value.as_i64()?)
+                        } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        if code_opt is .Some(code) {
+                            if code >= 500 && code <= 599 {
+                                best_status_rank = rank
+                                best_status = .Some(.Error)
+                            } else if code >= 400 && code <= 499 {
+                                best_status_rank = rank
+                                best_status = .Some(.Warn)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        need_fallback || c.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+
+    if !ok {
+        return .NotJson
+    }
+    if need_fallback {
+        return probe_json_dom_fallback(trimmed, mut msg_scratch)
+    }
+
+    let has_msg = best_msg_rank < 255
+    let has_err = best_err_rank < 255
+
+    let sev_opt: Option<Severity> = match best_lvl {
+        .Some(s) => .Some(s),
+        .None => best_status,
+    }
+    let sev_known: bool = match sev_opt {
+        .Some(_) => true,
+        .None => has_err,
+    }
+    let sev: Severity = match sev_opt {
+        .Some(s) => s,
+        .None => if has_err { .Error } else { .Info },
+    }
+
+    if has_msg && !has_err {
+        if !best_msg_escaped {
+            return .JsonObj {
+                sev_known: sev_known,
+                sev: sev,
+                use_scratch: false,
+                slice_lo: best_msg_lo,
+                slice_hi: best_msg_hi,
+            }
+        }
+        msg_scratch.clear()
+        msg_scratch.push_str(best_msg_str)
+        return .JsonObj { sev_known: sev_known, sev: sev, use_scratch: true, slice_lo: 0, slice_hi: 0 }
+    }
+    if !has_msg && has_err {
+        if !best_err_escaped {
+            return .JsonObj {
+                sev_known: sev_known,
+                sev: sev,
+                use_scratch: false,
+                slice_lo: best_err_lo,
+                slice_hi: best_err_hi,
+            }
+        }
+        msg_scratch.clear()
+        msg_scratch.push_str(best_err_str)
+        return .JsonObj { sev_known: sev_known, sev: sev, use_scratch: true, slice_lo: 0, slice_hi: 0 }
+    }
+    if has_msg && has_err {
+        let m_bytes: [u8] = if best_msg_escaped {
+            let b: [u8] = best_msg_str
+            b
+        } else {
+            trimmed[best_msg_lo..best_msg_hi]
+        }
+        let e_bytes: [u8] = if best_err_escaped {
+            let b: [u8] = best_err_str
+            b
+        } else {
+            trimmed[best_err_lo..best_err_hi]
+        }
+        if std.bytes.find(m_bytes, 0, m_bytes.len(), e_bytes) < m_bytes.len() {
+            if !best_msg_escaped {
+                return .JsonObj {
+                    sev_known: sev_known,
+                    sev: sev,
+                    use_scratch: false,
+                    slice_lo: best_msg_lo,
+                    slice_hi: best_msg_hi,
+                }
+            }
+            msg_scratch.clear()
+            msg_scratch.push_bytes(m_bytes)
+            return .JsonObj { sev_known: sev_known, sev: sev, use_scratch: true, slice_lo: 0, slice_hi: 0 }
+        }
+        msg_scratch.clear()
+        msg_scratch.push_bytes(m_bytes)
+        msg_scratch.push_str(": ")
+        msg_scratch.push_bytes(e_bytes)
+        return .JsonObj { sev_known: sev_known, sev: sev, use_scratch: true, slice_lo: 0, slice_hi: 0 }
+    }
+
+    .JsonObj {
+        sev_known: sev_known,
+        sev: sev,
+        use_scratch: false,
+        slice_lo: 0,
+        slice_hi: trimmed.len(),
+    }
+}
+
+/// Count leading ASCII whitespace bytes in `b` (matches `std.bytes.trim_ascii_start`).
+@inline(always)
+@overflow(wrap)
+priv fn trim_start_offset(b: [u8]) -> u64 {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == ' ' || (c >= 9u8 && c <= 13u8) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+// ============================================================================
+// Sample capping and stack-continuation detection (byte-slice zero-alloc)
+// ============================================================================
+
+/// Cap a sample string cleanly to at most 180 UTF-8 bytes without splitting a scalar.
+pub fn cap_sample(s: str) -> str {
+    bcore.cap_utf8(s, 180)
+}
+
+/// Reconstruct the capped sample string lazily from `raw[start..end]` for a winning group.
+priv fn build_group_sample(raw: [u8], m: GroupMeta, keep_ansi: bool) -> str {
+    let line_slice = raw[m.sample_start..m.sample_end]
+    let clean_str: str = if keep_ansi {
+        std.text.from_utf8_lossy(line_slice)
+    } else if (m.sample_pending is .None) && ansi.find_control(line_slice, 0, line_slice.len()) == line_slice.len() {
+        std.text.from_utf8_lossy(line_slice)
+    } else {
+        let tmp = std.bytes.Bytes.with_capacity(line_slice.len())
+        let pend = m.sample_pending
+        ansi.strip_into(line_slice, mut pend, .All, mut tmp)
+        std.text.from_utf8_lossy(tmp.view_of())
+    }
+    let trimmed = clean_str.trim()
+    cap_sample(trimmed)
+}
+
+/// Returns true if `b[off..]` begins with `HH:MM:SS` followed by a valid delimiter or end.
+@inline(always)
+priv fn has_hms_at(b: [u8], off: u64) -> bool {
+    let n = b.len()
+    if off + 8 > n {
+        return false
+    }
+    if !is_ascii_digit(b[off]) || !is_ascii_digit(b[off + 1]) { return false }
+    if b[off + 2] != ':' { return false }
+    if !is_ascii_digit(b[off + 3]) || !is_ascii_digit(b[off + 4]) { return false }
+    if b[off + 5] != ':' { return false }
+    if !is_ascii_digit(b[off + 6]) || !is_ascii_digit(b[off + 7]) { return false }
+    if off + 8 == n {
+        return true
+    }
+    let next = b[off + 8]
+    next == ' ' || next == '\t' || next == '.' || next == ',' || next == ']' || next == ')' || next == 'Z' || next == 'z' || next == '+' || next == '-'
+}
+
+/// Returns true if `b` begins with a log timestamp (ISO-8601, `YYYY/MM/DD HH:MM:SS`,
+/// bare `HH:MM:SS`, or syslog `Mon DD HH:MM:SS`, optionally enclosed in `[` or `(`).
+priv fn starts_with_timestamp_bytes(b: [u8]) -> bool {
+    let n = b.len()
+    if n < 8 {
+        return false
+    }
+    let off: u64 = if b[0] == '[' || b[0] == '(' { 1 } else { 0 }
+    if off + 19 <= n
+        && is_ascii_digit(b[off])
+        && is_ascii_digit(b[off + 1])
+        && is_ascii_digit(b[off + 2])
+        && is_ascii_digit(b[off + 3])
+        && (b[off + 4] == '-' || b[off + 4] == '/')
+        && is_ascii_digit(b[off + 5])
+        && is_ascii_digit(b[off + 6])
+        && b[off + 7] == b[off + 4]
+        && is_ascii_digit(b[off + 8])
+        && is_ascii_digit(b[off + 9])
+        && (b[off + 10] == 'T' || b[off + 10] == 't' || b[off + 10] == ' ')
+        && has_hms_at(b, off + 11)
+    {
+        return true
+    }
+    if has_hms_at(b, off) {
+        return true
+    }
+    if off + 15 <= n
+        && is_ascii_alpha(b[off])
+        && is_ascii_alpha(b[off + 1])
+        && is_ascii_alpha(b[off + 2])
+        && b[off + 3] == ' '
+        && (b[off + 4] == ' ' || is_ascii_digit(b[off + 4]))
+        && is_ascii_digit(b[off + 5])
+        && b[off + 6] == ' '
+        && has_hms_at(b, off + 7)
+    {
+        return true
+    }
+    false
+}
+
+/// Returns true if `b` begins with `<digits>: ` (e.g. Rust backtrace frame `0: rust_begin_unwind`).
+priv fn starts_with_numbered_frame_bytes(b: [u8]) -> bool {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n && is_ascii_digit(b[i]) {
+        i += 1
+    }
+    i > 0 && i + 1 < n && b[i] == ':' && b[i + 1] == ' '
+}
+
+/// Returns true if a non-empty non-JSON line looks like a stack trace continuation frame
+/// and is NOT itself a new timestamped log entry.
+priv fn is_stack_continuation_bytes(clean: [u8], trimmed: [u8]) -> bool {
+    if starts_with_timestamp_bytes(trimmed) {
+        return false
+    }
+    let rlen = clean.len()
+    if rlen >= 1 && clean[0] == '\t' {
+        return true
+    }
+    if rlen >= 2 && clean[0] == ' ' && (clean[1] == ' ' || clean[1] == '\t') {
+        return true
+    }
+    starts_with_bytes(trimmed, "at ")
+        || starts_with_bytes(trimmed, "File \"")
+        || starts_with_bytes(trimmed, "Traceback")
+        || starts_with_bytes(trimmed, "Caused by:")
+        || starts_with_bytes(trimmed, "stack backtrace:")
+        || starts_with_bytes(trimmed, "note:")
+        || starts_with_numbered_frame_bytes(trimmed)
+}
+
+/// Returns true for Rust 1.73+ two-line panic headers ending in `panicked at ...:`.
+priv fn is_rust_panic_header_bytes(trimmed: [u8]) -> bool {
+    let n = trimmed.len()
+    if n < 13 || trimmed[n - 1] != ':' {
+        return false
+    }
+    std.bytes.find(trimmed, 0, n, "panicked at ") < n
+}
+
+/// Returns true if `trimmed` begins with an explicit log level prefix.
+priv fn starts_with_level_tag_bytes(trimmed: [u8]) -> bool {
+    let n = trimmed.len()
+    if n < 4 {
+        return false
+    }
+    let off: u64 = if trimmed[0] == '[' { 1 } else { 0 }
+    if off + 4 > n {
+        return false
+    }
+    let sub = trimmed[off..n]
+    starts_with_bytes(sub, "INFO")
+        || starts_with_bytes(sub, "WARN")
+        || starts_with_bytes(sub, "ERROR")
+        || starts_with_bytes(sub, "FATAL")
+        || starts_with_bytes(sub, "DEBUG")
+        || starts_with_bytes(sub, "TRACE")
+}
+
+// ============================================================================
+// Exact group ordering & Top-K heap selection
+// ============================================================================
+
+/// Returns true if group `a` ranks strictly ahead of group `b` (higher severity, higher count,
+/// earlier `first_line`). Because `first_line` is unique per group, this is a strict total order.
+@inline(always)
+priv fn group_ranks_before(a: GroupMeta, b: GroupMeta) -> bool {
+    let ra = severity_rank(a.severity)
+    let rb = severity_rank(b.severity)
+    if ra != rb {
+        return ra > rb
+    }
+    if a.count != b.count {
+        return a.count > b.count
+    }
+    a.first_line < b.first_line
+}
+
+/// Sift up in a min-heap where the root (`heap[0]`) is the WORST ranked element in the top-K.
+priv fn heap_sift_up(mut heap: [u64], vals: [GroupMeta], start_pos: u64) {
+    let pos = start_pos
+    while pos > 0 {
+        let parent = (pos - 1) >> 1
+        // Worst element goes to the root: `heap[pos]` is worse than `heap[parent]` iff parent ranks before pos.
+        if group_ranks_before(vals[heap[parent]], vals[heap[pos]]) {
+            let tmp = heap[parent]
+            heap[parent] = heap[pos]
+            heap[pos] = tmp
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+/// Sift down from root in a min-heap where the root (`heap[0]`) is the WORST ranked element.
+priv fn heap_sift_down(mut heap: [u64], vals: [GroupMeta], len: u64) {
+    let pos: u64 = 0
+    while true {
+        let left = (pos << 1) + 1
+        if left >= len {
+            break
+        }
+        let right = left + 1
+        // Pick the WORSE child (the one that ranks AFTER the other).
+        let worst = if right < len && group_ranks_before(vals[heap[left]], vals[heap[right]]) {
+            right
+        } else {
+            left
+        }
+        if group_ranks_before(vals[heap[pos]], vals[heap[worst]]) {
+            let tmp = heap[pos]
+            heap[pos] = heap[worst]
+            heap[worst] = tmp
+            pos = worst
+        } else {
+            break
+        }
+    }
+}
+
+// ============================================================================
+// Core triage entry points (L1-tiled sequential + parallel multi-worker chunking)
+// ============================================================================
+
+/// Per-chunk partial triage state produced by `triage_range` and merged in order.
+priv struct ChunkState {
+    priv groups: std.SecureMap<Vec<u8>, GroupMeta>,
+    priv total_lines: u64,
+    priv non_empty: u64,
+    priv error_lines: u64,
+    priv warn_lines: u64,
+    priv folded_lines: u64,
+    priv end_pending_none: bool,
+}
+
+/// Process a byte subrange `raw[range_start..range_end]` aligned to newline boundaries.
+/// Uses L1-tiled AVX2 scanning for ESC/non-ASCII fast-skip and zero-alloc dedup on duplicates.
+@overflow(wrap)
+priv fn triage_range(
+    raw: [u8],
+    range_start: u64,
+    range_end: u64,
+    opts: TriageOptions,
+    key: std.crypto.SipKey,
+) -> ChunkState requires range_start <= range_end && range_end <= raw.len {
+    let pending: ansi.Pending = .None
+    let stripped_line = std.bytes.Bytes.with_capacity(256)
+    let msg_scratch = std.bytes.Bytes.with_capacity(256)
+    let key_buf = std.bytes.Bytes.with_capacity(512)
+    let groups: std.SecureMap<Vec<u8>, GroupMeta> = std.SecureMap.with_key_and_capacity(key, 64)
+
+    let total_lines: u64 = 0
+    let non_empty: u64 = 0
+    let error_lines: u64 = 0
+    let warn_lines: u64 = 0
+    let folded_lines: u64 = 0
+    let last_event_sev: Option<Severity> = .None
+    let last_group_idx: Option<u64> = .None
+    let expect_panic_payload: bool = false
+
+    // L1-tiled combined ESC/non-ASCII cursor keeps the scan completely inside L1d cache.
+    let tile_scanned_end: u64 = range_start
+    let next_special: u64 = range_start
+
+    let pos: u64 = range_start
+    while pos < range_end {
+        let start = pos
+        let nl = std.bytes.find_byte(raw, pos, range_end, '\n')
+        let end = nl
+        pos = if nl < range_end { nl + 1 } else { range_end }
+        if end > start && raw[end - 1] == '\r' {
+            end -= 1
+        }
+        total_lines += 1
+
+        // Advance L1 tile scan only when `end` crosses the already-scanned tile boundary.
+        if end > tile_scanned_end {
+            let new_tile_end = if start + SPECIAL_TILE < range_end { start + SPECIAL_TILE } else { range_end }
+            let scan_to = if end > new_tile_end { end } else { new_tile_end }
+            let scan_from = if tile_scanned_end > start { tile_scanned_end } else { start }
+            if next_special >= tile_scanned_end {
+                next_special = find_esc_or_non_ascii(raw, scan_from, scan_to)
+            }
+            tile_scanned_end = scan_to
+        }
+
+        let line_slice = raw[start..end]
+        let pending_before = pending
+        let has_special = next_special < end
+        let used_stripped: bool = false
+        if !opts.keep_ansi {
+            if !(pending is .None) || has_special {
+                if !(pending is .None) || ansi.find_control(line_slice, 0, line_slice.len()) < line_slice.len() {
+                    stripped_line.clear()
+                    ansi.strip_into(line_slice, mut pending, .All, mut stripped_line)
+                    used_stripped = true
+                }
+            }
+        }
+        let clean_raw: [u8] = if used_stripped { stripped_line.view_of() } else { line_slice }
+
+        // Fast-path UTF-8 check: if `!has_special && !used_stripped`, line is 100% pure ASCII!
+        let lossy_str: str = ""
+        let used_lossy: bool = false
+        if has_special {
+            let non_ascii_pos = std.bytes.find_non_ascii(clean_raw, 0, clean_raw.len())
+            if non_ascii_pos < clean_raw.len() {
+                let valid_utf8: bool = try {
+                    std.bytes.validate_utf8(clean_raw)?
+                    true
+                } catch {
+                    std.Malformed { .. } => false,
+                }
+                if !valid_utf8 {
+                    lossy_str = std.text.from_utf8_lossy(clean_raw)
+                    used_lossy = true
+                }
+            }
+            // Refresh `next_special` inside the current L1 tile past this line.
+            if pos < tile_scanned_end {
+                next_special = find_esc_or_non_ascii(raw, pos, tile_scanned_end)
+            } else {
+                next_special = tile_scanned_end
+            }
+        }
+        let clean_bytes: [u8] = if used_lossy {
+            let b: [u8] = lossy_str
+            b
+        } else {
+            clean_raw
+        }
+
+        let trimmed = std.bytes.trim_ascii(clean_bytes)
+        if trimmed.len() == 0 {
+            expect_panic_payload = false
+            continue
+        }
+        non_empty += 1
+
+        // Probe JSONL at most ONCE per `{...}` line (eliminates 2x-3x DOM re-parse).
+        let tlen = trimmed.len()
+        let json_probe: JsonProbeResult = if tlen >= 2 && trimmed[0] == '{' && trimmed[tlen - 1] == '}' {
+            probe_json_line(trimmed, mut msg_scratch)
+        } else {
+            .NotJson
+        }
+
+        let is_json = !(json_probe is .NotJson)
+        let can_fold = match last_event_sev {
+            .Some(.Error) | .Some(.Warn) => last_group_idx.is_some(),
+            _ => false,
+        }
+        let fold_panic_payload = expect_panic_payload
+            && can_fold
+            && !is_json
+            && !starts_with_timestamp_bytes(trimmed)
+            && !starts_with_level_tag_bytes(trimmed)
+        expect_panic_payload = false
+
+        if !is_json && can_fold && (is_stack_continuation_bytes(clean_bytes, trimmed) || fold_panic_payload) {
+            if last_group_idx is .Some(prev_idx) {
+                let vals_mut = groups.values_view_mut()
+                vals_mut[prev_idx].folded_lines += 1
+                vals_mut[prev_idx].last_line = total_lines
+                folded_lines += 1
+                continue
+            }
+        }
+
+        // Build deduplication key `E:<normalized>` directly in reusable `key_buf` (zero alloc on dupes).
+        key_buf.clear()
+        key_buf.push_byte('I')
+        key_buf.push_byte(':')
+
+        let line_sev: Severity = match json_probe {
+            .NotJson => normalize_and_classify_into(trimmed, true, mut key_buf),
+            .JsonObj { sev_known, sev, use_scratch, slice_lo, slice_hi } => {
+                let msg_bytes: [u8] = if use_scratch {
+                    msg_scratch.view_of()
+                } else {
+                    trimmed[slice_lo..slice_hi]
+                }
+                if sev_known {
+                    let _ = normalize_and_classify_into(msg_bytes, false, mut key_buf)
+                    sev
+                } else {
+                    normalize_and_classify_into(msg_bytes, true, mut key_buf)
+                }
+            },
+        }
+        key_buf.set(0, severity_prefix_byte(line_sev))
+
+        match line_sev {
+            .Error => { error_lines += 1 },
+            .Warn => { warn_lines += 1 },
+            .Info => {},
+        }
+
+        let key_slice = key_buf.view_of()
+        let group_idx: u64 = if groups.index_of_slice_opt(key_slice) is .Some(idx) {
+            let vals_mut = groups.values_view_mut()
+            vals_mut[idx].count += 1
+            vals_mut[idx].last_line = total_lines
+            idx
+        } else {
+            let kb = std.bytes.Bytes.with_capacity(key_slice.len())
+            kb.push_bytes(key_slice)
+            let owned_key = std.bytes.Bytes.into_vec(move kb)
+            groups.put(move owned_key, GroupMeta {
+                severity: line_sev,
+                count: 1,
+                first_line: total_lines,
+                last_line: total_lines,
+                folded_lines: 0,
+                sample_start: start,
+                sample_end: end,
+                sample_pending: pending_before,
+            })
+        }
+
+        last_event_sev = .Some(line_sev)
+        last_group_idx = .Some(group_idx)
+        expect_panic_payload = (line_sev == .Error) && is_rust_panic_header_bytes(trimmed)
+    }
+
+    ChunkState {
+        groups: move groups,
+        total_lines: total_lines,
+        non_empty: non_empty,
+        error_lines: error_lines,
+        warn_lines: warn_lines,
+        folded_lines: folded_lines,
+        end_pending_none: pending is .None,
+    }
+}
+
+/// Select top-K groups and materialize templates + samples ONLY for the `shown` winning groups.
+priv fn finalize_report(raw: [u8], state: ChunkState, opts: TriageOptions) -> TriageReport {
+    let unique_total = state.groups.len()
+    let min_rank = severity_rank(opts.min_level)
+    let vals = state.groups.values_view()
+
+    let matched_total: u64 = 0
+    let winners: Vec<u64> = []
+    if opts.top == 0 {
+        for idx in 0..unique_total {
+            if severity_rank(vals[idx].severity) >= min_rank {
+                matched_total += 1
+            }
+        }
+    } else if opts.top <= 256 {
+        let cap_k = opts.top
+        winners = Vec.with_capacity(cap_k)
+        for idx in 0..unique_total {
+            let m = vals[idx]
+            if severity_rank(m.severity) < min_rank {
+                continue
+            }
+            matched_total += 1
+            if winners.len() < cap_k {
+                winners.push(idx)
+                let hlen = winners.len()
+                heap_sift_up(mut winners.items.slice_mut(0, hlen), vals, hlen - 1)
+            } else if group_ranks_before(m, vals[winners[0]]) {
+                let h = winners.items.slice_mut(0, cap_k)
+                h[0] = idx
+                heap_sift_down(mut h, vals, cap_k)
+            }
+        }
+    } else {
+        for idx in 0..unique_total {
+            if severity_rank(vals[idx].severity) >= min_rank {
+                matched_total += 1
+                winners.push(idx)
+            }
+        }
+    }
+
+    winners.sort_by { a, b =>
+        if group_ranks_before(vals[a], vals[b]) {
+            .Less
+        } else if group_ranks_before(vals[b], vals[a]) {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let shown_count = if winners.len() < opts.top { winners.len() } else { opts.top }
+    let keys_view = state.groups.keys_view()
+    let shown_groups: Vec<LogGroup> = Vec.with_capacity(shown_count)
+    for i in 0..shown_count {
+        let idx = winners[i]
+        let m = vals[idx]
+        let kbytes = keys_view[idx].view_of()
+        let template = std.text.from_utf8_lossy(kbytes[2..kbytes.len()])
+        let sample = build_group_sample(raw, m, opts.keep_ansi)
+        shown_groups.push(LogGroup {
+            severity: m.severity,
+            count: m.count,
+            first_line: m.first_line,
+            last_line: m.last_line,
+            folded_lines: m.folded_lines,
+            template: move template,
+            sample: move sample,
+        })
+    }
+
+    let reduction_pct: u64 = if state.non_empty == 0 || unique_total >= state.non_empty {
+        0
+    } else {
+        ((state.non_empty - unique_total) * 100) / state.non_empty
+    }
+
+    let summary = TriageSummary {
+        lines: state.total_lines,
+        non_empty: state.non_empty,
+        unique: unique_total,
+        matched: matched_total,
+        shown: shown_count,
+        errors: state.error_lines,
+        warns: state.warn_lines,
+        folded_lines: state.folded_lines,
+        reduction_pct: reduction_pct,
+    }
+    TriageReport { summary: move summary, groups: move shown_groups }
+}
+
+/// Find a safe chunk split offset at or after `target` where the next line is mathematically
+/// guaranteed never to fold into the prior chunk (valid JSON object, or column-0 timestamp /
+/// explicit level tag, even if prefixed by SGR ANSI escapes).
+priv fn find_safe_split_offset(raw: [u8], target: u64, n: u64, keep_ansi: bool) -> u64 requires target <= n && n <= raw.len {
+    let limit = if target + 65536 < n { target + 65536 } else { n }
+    let nl = std.bytes.find_byte(raw, target, limit, '\n')
+    let p = if nl < limit { nl + 1 } else { return n }
+    let tmp_strip = std.bytes.Bytes.with_capacity(256)
+    let tmp_msg = std.bytes.Bytes.with_capacity(64)
+    while p < limit {
+        let line_nl = std.bytes.find_byte(raw, p, n, '\n')
+        let end = if line_nl > p && raw[line_nl - 1] == '\r' { line_nl - 1 } else { line_nl }
+        if end > p {
+            let line_slice = raw[p..end]
+            let c0 = line_slice[0]
+            if c0 == '{' && line_slice[line_slice.len() - 1] == '}' {
+                if ansi.find_control(line_slice, 0, line_slice.len()) == line_slice.len() {
+                    if !(probe_json_line(line_slice, mut tmp_msg) is .NotJson) {
+                        return p
+                    }
+                }
+            } else if c0 != ' ' && c0 != '\t' && c0 < 0x80u8 {
+                let check_slice: [u8] = if c0 == 0x1Bu8 {
+                    if keep_ansi {
+                        []
+                    } else {
+                        tmp_strip.clear()
+                        let pend: ansi.Pending = .None
+                        ansi.strip_into(line_slice, mut pend, .All, mut tmp_strip)
+                        if pend is .None { tmp_strip.view_of() } else { [] }
+                    }
+                } else {
+                    line_slice
+                }
+                if check_slice.len() > 0 && check_slice[0] != ' ' && check_slice[0] != '\t' {
+                    if starts_with_timestamp_bytes(check_slice) || starts_with_level_tag_bytes(check_slice) {
+                        return p
+                    }
+                }
+            }
+        }
+        if line_nl >= n {
+            break
+        }
+        p = line_nl + 1
+    }
+    n
+}
+
+/// Triage raw log bytes using an explicit SipHash key (pure, deterministic, single-threaded).
+pub fn triage_bytes_with_key(raw: [u8], opts: TriageOptions, key: std.crypto.SipKey) -> TriageReport {
+    let st = triage_range(raw, 0, raw.len(), opts, key)
+    finalize_report(raw, st, opts)
+}
+
+/// Triage raw log bytes across parallel workers when input is large and `Tasks.width() > 1`.
+/// Preserves 100% bit-exact parity with `triage_bytes_with_key` (falling back to single-threaded
+/// if any chunk ends inside an unclosed multi-line ANSI control string).
+pub fn triage_bytes_parallel_with_key(
+    raw: [u8],
+    opts: TriageOptions,
+    key: std.crypto.SipKey,
+) -> TriageReport needs { std.tasks.Tasks } {
+    let n = raw.len()
+    let width = std.tasks.Tasks.width()
+    if n < PARALLEL_MIN_BYTES || width <= 1 {
+        return triage_bytes_with_key(raw, opts, key)
+    }
+
+    let max_workers = if width > 12 { 12 } else { width }
+    let by_size = n / (512u64 * 1024u64)
+    let num_chunks = if by_size < max_workers { by_size } else { max_workers }
+    if num_chunks <= 1 {
+        return triage_bytes_with_key(raw, opts, key)
+    }
+
+    let bounds: Vec<u64> = Vec.with_capacity(num_chunks + 1)
+    bounds.push(0)
+    for k in 1..num_chunks {
+        let target = (n * k) / num_chunks
+        let prev = bounds[bounds.len() - 1]
+        if target <= prev {
+            continue
+        }
+        let split = find_safe_split_offset(raw, target, n, opts.keep_ansi)
+        if split > prev && split < n {
+            bounds.push(split)
+        }
+    }
+    if bounds[bounds.len() - 1] < n {
+        bounds.push(n)
+    }
+
+    let chunk_count = bounds.len() - 1
+    if chunk_count <= 1 {
+        return triage_bytes_with_key(raw, opts, key)
+    }
+
+    let bounds_view = bounds.view_of()
+    let chunks = std.tasks.run_workers(chunk_count) { cid =>
+        triage_range(raw, bounds_view[cid], bounds_view[cid + 1], opts, key)
+    }
+
+    // Verify no interior chunk ended inside an unclosed multi-line ANSI control string.
+    for c in 0..(chunk_count - 1) {
+        if !chunks[c].end_pending_none {
+            return triage_bytes_with_key(raw, opts, key)
+        }
+    }
+
+    // Sum upper-bound unique keys across chunks to avoid repeated rehashing on high-cardinality merges.
+    let est_keys: u64 = 0
+    for c in 0..chunk_count {
+        est_keys += chunks[c].groups.len()
+    }
+
+    let chunks_mut = chunks.items.slice_mut(0, chunk_count)
+    let merged = if est_keys > 1024 && est_keys > chunks_mut[0].groups.len() * 2 {
+        ChunkState {
+            groups: std.SecureMap.with_key_and_capacity(key, est_keys),
+            total_lines: 0,
+            non_empty: 0,
+            error_lines: 0,
+            warn_lines: 0,
+            folded_lines: 0,
+            end_pending_none: true,
+        }
+    } else {
+        let empty_state = ChunkState {
+            groups: std.SecureMap.with_key(key),
+            total_lines: 0,
+            non_empty: 0,
+            error_lines: 0,
+            warn_lines: 0,
+            folded_lines: 0,
+            end_pending_none: true,
+        }
+        std.mem.replace(mut chunks_mut[0], move empty_state)
+    }
+    let start_c: u64 = if merged.total_lines == 0 && chunks_mut[0].total_lines > 0 { 0 } else { 1 }
+    let base_line = merged.total_lines
+
+    for c in start_c..chunk_count {
+        let empty_ch = ChunkState {
+            groups: std.SecureMap.with_key(key),
+            total_lines: 0,
+            non_empty: 0,
+            error_lines: 0,
+            warn_lines: 0,
+            folded_lines: 0,
+            end_pending_none: true,
+        }
+        let ch = std.mem.replace(mut chunks_mut[c], move empty_ch)
+        let ch_keys = ch.groups.keys_view()
+        let ch_vals = ch.groups.values_view()
+        for i in 0..ch.groups.len() {
+            let kbytes = ch_keys[i].view_of()
+            let m = ch_vals[i]
+            let adj_first = base_line + m.first_line
+            let adj_last = base_line + m.last_line
+            if merged.groups.index_of_slice_opt(kbytes) is .Some(gidx) {
+                let vals_mut = merged.groups.values_view_mut()
+                vals_mut[gidx].count += m.count
+                vals_mut[gidx].folded_lines += m.folded_lines
+                vals_mut[gidx].last_line = adj_last
+            } else {
+                let kb = std.bytes.Bytes.with_capacity(kbytes.len())
+                kb.push_bytes(kbytes)
+                let owned_key = std.bytes.Bytes.into_vec(move kb)
+                let _ = merged.groups.put(move owned_key, GroupMeta {
+                    severity: m.severity,
+                    count: m.count,
+                    first_line: adj_first,
+                    last_line: adj_last,
+                    folded_lines: m.folded_lines,
+                    sample_start: m.sample_start,
+                    sample_end: m.sample_end,
+                    sample_pending: m.sample_pending,
+                })
+            }
+        }
+        base_line += ch.total_lines
+        merged.total_lines += ch.total_lines
+        merged.non_empty += ch.non_empty
+        merged.error_lines += ch.error_lines
+        merged.warn_lines += ch.warn_lines
+        merged.folded_lines += ch.folded_lines
+    }
+
+    finalize_report(raw, merged, opts)
+}
+
+/// Triage raw log bytes into deduplicated, prioritized groups using fail-closed OS-seeded SipHash.
+pub fn triage_bytes(
+    raw: [u8],
+    opts: TriageOptions,
+) -> TriageReport needs { std.sys.Random, std.tasks.Tasks } fails { std.os.Errno } {
+    triage_bytes_parallel_with_key(raw, opts, bseed.random_sip_key()?)
+}
+
+/// Convenience wrapper for triaging a UTF-8 string.
+priv fn triage_text(
+    text: str,
+    opts: TriageOptions,
+) -> TriageReport needs { std.sys.Random, std.tasks.Tasks } fails { std.os.Errno } {
+    let bytes: [u8] = text
+    triage_bytes(bytes, opts)?
+}
+
+// ============================================================================
+// Output formatters
+// ============================================================================
+
+/// Render a triage report in compact human/agent-friendly text format.
+pub fn format_report_text(report: TriageReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("lines=")
+    b.push_u64(report.summary.lines)
+    b.push_str(" non_empty=")
+    b.push_u64(report.summary.non_empty)
+    b.push_str(" unique=")
+    b.push_u64(report.summary.unique)
+    b.push_str(" errors=")
+    b.push_u64(report.summary.errors)
+    b.push_str(" warns=")
+    b.push_u64(report.summary.warns)
+    if report.summary.folded_lines > 0 {
+        b.push_str(" folded=")
+        b.push_u64(report.summary.folded_lines)
+    }
+    b.push_str(" reduction_pct=")
+    b.push_u64(report.summary.reduction_pct)
+    b.push_str("%\n")
+
+    for g in report.groups {
+        b.push_str("[")
+        b.push_str(severity_upper(g.severity))
+        b.push_str(" x")
+        b.push_u64(g.count)
+        b.push_str(" L")
+        b.push_u64(g.first_line)
+        b.push_str("-L")
+        b.push_u64(g.last_line)
+        if g.folded_lines > 0 {
+            b.push_str(" +")
+            b.push_u64(g.folded_lines)
+            b.push_str("f")
+        }
+        b.push_str("] ")
+        b.push_str(g.template)
+        b.push_str(" | sample: ")
+        b.push_str(g.sample)
+        b.push_str("\n")
+    }
+    b.finish()
+}
+
+/// Render a triage report as a compact RFC 8259 JSON object using `std.json.Writer`.
+pub fn format_report_json(report: TriageReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("summary")
+    w.begin_object()
+    w.field_u64("lines", report.summary.lines)
+    w.field_u64("non_empty", report.summary.non_empty)
+    w.field_u64("unique", report.summary.unique)
+    w.field_u64("matched", report.summary.matched)
+    w.field_u64("shown", report.summary.shown)
+    w.field_u64("errors", report.summary.errors)
+    w.field_u64("warns", report.summary.warns)
+    w.field_u64("folded_lines", report.summary.folded_lines)
+    w.field_u64("reduction_pct", report.summary.reduction_pct)
+    w.end_object()
+
+    w.key("groups")
+    w.begin_array()
+    for g in report.groups {
+        w.begin_object()
+        w.field_str("severity", severity_lower(g.severity))
+        w.field_u64("count", g.count)
+        w.field_u64("first_line", g.first_line)
+        w.field_u64("last_line", g.last_line)
+        w.field_u64("folded_lines", g.folded_lines)
+        w.field_str("template", g.template)
+        w.field_str("sample", g.sample)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let out = w.finish()
+    "$out\n"
+}
+
+/// Render `blog strip --json` output using `std.json.Writer`.
+pub fn format_strip_json(bytes_in: u64, stripped: [u8]) -> str {
+    let bytes_out = stripped.len()
+    let removed = if bytes_in >= bytes_out { bytes_in - bytes_out } else { 0 }
+    let text = std.text.from_utf8_lossy(stripped)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("bytes_in", bytes_in)
+    w.field_u64("bytes_out", bytes_out)
+    w.field_u64("stripped_bytes", removed)
+    w.field_str("text", text)
+    w.end_object()
+    let out = w.finish()
+    "$out\n"
+}

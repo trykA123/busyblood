@@ -1,0 +1,28 @@
+/// Test-only deterministic SipHash keys, deterministic SecureMaps, and failing randomness mock layer.
+namespace btest
+
+/// Returns a deterministic `SipKey` strictly for reproducible unit tests (never for production).
+pub fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x62u8, 0x63u8, 0x6fu8, 0x72u8, 0x65u8, 0x73u8, 0x69u8, 0x70u8,
+        0x6bu8, 0x65u8, 0x79u8, 0x73u8, 0x65u8, 0x65u8, 0x64u8, 0x31u8,
+    ])
+}
+
+/// Creates a deterministic `std.SecureMap` keyed with `test_sip_key()` for unit tests.
+pub fn secure_map_deterministic<K, V>() -> std.SecureMap<K, V> {
+    std.SecureMap.with_key(test_sip_key())
+}
+
+/// Creates a deterministic `std.SecureMap` with initial capacity `cap` for unit tests.
+pub fn secure_map_deterministic_with_capacity<K, V>(cap: u64) -> std.SecureMap<K, V> {
+    std.SecureMap.with_key_and_capacity(test_sip_key(), cap)
+}
+
+/// Mock `std.sys.Random` layer that always fails with `EIO` (`errno = 5`), used to verify
+/// fail-closed behavior in production consumers when OS entropy is unavailable.
+pub layer FailingRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5i32 }
+    }
+}

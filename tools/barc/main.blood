@@ -1,0 +1,391 @@
+/// CLI entry point, strict flag parser, and format dispatcher for `barc`.
+namespace barc
+
+/// Parsed CLI command for `barc`.
+@derive(Eq)
+pub enum Command {
+    Help
+    Inspect {
+        archive: Option<str>,
+        top_n: u64,
+        prefix: Option<str>,
+        json: bool,
+    }
+    Audit {
+        archive: Option<str>,
+        max_ratio: f64,
+        max_total_mib: f64,
+        max_total_bytes: u64,
+        json: bool,
+    }
+}
+
+/// Returns usage text for `barc --help`.
+pub fn help_text() -> str {
+    "barc - Read-only streaming archive inspector and security auditor\n\n"
+        .concat("Usage:\n")
+        .concat("  barc inspect [ARCHIVE|-] [--top N] [--prefix PATH] [--json[=true|false]]\n")
+        .concat("  barc audit [ARCHIVE|-] [--max-ratio R] [--max-total-mib M] [--json[=true|false]]\n")
+        .concat("  barc --help\n\n")
+        .concat("Formats:\n")
+        .concat("  tar (USTAR, PAX, GNU, V7), tar.gz / tgz, tar.zst, zip (Stored, Deflated, ZIP64)\n\n")
+        .concat("Options:\n")
+        .concat("  --top N            Largest entries to report in inspect (default: 10)\n")
+        .concat("  --prefix PATH      Filter inspect summary to entries matching PATH prefix\n")
+        .concat("  --max-ratio R      Max uncompressed/compressed ratio in audit (default: 100)\n")
+        .concat("  --max-total-mib M  Max total unpacked MiB in audit (default: 1024)\n")
+        .concat("  --json[=BOOL]      Emit compact JSON output (true or false; default: false)\n")
+        .concat("  --                 Terminate option parsing; following args are positional\n\n")
+        .concat("Exit codes:\n")
+        .concat("  0  Success (inspect ok, or audit safe with 0 hazards)\n")
+        .concat("  1  Audit hazard detected (structured findings emitted)\n")
+        .concat("  2  Usage, I/O, or malformed/unsupported archive error\n")
+}
+
+priv fn parse_pos_f64(flag_name: str, raw: str) -> f64 fails { Error } {
+    let v = std.num.parse_f64(raw) catch {
+        std.Malformed { .. } => fail .Usage { msg: "invalid $flag_name value '$raw': expected positive number" },
+    }
+    if !v.is_finite() || v <= 0.0 {
+        fail .Usage { msg: "invalid $flag_name value '$raw': must be finite and > 0" }
+    }
+    v
+}
+
+priv fn mib_to_bytes_checked(mib: f64) -> u64 fails { Error } {
+    let bytes_f = mib * 1_048_576.0
+    if !bytes_f.is_finite() || bytes_f < 1.0 || bytes_f >= 18_446_744_073_709_551_615.0 {
+        fail .Usage { msg: "invalid --max-total-mib value: out of representable byte range" }
+    }
+    bytes_f.to_u64()
+}
+
+/// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
+/// Honors `--` option termination strictly (`barc -- --help` treats `--help` as an operand).
+pub fn parse_args(args: Vec<str>) -> Command fails { Error } {
+    if args.is_empty() {
+        fail .Usage { msg: "missing subcommand ('inspect' or 'audit')" }
+    }
+
+    let cur = bcore.ArgCursor.new(args)
+    let sub: str = "inspect"
+    if cur.peek() is .Some(first) {
+        if first == "help" || first == "--help" || first == "-h" {
+            return .Help
+        }
+        if first == "inspect" || first == "audit" {
+            sub = move first
+            cur.advance()
+        }
+    }
+
+    let archive: Option<str> = .None
+    let top_n: u64 = 10
+    let prefix: Option<str> = .None
+    let max_ratio: f64 = 100.0
+    let max_total_mib: f64 = 1024.0
+    let json = false
+
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "--help" || name == "-h" {
+                    bcore.reject_flag_value(name, inline) catch { e => fail .Usage { msg: e.msg } }
+                    return .Help
+                } else if name == "--json" {
+                    json = bcore.parse_bool_flag("--json", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if name == "--top" {
+                    if sub != "inspect" {
+                        fail .Usage { msg: "--top is only valid for 'inspect'" }
+                    }
+                    top_n = cur.take_u64("--top", move inline) catch { e => fail .Usage { msg: e.msg } }
+                } else if name == "--prefix" {
+                    if sub != "inspect" {
+                        fail .Usage { msg: "--prefix is only valid for 'inspect'" }
+                    }
+                    let raw = cur.take_value("--prefix", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    prefix = .Some(raw)
+                } else if name == "--max-ratio" {
+                    if sub != "audit" {
+                        fail .Usage { msg: "--max-ratio is only valid for 'audit'" }
+                    }
+                    let raw = cur.take_value("--max-ratio", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    max_ratio = parse_pos_f64("--max-ratio", raw)?
+                } else if name == "--max-total-mib" {
+                    if sub != "audit" {
+                        fail .Usage { msg: "--max-total-mib is only valid for 'audit'" }
+                    }
+                    let raw = cur.take_value("--max-total-mib", move inline) catch { e => fail .Usage { msg: e.msg } }
+                    max_total_mib = parse_pos_f64("--max-total-mib", raw)?
+                } else {
+                    fail .Usage { msg: "unknown flag '$name'" }
+                }
+            },
+            .Pos { value, after_dd: _ } => {
+                if archive is .Some(_) {
+                    fail .Usage { msg: "unexpected extra positional argument '$value'" }
+                }
+                archive = .Some(move value)
+            },
+        }
+    }
+
+    if sub == "inspect" {
+        .Inspect { archive, top_n, prefix, json }
+    } else {
+        let max_total_bytes = mib_to_bytes_checked(max_total_mib)?
+        .Audit { archive, max_ratio, max_total_mib, max_total_bytes, json }
+    }
+}
+
+/// Detects archive format from initial header bytes (magic-first, never trusts extension).
+pub fn detect_format(head: [u8]) -> Option<Format> {
+    if head.len == 0 { return .None }
+    if head.len >= 4 && head[0] == 0x50u8 && head[1] == 0x4bu8 && (
+        (head[2] == 0x03u8 && head[3] == 0x04u8)
+        || (head[2] == 0x05u8 && head[3] == 0x06u8)
+        || (head[2] == 0x07u8 && head[3] == 0x08u8)
+    ) {
+        return .Some(.Zip)
+    }
+    if head.len >= 2 && head[0] == 0x1fu8 && head[1] == 0x8bu8 {
+        return .Some(.TarGz)
+    }
+    if head.len >= 4 {
+        let magic = std.bytes.load_u32_le(head, 0)
+        if magic == 0xfd2f_b528u32 || (magic >= 0x184d_2a50u32 && magic <= 0x184d_2a5fu32) {
+            return .Some(.TarZst)
+        }
+    }
+    if head.len >= 512 {
+        return .Some(.Tar)
+    }
+    .None
+}
+
+priv fn read_stdin_prefix(min_bytes: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { Error } {
+    let buf = std.bytes.Bytes.with_capacity(if min_bytes < 4096 { 4096 } else { min_bytes })
+    while buf.len() < min_bytes {
+        let got = std.sys.Stdio.read_in(mut buf) catch { e => fail .Io { msg: bcore.format_io_error(e) } }
+        if got == 0 { break }
+    }
+    buf
+}
+
+priv fn read_stream_zip_all(
+    mut src: StreamSource,
+    move head: std.bytes.Bytes,
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if head.len() > MAX_STDIN_ZIP_BYTES {
+        fail .Malformed { msg: "streamed ZIP exceeds 16 MiB non-seekable limit; pass a regular file path" }
+    }
+    let chunk = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+    loop {
+        chunk.clear()
+        let got = stream_read_next(mut src, mut chunk)?
+        if got == 0 { break }
+        if got > MAX_STDIN_ZIP_BYTES - head.len() {
+            fail .Malformed { msg: "streamed ZIP exceeds 16 MiB non-seekable limit; pass a regular file path" }
+        }
+        head.push_bytes(chunk.view_of())
+    }
+    head
+}
+
+priv fn io_err_with_path(e: std.sys.IoError, fallback: str) -> Error {
+    .Io { msg: bcore.format_io_error_with_path(e, fallback) }
+}
+
+priv fn run_tar_or_compressed(
+    fmt: Format,
+    seekable: bool,
+    fd_opt: Option<view std.os.Fd>,
+    source: str,
+    total_len: u64,
+    initial: [u8],
+    is_stdin: bool,
+    mut sink: TarSink,
+) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if fmt is .Tar && seekable {
+        let rsrc = RangeSource { use_mem: false, mem: b"", fd: fd_opt, path: source.clone(), total_len }
+        scan_tar_seekable(rsrc, mut sink)?
+        return
+    }
+    let ssrc = StreamSource {
+        kind: if is_stdin { .Stdin } else if seekable { .FdPread } else { .FdSeq },
+        path: source.clone(),
+        fd: fd_opt,
+        foff: 0,
+        mem: b"",
+        mem_off: 0,
+    }
+    let init_slice: [u8] = if seekable { b"" } else { initial }
+    match fmt {
+        .Tar => scan_tar_stream(mut ssrc, init_slice, mut sink)?,
+        .TarGz => scan_targz_stream(mut ssrc, init_slice, mut sink)?,
+        .TarZst => scan_tarzst_stream(mut ssrc, init_slice, mut sink)?,
+        .Zip => (),
+    }
+}
+
+priv enum ExecOut {
+    InspectOut { report: InspectReport }
+    AuditOut { report: AuditReport }
+}
+
+priv enum ExecMode {
+    DoInspect { opts: InspectOpts }
+    DoAudit { opts: AuditOpts }
+}
+
+priv fn acquire_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { Error } {
+    bseed.random_sip_key() catch {
+        e => fail .Io { msg: "failed to acquire OS randomness (errno ${e.code})" },
+    }
+}
+
+priv fn execute_on_stdin(mode: ExecMode, reject_tty: bool) -> ExecOut needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Error } {
+    if reject_tty && bstdio.stdin_is_tty() {
+        fail .Usage { msg: "missing ARCHIVE path (or pipe an archive on stdin / pass '-')" }
+    }
+    let head = read_stdin_prefix(512)?
+    let .Some(fmt) = detect_format(head.view_of()) else {
+        fail .Malformed { msg: "-: unrecognized or truncated archive format" }
+    }
+    let key = acquire_sip_key()?
+    if fmt is .Zip {
+        let ssrc = StreamSource { kind: .Stdin, path: "-", fd: .None, foff: 0, mem: b"", mem_off: 0 }
+        let all = read_stream_zip_all(mut ssrc, move head)?
+        let view = all.view_of()
+        let rsrc = RangeSource { use_mem: true, mem: view, fd: .None, path: "-", total_len: view.len }
+        return match mode {
+            .DoInspect { opts } => .InspectOut { report: inspect_zip(rsrc, opts, key)? },
+            .DoAudit { opts } => .AuditOut { report: audit_zip(rsrc, opts, key)? },
+        }
+    }
+    let sink = match mode {
+        .DoInspect { opts } => TarSink.for_inspect(InspectAcc.new(fmt, "-", opts, key), key),
+        .DoAudit { opts } => TarSink.for_audit(AuditState.new(fmt, "-", opts, key), key),
+    }
+    run_tar_or_compressed(fmt, false, .None, "-", 0, head.view_of(), true, mut sink)?
+    let TarSink { is_audit, acc, st, .. } = move sink
+    if is_audit {
+        .AuditOut { report: st.finish() }
+    } else {
+        .InspectOut { report: acc.finish() }
+    }
+}
+
+priv fn execute_on_file(path: str, mode: ExecMode) -> ExecOut needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Error } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail io_err_with_path(e, path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fst = std.sys.Fs.stat_fd(fd) catch { e => fail io_err_with_path(e, path) }
+    if fst.kind == .Dir {
+        fail .Io { msg: "$path: is a directory" }
+    }
+    let seekable = fst.kind == .File && fst.len > 0
+    let head = std.bytes.Bytes.with_capacity(512)
+    if seekable {
+        let want = if fst.len < 512 { fst.len } else { 512 }
+        let _ = std.sys.Fs.read_at(fd, 0, want, mut head) catch { e => fail io_err_with_path(e, path) }
+    } else {
+        while head.len() < 512 {
+            let got = std.sys.Fs.read_some(fd, mut head) catch { e => fail io_err_with_path(e, path) }
+            if got == 0 { break }
+        }
+    }
+    let .Some(fmt) = detect_format(head.view_of()) else {
+        fail .Malformed { msg: "$path: unrecognized or truncated archive format" }
+    }
+    let key = acquire_sip_key()?
+    if fmt is .Zip {
+        if seekable {
+            let rsrc = RangeSource { use_mem: false, mem: b"", fd: .Some(fd), path: path.clone(), total_len: fst.len }
+            return match mode {
+                .DoInspect { opts } => .InspectOut { report: inspect_zip(rsrc, opts, key)? },
+                .DoAudit { opts } => .AuditOut { report: audit_zip(rsrc, opts, key)? },
+            }
+        }
+        let ssrc = StreamSource { kind: .FdSeq, path: path.clone(), fd: .Some(fd), foff: 0, mem: b"", mem_off: 0 }
+        let all = read_stream_zip_all(mut ssrc, move head)?
+        let view = all.view_of()
+        let rsrc = RangeSource { use_mem: true, mem: view, fd: .None, path: path.clone(), total_len: view.len }
+        return match mode {
+            .DoInspect { opts } => .InspectOut { report: inspect_zip(rsrc, opts, key)? },
+            .DoAudit { opts } => .AuditOut { report: audit_zip(rsrc, opts, key)? },
+        }
+    }
+    let sink = match mode {
+        .DoInspect { opts } => TarSink.for_inspect(InspectAcc.new(fmt, path, opts, key), key),
+        .DoAudit { opts } => TarSink.for_audit(AuditState.new(fmt, path, opts, key), key),
+    }
+    run_tar_or_compressed(fmt, seekable, .Some(fd), path, fst.len, head.view_of(), false, mut sink)?
+    let TarSink { is_audit, acc, st, .. } = move sink
+    if is_audit {
+        .AuditOut { report: st.finish() }
+    } else {
+        .InspectOut { report: acc.finish() }
+    }
+}
+
+priv fn execute_mode(archive: Option<str>, mode: ExecMode) -> ExecOut needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Error } {
+    match archive {
+        .None => execute_on_stdin(mode, true)?,
+        .Some(p) => {
+            if p == "-" {
+                execute_on_stdin(mode, false)?
+            } else {
+                execute_on_file(p, mode)?
+            }
+        },
+    }
+}
+
+/// Runs `barc` against parsed `args`, returning exit code `0`, `1` (audit hazard), or `2` (error).
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let cmd = parse_args(args) catch {
+        e => return bstdio.fail_usage("barc", e.message()),
+    }
+    match cmd {
+        .Help => bstdio.write_stdout("barc", help_text()),
+        .Inspect { archive, top_n, prefix, json } => {
+            let res = execute_mode(archive, .DoInspect { opts: InspectOpts { top_n, prefix } }) catch {
+                e => {
+                    std.sys.Stdio.eprintln("barc: ${e.message()}")
+                    return 2u8
+                },
+            }
+            match res {
+                .InspectOut { report } => {
+                    let out = if json { format_inspect_json(report) } else { format_inspect_text(report) }
+                    bstdio.write_stdout("barc", out)
+                },
+                .AuditOut { .. } => 2u8,
+            }
+        },
+        .Audit { archive, max_ratio, max_total_mib, max_total_bytes, json } => {
+            let res = execute_mode(archive, .DoAudit { opts: AuditOpts { max_ratio, max_total_mib, max_total_bytes } }) catch {
+                e => {
+                    std.sys.Stdio.eprintln("barc: ${e.message()}")
+                    return 2u8
+                },
+            }
+            match res {
+                .AuditOut { report } => {
+                    let is_safe = report.safe
+                    let out = if json { format_audit_json(report) } else { format_audit_text(report) }
+                    let wrc = bstdio.write_stdout("barc", out)
+                    if wrc != 0u8 { return 2u8 }
+                    if is_safe { 0u8 } else { 1u8 }
+                },
+                .InspectOut { .. } => 2u8,
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live } {
+        run(std.os.args())
+    }
+}

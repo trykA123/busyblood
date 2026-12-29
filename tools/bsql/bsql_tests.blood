@@ -1,0 +1,668 @@
+/// Tests for `bsql`: real SQLite3 DBs, NULL/blob/float/UTF-8, WAL, empty DB, corrupt file, read-only safety, `--`, broken pipe.
+namespace bsql
+
+/// Populates a realistic multi-table SQLite 3 database at `db_path`.
+priv fn create_fixture_db(db_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("""
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            score REAL DEFAULT 0.0,
+            bio TEXT,
+            avatar BLOB
+        );
+        CREATE INDEX idx_users_name ON users(name);
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            kind TEXT NOT NULL
+        );
+        CREATE VIEW active_users AS SELECT id, name, score FROM users WHERE score > 1.0;
+        INSERT INTO users (id, name, score, bio, avatar) VALUES
+            (1, 'Alice', 9.5, 'café 日本語', X'DEADBEEF'),
+            (2, 'Bob', 0.25, NULL, X'000102'),
+            (3, 'Cara', 4.75, 'line1\nline2', NULL);
+        INSERT INTO events (id, user_id, kind) VALUES (10, 1, 'login'), (11, 3, 'deploy');
+    """)?
+}
+
+/// Runs a write script on a newly opened read-write database and closes it cleanly.
+priv fn exec_fixture_sql(db_path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn run_captured(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Random } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = run(args)
+        let out_s = std.sys.Stdio.Capture.stdout_text()?
+        let err_s = std.sys.Stdio.Capture.stderr_text()?
+        (code, out_s, err_s)
+    }
+}
+
+test "bsql info, tables, schema, and query on populated SQLite 3 database" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsql-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("app.db")?
+        create_fixture_db(db_path)?
+
+        // info --json
+        let (c1, o1, e1) = run_captured(["info", db_path.clone(), "--json"])?
+        assert c1 == 0u8
+        assert e1 == ""
+        let cur1 = std.json.Cursor.new(o1)
+        assert (cur1.field("table_count")?.as_u64()?) == 2
+        assert (cur1.field("view_count")?.as_u64()?) == 1
+        assert (cur1.field("index_count")?.as_u64()?) == 1
+        assert (cur1.field("total_rows")?.as_u64()?) == 5
+        assert (cur1.field("page_size")?.as_u64()?) >= 512
+        assert (cur1.field("file_bytes")?.as_u64()?) > 0
+
+        // info text
+        let (c1t, o1t, _) = run_captured(["info", db_path.clone()])?
+        assert c1t == 0u8
+        assert o1t.contains("tables=2 views=1 indexes=1")
+        assert o1t.contains("users: 3 rows")
+
+        // tables --json
+        let (c2, o2, e2) = run_captured(["tables", db_path.clone(), "--json"])?
+        assert c2 == 0u8
+        assert e2 == ""
+        assert o2.contains("\"name\":\"users\"")
+        assert o2.contains("\"columns\":5")
+        assert o2.contains("\"rows\":3")
+        assert o2.contains("\"name\":\"active_users\"")
+        assert o2.contains("\"type\":\"view\"")
+
+        // schema (all + single table)
+        let (c3, o3, _) = run_captured(["schema", db_path.clone()])?
+        assert c3 == 0u8
+        assert o3.contains("CREATE TABLE users")
+        assert o3.contains("CREATE INDEX idx_users_name")
+        assert o3.contains("CREATE VIEW active_users")
+
+        let (c3s, o3s, _) = run_captured(["schema", db_path.clone(), "users", "--json"])?
+        assert c3s == 0u8
+        assert o3s.contains("\"name\":\"users\"")
+        assert o3s.contains("\"name\":\"avatar\"")
+        assert o3s.contains("\"type\":\"BLOB\"")
+        assert !o3s.contains("\"name\":\"events\"")
+
+        // missing table in schema fails cleanly
+        let (c3m, _, e3m) = run_captured(["schema", db_path.clone(), "no_such_table"])?
+        assert c3m == 1u8
+        assert e3m.contains("not found")
+
+        // query --json (NULL, blob, float, UTF-8, limit)
+        let (c4, o4, e4) = run_captured(["query", db_path.clone(), "SELECT id, name, score, bio, avatar FROM users ORDER BY id", "--json"])?
+        assert c4 == 0u8
+        assert e4 == ""
+        let cur4 = std.json.Cursor.new(o4)
+        assert (cur4.field("row_count")?.as_u64()?) == 3
+        assert o4.contains("\"truncated\":false")
+        assert o4.contains("café 日本語")
+        assert o4.contains("\"$$blob_hex\":\"deadbeef\"")
+        assert o4.contains("\"bio\":null")
+        assert o4.contains("9.5")
+
+        // query --limit 1 truncates cleanly
+        let (c4l, o4l, _) = run_captured(["query", db_path.clone(), "SELECT id, name FROM users ORDER BY id", "--json", "--limit", "1"])?
+        assert c4l == 0u8
+        assert o4l.contains("\"row_count\":1")
+        assert o4l.contains("\"truncated\":true")
+        assert o4l.contains("Alice")
+        assert !o4l.contains("Bob")
+
+        // query --ndjson
+        let (c4n, o4n, _) = run_captured(["query", db_path.clone(), "SELECT id, name FROM users ORDER BY id", "--ndjson", "--limit=2"])?
+        assert c4n == 0u8
+        let lines = o4n.trim().lines()
+        assert lines.len() == 2
+        assert lines[0].contains("\"name\":\"Alice\"")
+        assert lines[1].contains("\"name\":\"Bob\"")
+
+        // query plain TSV
+        let (c4t, o4t, _) = run_captured(["query", db_path, "SELECT id, bio, avatar FROM users WHERE id = 2"])?
+        assert c4t == 0u8
+        assert o4t.contains("id\tbio\tavatar\n")
+        assert o4t.contains("2\tNULL\tX'000102'\n")
+    }
+}
+
+test "bsql reads WAL mode databases with uncheckpointed writes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsql-wal-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("wal.db")?
+
+        let writer = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move writer)
+        let _ = writer.exec(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE kv(k TEXT PRIMARY KEY, v INTEGER); INSERT INTO kv VALUES ('alpha', 42);",
+        )?
+        // Checkpoint baseline so the subsequent insert resides strictly in uncheckpointed -wal frames.
+        let _ = writer.exec("PRAGMA wal_checkpoint(TRUNCATE);")?
+        let _ = writer.exec("INSERT INTO kv VALUES ('wal_only', 99);")?
+
+        let wal_st = std.sys.Fs.stat("${db_path}-wal")?
+        assert wal_st.len > 0
+
+        let (ci, oi, ei) = run_captured(["info", db_path.clone(), "--json"])?
+        assert ci == 0u8
+        assert ei == ""
+        let cur_i = std.json.Cursor.new(oi)
+        assert (cur_i.field("wal_bytes")?.as_u64()?) > 0
+
+        let (c, o, e) = run_captured(["query", db_path, "SELECT k, v FROM kv ORDER BY v", "--json"])?
+        assert c == 0u8
+        assert e == ""
+        assert o.contains("\"k\":\"alpha\"")
+        assert o.contains("\"v\":42")
+        assert o.contains("\"k\":\"wal_only\"")
+        assert o.contains("\"v\":99")
+    }
+}
+
+test "bsql handles empty DB, corrupt file, missing file, and read-only safety" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsql-edge-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Empty valid DB (no user tables)
+        let empty_db = tmp.join("empty.db")?
+        exec_fixture_sql(empty_db, "CREATE TABLE t(x INT); DROP TABLE t;")?
+
+        let (ce, oe, ee) = run_captured(["tables", empty_db.clone(), "--json"])?
+        assert ce == 0u8
+        assert ee == ""
+        assert oe.contains("\"count\":0")
+
+        // Corrupt non-SQLite file
+        let bad_db = tmp.join("corrupt.db")?
+        std.sys.write_text(bad_db, "definitely not a sqlite database header at all")?
+        let (cb, _, eb) = run_captured(["info", bad_db])?
+        assert cb == 1u8
+        assert eb.contains("bsql:")
+
+        // Missing file
+        let missing = tmp.join("missing.db")?
+        let (cm, _, em) = run_captured(["info", missing])?
+        assert cm == 1u8
+        assert em.contains("No such file")
+
+        // Read-only safety blocks writes and mutating PRAGMAs
+        let (cw1, _, ew1) = run_captured(["query", empty_db.clone(), "CREATE TABLE pwned(x INT)"])?
+        assert cw1 == 1u8
+        assert ew1.contains("read-only")
+
+        let (cw2, _, ew2) = run_captured(["query", empty_db.clone(), "INSERT INTO sqlite_schema VALUES ('a','b','c',1,'')"])?
+        assert cw2 == 1u8
+        assert ew2.contains("read-only")
+
+        let (cw3, _, ew3) = run_captured(["query", empty_db.clone(), "PRAGMA user_version = 99"])?
+        assert cw3 == 1u8
+        assert ew3.contains("read-only")
+
+        let (cw4, _, ew4) = run_captured(["query", empty_db.clone(), "PRAGMA wal_checkpoint(TRUNCATE)"])?
+        assert cw4 == 1u8
+        assert ew4.contains("read-only")
+
+        // Read-only PRAGMA, CTE, and VALUES queries succeed
+        let (cr1, or1, _) = run_captured(["query", empty_db.clone(), "PRAGMA page_size", "--json"])?
+        assert cr1 == 0u8
+        assert or1.contains("page_size")
+
+        let (cr2, or2, _) = run_captured(["query", empty_db, "WITH nums(n) AS (VALUES (1), (-2)) SELECT n FROM nums", "--json"])?
+        assert cr2 == 0u8
+        assert or2.contains("-2")
+    }
+}
+
+test "bsql supports -- separator, --help, usage errors, and broken pipe" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsql-cli-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dash_db = tmp.join("-dash.db")?
+        create_fixture_db(dash_db)?
+
+        // `--` allows paths and SQL starting with `-`
+        let (c1, o1, e1) = run_captured(["query", "--json", "--", dash_db.clone(), "SELECT 1 AS ok"])?
+        assert c1 == 0u8
+        assert e1 == ""
+        assert o1.contains("\"ok\":1")
+
+        // `--help`
+        let (ch, oh, eh) = run_captured(["--help"])?
+        assert ch == 0u8
+        assert eh == ""
+        assert oh.contains("bsql")
+        assert oh.contains("query")
+
+        // usage error
+        let (cu, _, eu) = run_captured(["unknown_cmd"])?
+        assert cu == 2u8
+        assert eu.contains("bsql:")
+
+        // broken pipe exits cleanly with 0
+        provide { std.sys.Stdio.BrokenPipe } {
+            assert run(["info", dash_db.clone(), "--json"]) == 0u8
+            assert run(["tables", dash_db.clone(), "--json"]) == 0u8
+            assert run(["schema", dash_db.clone()]) == 0u8
+            assert run(["query", dash_db, "SELECT * FROM users", "--ndjson"]) == 0u8
+        }
+    }
+}
+
+test "bsql read-only guard handles block comments, setter PRAGMAs, and mutating WITH CTEs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsql-ro-guard-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("guard.db")?
+        create_fixture_db(db_path)?
+
+        // Block comment before SELECT succeeds and returns rows
+        let (c1, o1, e1) = run_captured(["query", db_path.clone(), "/* note */ SELECT name FROM users ORDER BY id", "--json"])?
+        assert c1 == 0u8
+        assert e1 == ""
+        assert o1.contains("\"name\":\"Alice\"")
+        assert o1.contains("\"row_count\":3")
+
+        // Mixed block + line comments and trailing semicolon succeed
+        let (c1b, o1b, e1b) = run_captured(["query", db_path.clone(), "/* head */ -- line\n SELECT 'DELETE FROM users' AS txt; -- tail", "--json"])?
+        assert c1b == 0u8
+        assert e1b == ""
+        assert o1b.contains("DELETE FROM users")
+
+        // Unterminated block comment is rejected cleanly
+        let (c_unclosed, _, e_unclosed) = run_captured(["query", db_path.clone(), "/* unclosed SELECT 1"])?
+        assert c_unclosed == 1u8
+        assert e_unclosed.contains("block comment")
+
+        // Setter PRAGMAs with parentheses are REJECTED
+        let (cp1, _, ep1) = run_captured(["query", db_path.clone(), "PRAGMA user_version(999)"])?
+        assert cp1 == 1u8
+        assert ep1.contains("read-only")
+
+        let (cp2, _, ep2) = run_captured(["query", db_path.clone(), "PRAGMA journal_mode(delete)"])?
+        assert cp2 == 1u8
+        assert ep2.contains("read-only")
+
+        let (cp3, _, ep3) = run_captured(["query", db_path.clone(), "PRAGMA main.user_version(999)"])?
+        assert cp3 == 1u8
+        assert ep3.contains("read-only")
+
+        let (cp4, _, ep4) = run_captured(["query", db_path.clone(), "PRAGMA \"user_version\"(999)"])?
+        assert cp4 == 1u8
+        assert ep4.contains("read-only")
+
+        // Allowlisted read-only parameterized PRAGMAs succeed
+        let (cp_ok, op_ok, ep_ok) = run_captured(["query", db_path.clone(), "PRAGMA table_info(users)", "--json"])?
+        assert cp_ok == 0u8
+        assert ep_ok == ""
+        assert op_ok.contains("\"name\":\"avatar\"")
+
+        check_readonly_sql("PRAGMA table_xinfo(users)")?
+        check_readonly_sql("PRAGMA index_list(users)")?
+        check_readonly_sql("PRAGMA index_info(idx_users_name)")?
+        check_readonly_sql("PRAGMA index_xinfo(idx_users_name)")?
+        check_readonly_sql("PRAGMA foreign_key_list(users)")?
+
+        // Mutating WITH CTEs are REJECTED
+        let (cw1, _, ew1) = run_captured(["query", db_path.clone(), "WITH c AS (SELECT 1) DELETE FROM users"])?
+        assert cw1 == 1u8
+        assert ew1.contains("read-only")
+
+        let (cw2, _, ew2) = run_captured(["query", db_path.clone(), "WITH c AS (SELECT 1) INSERT INTO users(id, name) VALUES (99, 'Mallory')"])?
+        assert cw2 == 1u8
+        assert ew2.contains("read-only")
+
+        let (cw3, _, ew3) = run_captured(["query", db_path.clone(), "WITH c AS (SELECT 1) UPDATE users SET name = 'Mallory'"])?
+        assert cw3 == 1u8
+        assert ew3.contains("read-only")
+
+        let (cw4, _, ew4) = run_captured(["query", db_path.clone(), "WITH c AS (SELECT 1) REPLACE INTO users(id, name) VALUES (1, 'Mallory')"])?
+        assert cw4 == 1u8
+        assert ew4.contains("read-only")
+
+        // Multi-statement smuggling after semicolon is REJECTED
+        let (cm, _, em) = run_captured(["query", db_path.clone(), "SELECT 1; DELETE FROM users"])?
+        assert cm == 1u8
+        assert em.contains("read-only")
+
+        // Valid multi-CTE SELECT succeeds and DB remained untouched
+        let (cok, ook, eok) = run_captured(["query", db_path.clone(), "/* cte */ WITH a(x) AS (SELECT 1), b AS (SELECT COUNT(*) AS n FROM users) SELECT a.x, b.n FROM a, b", "--json"])?
+        assert cok == 0u8
+        assert eok == ""
+        assert ook.contains("\"n\":3")
+
+        // Legitimate CTE calling scalar replace() is ALLOWED and returns "bb"
+        let (crep, orep, erep) = run_captured(["query", db_path.clone(), "WITH c AS (SELECT 1) SELECT replace('aa', 'a', 'b') AS out", "--json"])?
+        assert crep == 0u8
+        assert erep == ""
+        assert orep.contains("\"out\":\"bb\"")
+
+        // Multi-statement smuggling after CTE SELECT is still REJECTED
+        let (csm, _, esm) = run_captured(["query", db_path, "WITH c AS (SELECT 1) SELECT replace('aa', 'a', 'b'); DELETE FROM users"])?
+        assert csm == 1u8
+        assert esm.contains("read-only")
+    }
+}
+
+test "bsql schema enumeration keeps sqliteX and sqliteData while hiding sqlite_sequence" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsql-prefix-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("prefix.db")?
+        exec_fixture_sql(
+            db_path,
+            """
+            CREATE TABLE sqliteX (id INTEGER PRIMARY KEY AUTOINCREMENT, val TEXT);
+            CREATE TABLE sqliteData (id INTEGER PRIMARY KEY, note TEXT);
+            INSERT INTO sqliteX (val) VALUES ('one');
+            INSERT INTO sqliteData (id, note) VALUES (1, 'two');
+            """,
+        )?
+
+        let (ci, oi, ei) = run_captured(["info", db_path.clone(), "--json"])?
+        assert ci == 0u8
+        assert ei == ""
+        let cur_i = std.json.Cursor.new(oi)
+        assert (cur_i.field("table_count")?.as_u64()?) == 2
+        assert oi.contains("\"name\":\"sqliteX\"")
+        assert oi.contains("\"name\":\"sqliteData\"")
+        assert !oi.contains("sqlite_sequence")
+
+        let (ct, ot, et) = run_captured(["tables", db_path.clone(), "--json"])?
+        assert ct == 0u8
+        assert et == ""
+        let cur_t = std.json.Cursor.new(ot)
+        assert (cur_t.field("count")?.as_u64()?) == 2
+        assert ot.contains("\"name\":\"sqliteX\"")
+        assert ot.contains("\"name\":\"sqliteData\"")
+        assert !ot.contains("sqlite_sequence")
+
+        let (cs, os, es) = run_captured(["schema", db_path, "--json"])?
+        assert cs == 0u8
+        assert es == ""
+        let cur_s = std.json.Cursor.new(os)
+        assert (cur_s.field("count")?.as_u64()?) == 2
+        assert os.contains("\"name\":\"sqliteX\"")
+        assert os.contains("\"name\":\"sqliteData\"")
+        assert !os.contains("sqlite_sequence")
+    }
+}
+
+test "bsql disambiguates duplicate JSON and NDJSON column keys deterministically" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsql-dupcol-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("dup.db")?
+        exec_fixture_sql(db_path, "CREATE TABLE t(a INT);")?
+
+        let (c1, o1, e1) = run_captured(["query", db_path.clone(), "SELECT 1 AS x, 2 AS x", "--json"])?
+        assert c1 == 0u8
+        assert e1 == ""
+        let cur1 = std.json.Cursor.new(o1)
+        let row1 = cur1.field("rows")?.index(0)?
+        assert (row1.field("x")?.as_u64()?) == 1
+        assert (row1.field("x_2")?.as_u64()?) == 2
+
+        let (c1n, o1n, e1n) = run_captured(["query", db_path.clone(), "SELECT 1 AS x, 2 AS x", "--ndjson"])?
+        assert c1n == 0u8
+        assert e1n == ""
+        let cur1n = std.json.Cursor.new(o1n.trim())
+        assert (cur1n.field("x")?.as_u64()?) == 1
+        assert (cur1n.field("x_2")?.as_u64()?) == 2
+
+        let (c2, o2, e2) = run_captured(["query", db_path.clone(), "SELECT 1 AS x, 2 AS x, 3 AS x_2", "--json"])?
+        assert c2 == 0u8
+        assert e2 == ""
+        let cur2 = std.json.Cursor.new(o2)
+        let row2 = cur2.field("rows")?.index(0)?
+        assert (row2.field("x")?.as_u64()?) == 1
+        assert (row2.field("x_3")?.as_u64()?) == 2
+        assert (row2.field("x_2")?.as_u64()?) == 3
+
+        let (c2n, o2n, e2n) = run_captured(["query", db_path, "SELECT 1 AS x, 2 AS x, 3 AS x_2", "--ndjson"])?
+        assert c2n == 0u8
+        assert e2n == ""
+        let cur2n = std.json.Cursor.new(o2n.trim())
+        assert (cur2n.field("x")?.as_u64()?) == 1
+        assert (cur2n.field("x_3")?.as_u64()?) == 2
+        assert (cur2n.field("x_2")?.as_u64()?) == 3
+    }
+}
+
+test "bsql fails closed under btest.FailingRandom and distinguishes WAL stat errors from missing WAL" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsql-hardening-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("app.db")?
+        create_fixture_db(db_path)?
+
+        // Missing -wal reports complete=true and wal_bytes=0
+        let (c_ok, o_ok, e_ok) = run_captured(["info", db_path.clone(), "--json"])?
+        assert c_ok == 0u8 && e_ok == ""
+        let cur_ok = std.json.Cursor.new(o_ok)
+        assert cur_ok.field("complete")?.as_bool()? == true
+        assert cur_ok.field("wal_bytes")?.as_u64()? == 0
+
+        // Non-regular directory at -wal path fails closed with rc=1 instead of reporting wal_bytes=0
+        std.sys.Fs.make_dir_all("${db_path}-wal")?
+        let (c_wal, _, e_wal) = run_captured(["info", db_path.clone(), "--json"])?
+        assert c_wal == 1u8
+        assert e_wal.contains("-wal") && e_wal.contains("not a regular file")
+        std.sys.Fs.remove("${db_path}-wal")?
+
+        // FailingRandom fails closed on both info and query
+        provide { btest.FailingRandom, std.sys.Stdio.Capture } {
+            let rc_i = run(["info", db_path.clone()])
+            assert rc_i == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("randomness")
+        }
+        provide { btest.FailingRandom, std.sys.Stdio.Capture } {
+            let rc_q = run(["query", db_path.clone(), "SELECT 1 AS x, 2 AS x", "--json"])
+            assert rc_q == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("randomness")
+        }
+
+        // CLI contract: --json=false -> plain text, --json=xyz -> rc=2, -- --help -> unknown subcommand/path (rc=2)
+        let (cf, of, _) = run_captured(["info", "--json=false", db_path.clone()])?
+        assert cf == 0u8 && !of.starts_with("{")
+        let (cb, _, _) = run_captured(["info", "--json=xyz", db_path])?
+        assert cb == 2u8
+        let (cd, _, _) = run_captured(["--", "--help"])?
+        assert cd == 2u8
+    }
+}
+
+test "bsql snap, diff, --max-cell, --max-rows, and fast-path header parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsql-partb-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_a = tmp.join("a.db")?
+        let db_b = tmp.join("b.db")?
+        create_fixture_db(db_a)?
+        create_fixture_db(db_b)?
+
+        // Add an oversized UTF-8 cell (> 200 bytes with multi-byte chars) and custom user_version to db_a
+        let big_bio = std.text.repeat("café-日本語-", 25)
+        exec_fixture_sql(
+            db_a,
+            "PRAGMA user_version = -42; INSERT INTO users (id, name, score, bio, avatar) VALUES (4, 'Dana', 7.5, '${big_bio}', X'00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF');",
+        )?
+        exec_fixture_sql(
+            db_b,
+            "PRAGMA user_version = -42; INSERT INTO users (id, name, score, bio, avatar) VALUES (4, 'Dana', 7.5, '${big_bio}', X'00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF');",
+        )?
+
+        // 1. Fast-path header parity: negative user_version = -42 and all header fields match PRAGMA exactly
+        let (ci, oi, ei) = run_captured(["info", db_a.clone(), "--json"])?
+        assert ci == 0u8 && ei == ""
+        let cur_i = std.json.Cursor.new(oi)
+        assert cur_i.field("user_version")?.as_i64()? == -42
+        assert cur_i.field("journal_mode")?.as_str()? == "delete"
+        assert cur_i.field("encoding")?.as_str()? == "UTF-8"
+        assert cur_i.field("complete")?.as_bool()? == true
+
+        // 2. bsql snap --sample 4 --max-cell 32 --json: truncates oversized UTF-8 cell + blob safely
+        let (cs, os, es) = run_captured(["snap", db_a.clone(), "--sample", "4", "--max-cell", "32", "--json"])?
+        assert cs == 0u8 && es == ""
+        let cur_s = std.json.Cursor.new(os)
+        assert cur_s.field("table_count")?.as_u64()? == 2
+        assert cur_s.field("view_count")?.as_u64()? == 1
+        assert cur_s.field("index_count")?.as_u64()? == 1
+        assert cur_s.field("sample_limit")?.as_u64()? == 4
+        assert cur_s.field("max_cell")?.as_u64()? == 32
+        assert cur_s.field("truncated_cells")?.as_u64()? == 2
+        assert cur_s.field("views")?.index(0)?.as_str()? == "active_users"
+        assert os.contains("idx_users_name")
+        assert os.contains("...")
+
+        // bsql snap text mode + --sample 0
+        let (cst, ost, est) = run_captured(["snap", db_a.clone(), "--sample", "0"])?
+        assert cst == 0u8 && est == ""
+        assert ost.contains("table users (rows=4")
+        assert ost.contains("idx_users_name")
+        assert !ost.contains("sample (")
+
+        // 3. bsql query --max-cell 24 --max-rows 2 --json
+        let (cq, oq, eq) = run_captured([
+            "query", db_a.clone(),
+            "SELECT id, bio FROM users ORDER BY id DESC",
+            "--max-cell", "24", "--max-rows", "2", "--json",
+        ])?
+        assert cq == 0u8 && eq == ""
+        let cur_q = std.json.Cursor.new(oq)
+        assert cur_q.field("row_count")?.as_u64()? == 2
+        assert cur_q.field("truncated")?.as_bool()? == true
+        assert cur_q.field("truncated_rows")?.as_bool()? == true
+        assert cur_q.field("truncated_cells")?.as_u64()? == 1
+        let bio0 = cur_q.field("rows")?.index(0)?.field("bio")?.as_str()?
+        assert bio0.len() <= 24 && bio0.ends_with("...")
+
+        // Default --max-cell 0 does not truncate cells
+        let (cq0, oq0, _) = run_captured(["query", db_a.clone(), "SELECT bio FROM users WHERE id = 4", "--json"])?
+        assert cq0 == 0u8
+        let cur_q0 = std.json.Cursor.new(oq0)
+        assert cur_q0.field("truncated")?.as_bool()? == false
+        assert cur_q0.field("truncated_rows")?.as_bool()? == false
+        assert cur_q0.field("truncated_cells")?.as_u64()? == 0
+        assert cur_q0.field("rows")?.index(0)?.field("bio")?.as_str()? == big_bio
+
+        // 4. bsql diff: identical -> rc=0
+        let (cd0, od0, ed0) = run_captured(["diff", db_a.clone(), db_b.clone(), "--json"])?
+        assert cd0 == 0u8 && ed0 == ""
+        let cur_d0 = std.json.Cursor.new(od0)
+        assert cur_d0.field("identical")?.as_bool()? == true
+
+        // Mutate db_b: add table, remove index, add column, add index, insert row -> rc=1
+        exec_fixture_sql(
+            db_b,
+            """
+            CREATE TABLE audit_log (id INTEGER PRIMARY KEY, msg TEXT);
+            ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'member';
+            DROP INDEX idx_users_name;
+            CREATE UNIQUE INDEX idx_events_kind ON events(kind);
+            INSERT INTO events (id, user_id, kind) VALUES (12, 2, 'logout');
+            """,
+        )?
+        let (cd1, od1, ed1) = run_captured(["diff", db_a.clone(), db_b.clone(), "--json"])?
+        assert cd1 == 1u8 && ed1 == ""
+        let cur_d1 = std.json.Cursor.new(od1)
+        assert cur_d1.field("identical")?.as_bool()? == false
+        assert cur_d1.field("tables_added")?.index(0)?.as_str()? == "audit_log"
+        assert od1.contains("\"name\":\"role\"")
+        assert od1.contains("idx_users_name")
+        assert od1.contains("idx_events_kind")
+        assert od1.contains("\"delta\":1")
+
+        // Diff text mode -> rc=1
+        let (cd1t, od1t, _) = run_captured(["diff", db_a.clone(), db_b.clone()])?
+        assert cd1t == 1u8
+        assert od1t.contains("+ table audit_log")
+        assert od1t.contains("+ col role")
+
+        // Diff missing file -> rc=2 (error exit code contract for diff!)
+        let (cd2, _, ed2) = run_captured(["diff", db_a.clone(), tmp.join("no_such.db")?])?
+        assert cd2 == 2u8
+        assert ed2.contains("bsql:")
+
+        // Flag validation: --sample rejected on query; --max-rows rejected on snap; FailingRandom fails closed
+        let (cf1, _, _) = run_captured(["query", db_a.clone(), "SELECT 1", "--sample", "2"])?
+        assert cf1 == 2u8
+        let (cf2, _, _) = run_captured(["snap", db_a.clone(), "--max-rows", "2"])?
+        assert cf2 == 2u8
+        provide { btest.FailingRandom, std.sys.Stdio.Capture } {
+            assert run(["snap", db_a.clone()]) == 1u8
+            assert run(["diff", db_a, db_b]) == 2u8
+        }
+    }
+}
+
+test "regression r2: bsql diff column order/UNIQUE/autoindex, header signedness, journal, UTF-8 cap, CLI flags" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsql-r2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dx = tmp.join("x.db")?
+        let dy = tmp.join("y.db")?
+        let du1 = tmp.join("u1.db")?
+        let du2 = tmp.join("u2.db")?
+        exec_fixture_sql(dx, "CREATE TABLE t(a TEXT, b INT);")?
+        exec_fixture_sql(dy, "CREATE TABLE t(b INT, a TEXT);")?
+        exec_fixture_sql(du1, "CREATE TABLE u(a TEXT);")?
+        exec_fixture_sql(du2, "CREATE TABLE u(a TEXT UNIQUE);")?
+
+        // H4: column order change is a difference (cid + definition)
+        let (c1, o1, _) = run_captured(["diff", dx.clone(), dy.clone(), "--json"])?
+        assert c1 == 1u8
+        assert o1.contains("\"identical\":false")
+        assert o1.contains("\"sql_changed\":true")
+        assert o1.contains("\"from_cid\":0")
+        // H4: UNIQUE constraint adds implicit autoindex and changes the definition
+        let (c2, o2, _) = run_captured(["diff", du1.clone(), du2.clone(), "--json"])?
+        assert c2 == 1u8
+        assert o2.contains("sqlite_autoindex_u_1")
+        assert o2.contains("\"sql_changed\":true")
+        // L3: text diff renders definition + index details
+        let (c3, o3, _) = run_captured(["diff", du1.clone(), du2.clone()])?
+        assert c3 == 1u8
+        assert o3.contains("~ definition:")
+        assert o3.contains("+ index sqlite_autoindex_u_1 on u")
+
+        // M7: negative schema_version decodes as signed in header fast path
+        let raw = std.sys.Fs.read(dx)?
+        raw[40] = 0xffu8
+        raw[41] = 0xffu8
+        raw[42] = 0xffu8
+        raw[43] = 0xffu8
+        let dneg = tmp.join("neg.db")?
+        std.sys.Fs.write(dneg, raw)?
+        let st = std.sys.Fs.stat(dneg)?
+        let .Some(h) = try_read_sqlite_header_fast(dneg, st.len, 0) else { assert false; return }
+        assert h.schema_version == -1
+        // M6: a non-empty rollback journal disables the direct header fast path
+        std.sys.write_text("${dneg}-journal", "pending")?
+        assert try_read_sqlite_header_fast(dneg, st.len, 0) is .None
+
+        // M8: invalid UTF-8 is repaired before measuring the cell cap
+        let (c4, o4, _) = run_captured(["query", dx.clone(), "SELECT CAST(x'FF' AS TEXT) AS a", "--max-cell=1", "--json"])?
+        assert c4 == 0u8
+        let cur4 = std.json.Cursor.new(o4)
+        assert cur4.field("truncated_cells")?.as_u64()? == 1
+        assert cur4.field("rows")?.index(0)?.field("a")?.as_str()?.len() <= 1
+
+        // L1/L2: query-only and conflicting output flags, oversized --sample
+        let (c5, _, _) = run_captured(["snap", dx.clone(), "--ndjson=false"])?
+        assert c5 == 2u8
+        let (c6, _, _) = run_captured(["query", dx.clone(), "SELECT 1", "--ndjson", "--json"])?
+        assert c6 == 2u8
+        let (c7, _, _) = run_captured(["snap", dx, "--sample=9223372036854775808"])?
+        assert c7 == 2u8
+    }
+}

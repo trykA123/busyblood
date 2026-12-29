@@ -1,0 +1,930 @@
+/// Unit tests for `bmap`: language detection, multi-language symbol extraction,
+/// block comment / multi-line string skipping, `--pub-only`, CLI parsing, and walk integration.
+namespace bmap
+
+test "lang detection and --lang alias parsing" {
+    assert detect_lang("src/lib.rs") == .Some(.Rust)
+    assert detect_lang("web/app.tsx") == .Some(.Ts)
+    assert detect_lang("web/index.mjs") == .Some(.Js)
+    assert detect_lang("app/Main.kt") == .Some(.Kotlin)
+    assert detect_lang("lib/main.dart") == .Some(.Dart)
+    assert detect_lang("scripts/run.py") == .Some(.Python)
+    assert detect_lang("cmd/main.go") == .Some(.Go)
+    assert detect_lang("include/core.h") == .Some(.C)
+    assert detect_lang("src/engine.cpp") == .Some(.Cpp)
+    assert detect_lang("bin/deploy.bash") == .Some(.Shell)
+    assert detect_lang("tools/bmap/main.blood") == .Some(.Blood)
+    assert detect_lang("migrations/001.sql") == .Some(.Sql)
+    assert detect_lang("README.md") == .Some(.Markdown)
+    assert detect_lang("assets/logo.png") is .None
+
+    assert Lang.from_name("RS") == .Some(.Rust)
+    assert Lang.from_name("TypeScript") == .Some(.Ts)
+    assert Lang.from_name("kt") == .Some(.Kotlin)
+    assert Lang.from_name("Dart") == .Some(.Dart)
+    assert Lang.from_name("markdown") == .Some(.Markdown)
+    assert Lang.from_name("unknown_xyz") is .None
+    assert usage_text().contains("dart")
+}
+
+test "rust extraction with block comments, raw strings, impl methods, and pub-only" {
+    let src: str = "/*\n"
+    src.push("pub fn fake_in_comment() {}\n")
+    src.push("*/\n")
+    src.push("pub mod config;\n")
+    src.push("pub const MAX_RETRIES: usize = 3;\n")
+    src.push("pub struct Config {\n")
+    src.push("    pub name: String,\n")
+    src.push("}\n")
+    src.push("impl Config {\n")
+    src.push("    pub async fn load(path: &Path) -> Result<Config> {\n")
+    src.push("        let s = r#\"\n")
+    src.push("pub fn fake_in_raw_string() {}\n")
+    src.push("\"#;\n")
+    src.push("    }\n")
+    src.push("    fn helper() {}\n")
+    src.push("}\n")
+    src.push("pub trait Loader {\n")
+    src.push("    fn reload(&mut self);\n")
+    src.push("}\n")
+
+    let all: FileMap = extract_source("cfg.rs", .Rust, src, false)
+    assert all.lang == "rust"
+    assert all.lines == 19
+    assert all.symbols.len() == 8
+    assert all.symbols[0].line == 4 && all.symbols[0].kind == "mod" && all.symbols[0].is_pub
+    assert all.symbols[1].line == 5 && all.symbols[1].kind == "const" && all.symbols[1].is_pub
+    assert all.symbols[2].line == 6 && all.symbols[2].kind == "struct" && all.symbols[2].sig == "pub struct Config"
+    assert all.symbols[3].line == 9 && all.symbols[3].kind == "impl" && !all.symbols[3].is_pub
+    assert all.symbols[4].line == 10 && all.symbols[4].kind == "fn" && all.symbols[4].is_pub
+    assert all.symbols[5].line == 15 && all.symbols[5].kind == "fn" && !all.symbols[5].is_pub
+    assert all.symbols[6].line == 17 && all.symbols[6].kind == "trait" && all.symbols[6].is_pub
+    assert all.symbols[7].line == 18 && all.symbols[7].kind == "fn" && !all.symbols[7].is_pub
+
+    let pub_only: FileMap = extract_source("cfg.rs", .Rust, src, true)
+    assert pub_only.symbols.len() == 5
+    for sym in pub_only.symbols {
+        assert sym.is_pub
+    }
+}
+
+test "typescript extraction with comments, templates, arrows, and pub-only" {
+    let src: str = "/*\n"
+    src.push("export function fakeComment() {}\n")
+    src.push("*/\n")
+    src.push("export interface User {\n")
+    src.push("  id: string;\n")
+    src.push("}\n")
+    src.push("export type Role = 'admin' | 'guest';\n")
+    src.push("export enum Status { Active, Disabled }\n")
+    src.push("export class Service {\n")
+    src.push("  public async fetch(id: string): Promise<User> {\n")
+    src.push("    const tpl = `\n")
+    src.push("export function fakeTemplate() {}\n")
+    src.push("`;\n")
+    src.push("  }\n")
+    src.push("  private reset() {}\n")
+    src.push("}\n")
+    src.push("export const compute = (x: { a: number }) => {\n")
+    src.push("  return x.a;\n")
+    src.push("};\n")
+    src.push("const localArrow = (v: number) => v + 1;\n")
+
+    let all: FileMap = extract_source("svc.ts", .Ts, src, false)
+    assert all.symbols.len() == 8
+    assert all.symbols[0].kind == "interface" && all.symbols[0].line == 4 && all.symbols[0].is_pub
+    assert all.symbols[1].kind == "type" && all.symbols[1].line == 7 && all.symbols[1].is_pub
+    assert all.symbols[2].kind == "enum" && all.symbols[2].line == 8 && all.symbols[2].is_pub
+    assert all.symbols[3].kind == "class" && all.symbols[3].line == 9 && all.symbols[3].is_pub
+    assert all.symbols[4].kind == "fn" && all.symbols[4].line == 10 && all.symbols[4].is_pub
+    assert all.symbols[5].kind == "fn" && all.symbols[5].line == 15 && !all.symbols[5].is_pub
+    assert all.symbols[6].kind == "fn" && all.symbols[6].line == 17 && all.symbols[6].is_pub
+    assert all.symbols[6].sig == "export const compute = (x: { a: number }) =>"
+    assert all.symbols[7].kind == "fn" && all.symbols[7].line == 20 && !all.symbols[7].is_pub
+
+    let pub_only: FileMap = extract_source("svc.ts", .Ts, src, true)
+    assert pub_only.symbols.len() == 6
+}
+
+test "python extraction preserves class method indent and skips docstrings" {
+    let src: str = "\"\"\"\n"
+    src.push("def fake_docstring():\n")
+    src.push("    pass\n")
+    src.push("\"\"\"\n")
+    src.push("class Client:\n")
+    src.push("    def connect(self, host: str) -> bool:\n")
+    src.push("        return True\n")
+    src.push("    def _internal(self):\n")
+    src.push("        pass\n")
+    src.push("async def fetch_all(urls: list[str]):\n")
+    src.push("    pass\n")
+
+    let all: FileMap = extract_source("client.py", .Python, src, false)
+    assert all.symbols.len() == 4
+    assert all.symbols[0].line == 5 && all.symbols[0].kind == "class" && all.symbols[0].sig == "class Client"
+    assert all.symbols[1].line == 6 && all.symbols[1].kind == "fn" && all.symbols[1].sig == "  def connect(self, host: str) -> bool"
+    assert all.symbols[2].line == 8 && all.symbols[2].kind == "fn" && !all.symbols[2].is_pub
+    assert all.symbols[3].line == 10 && all.symbols[3].kind == "fn" && all.symbols[3].sig == "async def fetch_all(urls: list[str])"
+
+    let pub_only: FileMap = extract_source("client.py", .Python, src, true)
+    assert pub_only.symbols.len() == 3
+}
+
+test "kotlin extraction handles nested block comments and modifiers" {
+    let src: str = "/* outer /* nested */ still comment\n"
+    src.push("fun fakeCommented() {}\n")
+    src.push("*/\n")
+    src.push("sealed interface Event\n")
+    src.push("data class User(val id: Long) {\n")
+    src.push("    suspend fun refresh() {}\n")
+    src.push("    private fun secret() {}\n")
+    src.push("}\n")
+    src.push("enum class Mode { Fast, Safe }\n")
+    src.push("object Registry {}\n")
+
+    let all: FileMap = extract_source("Main.kt", .Kotlin, src, false)
+    assert all.symbols.len() == 6
+    assert all.symbols[0].kind == "interface" && all.symbols[0].line == 4
+    assert all.symbols[1].kind == "class" && all.symbols[1].line == 5
+    assert all.symbols[2].kind == "fn" && all.symbols[2].line == 6 && all.symbols[2].is_pub
+    assert all.symbols[3].kind == "fn" && all.symbols[3].line == 7 && !all.symbols[3].is_pub
+    assert all.symbols[4].kind == "enum" && all.symbols[4].line == 9
+    assert all.symbols[5].kind == "class" && all.symbols[5].line == 10
+
+    let pub_only: FileMap = extract_source("Main.kt", .Kotlin, src, true)
+    assert pub_only.symbols.len() == 5
+}
+
+test "dart extraction covers classes, mixins, extensions, typedefs, methods, getters/setters, privacy, and comments" {
+    let src: str = "// void fakeLineComment() {}\n"
+    src.push("/// class FakeDocComment {}\n")
+    src.push("/*\n")
+    src.push("class FakeBlockComment {}\n")
+    src.push("*/\n")
+    src.push("typedef JsonMap = Map<String, dynamic>;\n")
+    src.push("typedef _InternalFilter<T> = bool Function(T item);\n")
+    src.push("sealed class AuthState {}\n")
+    src.push("abstract interface class Repository<T> {\n")
+    src.push("  Future<T?> fetch(String id);\n")
+    src.push("}\n")
+    src.push("base class _BaseClient {\n")
+    src.push("  Future<String> get(Uri url) async {\n")
+    src.push("    final q = '''\n")
+    src.push("class FakeTripleSingle {}\n")
+    src.push("''';\n")
+    src.push("    final d = \"\"\"\n")
+    src.push("void fakeTripleDouble() {}\n")
+    src.push("\"\"\";\n")
+    src.push("    return q + d;\n")
+    src.push("  }\n")
+    src.push("}\n")
+    src.push("final class CounterWidget extends StatelessWidget {\n")
+    src.push("  final int count = 0;\n")
+    src.push("  @override\n")
+    src.push("  Widget build(BuildContext context) {\n")
+    src.push("    setState(() {\n")
+    src.push("      _refresh();\n")
+    src.push("    });\n")
+    src.push("    return Text('ok');\n")
+    src.push("  }\n")
+    src.push("  static Future<CounterWidget> load(String path) async {\n")
+    src.push("    return CounterWidget();\n")
+    src.push("  }\n")
+    src.push("  int get doubled => count * 2;\n")
+    src.push("  set _hidden(int v) {}\n")
+    src.push("  void _refresh() {}\n")
+    src.push("}\n")
+    src.push("mixin Cacheable on Repository {}\n")
+    src.push("enum ThemeMode { light, dark }\n")
+    src.push("extension StringExt on String {\n")
+    src.push("  bool get isBlank => trim().isEmpty;\n")
+    src.push("}\n")
+    src.push("extension _PrivateExt on int {}\n")
+    src.push("void main(List<String> args) {\n")
+    src.push("}\n")
+    src.push("String _formatTag(String raw) => raw.trim();\n")
+
+    let all: FileMap = extract_source("app.dart", .Dart, src, false)
+    assert all.lang == "dart"
+    assert all.symbols.len() == 20
+    assert all.symbols[0].line == 6 && all.symbols[0].kind == "type" && all.symbols[0].is_pub
+    assert all.symbols[1].line == 7 && all.symbols[1].kind == "type" && !all.symbols[1].is_pub
+    assert all.symbols[2].line == 8 && all.symbols[2].kind == "class" && all.symbols[2].is_pub
+    assert all.symbols[3].line == 9 && all.symbols[3].kind == "class" && all.symbols[3].is_pub
+    assert all.symbols[4].line == 10 && all.symbols[4].kind == "fn" && all.symbols[4].is_pub
+    assert all.symbols[5].line == 12 && all.symbols[5].kind == "class" && !all.symbols[5].is_pub
+    assert all.symbols[6].line == 13 && all.symbols[6].kind == "fn" && all.symbols[6].is_pub
+    assert all.symbols[7].line == 23 && all.symbols[7].kind == "class" && all.symbols[7].is_pub
+    assert all.symbols[8].line == 26 && all.symbols[8].kind == "fn" && all.symbols[8].is_pub
+    assert all.symbols[9].line == 32 && all.symbols[9].kind == "fn" && all.symbols[9].is_pub
+    assert all.symbols[10].line == 35 && all.symbols[10].kind == "fn" && all.symbols[10].is_pub
+    assert all.symbols[11].line == 36 && all.symbols[11].kind == "fn" && !all.symbols[11].is_pub
+    assert all.symbols[12].line == 37 && all.symbols[12].kind == "fn" && !all.symbols[12].is_pub
+    assert all.symbols[13].line == 39 && all.symbols[13].kind == "mixin" && all.symbols[13].is_pub
+    assert all.symbols[14].line == 40 && all.symbols[14].kind == "enum" && all.symbols[14].is_pub
+    assert all.symbols[15].line == 41 && all.symbols[15].kind == "extension" && all.symbols[15].is_pub
+    assert all.symbols[16].line == 42 && all.symbols[16].kind == "fn" && all.symbols[16].is_pub
+    assert all.symbols[17].line == 44 && all.symbols[17].kind == "extension" && !all.symbols[17].is_pub
+    assert all.symbols[18].line == 45 && all.symbols[18].kind == "fn" && all.symbols[18].is_pub
+    assert all.symbols[19].line == 47 && all.symbols[19].kind == "fn" && !all.symbols[19].is_pub
+
+    let pub_only: FileMap = extract_source("app.dart", .Dart, src, true)
+    assert pub_only.symbols.len() == 14
+    for sym in pub_only.symbols {
+        assert sym.is_pub
+    }
+}
+
+test "blood extraction preserves needs/fails clauses and skips triple-quoted strings" {
+    let src: str = "namespace demo.api\n"
+    src.push("pub const LIMIT: u64 = 100\n")
+    src.push("pub linear struct Handle {\n")
+    src.push("    pub fd: u64\n")
+    src.push("}\n")
+    src.push("pub fn load(p: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {\n")
+    src.push("    let s = \"\"\"\n")
+    src.push("pub fn fake_inside_multiline() -> u64\n")
+    src.push("\"\"\"\n")
+    src.push("    s\n")
+    src.push("}\n")
+    src.push("priv fn helper() -> u64 { 1 }\n")
+
+    let all: FileMap = extract_source("api.blood", .Blood, src, false)
+    assert all.symbols.len() == 5
+    assert all.symbols[0].kind == "mod" && all.symbols[0].line == 1
+    assert all.symbols[1].kind == "const" && all.symbols[1].line == 2 && all.symbols[1].is_pub
+    assert all.symbols[2].kind == "struct" && all.symbols[2].line == 3 && all.symbols[2].sig == "pub linear struct Handle"
+    assert all.symbols[3].kind == "fn" && all.symbols[3].line == 6
+    assert all.symbols[3].sig == "pub fn load(p: str) -> str needs { std.sys.Fs } fails { std.sys.IoError }"
+    assert all.symbols[4].kind == "fn" && all.symbols[4].line == 12 && !all.symbols[4].is_pub
+
+    let pub_only: FileMap = extract_source("api.blood", .Blood, src, true)
+    assert pub_only.symbols.len() == 3
+}
+
+test "markdown extraction skips fenced code blocks" {
+    let src: str = "# Top Title\n"
+    src.push("## Section One\n")
+    src.push("```bash\n")
+    src.push("# Not a heading inside bash fence\n")
+    src.push("echo hi\n")
+    src.push("```\n")
+    src.push("### Sub Section\n")
+    src.push("#### Level 4 ignored\n")
+
+    let fm: FileMap = extract_source("README.md", .Markdown, src, false)
+    assert fm.symbols.len() == 3
+    assert fm.symbols[0].line == 1 && fm.symbols[0].kind == "heading" && fm.symbols[0].sig == "# Top Title"
+    assert fm.symbols[1].line == 2 && fm.symbols[1].sig == "## Section One"
+    assert fm.symbols[2].line == 7 && fm.symbols[2].sig == "### Sub Section"
+}
+
+test "go, c, shell, and sql extraction" {
+    let go_src: str = "/*\nfunc Fake() {}\n*/\n"
+    go_src.push("type Server struct {\n}\n")
+    go_src.push("type Store interface {\n}\n")
+    go_src.push("func (s *Server) Handle(id int) error {\n")
+    go_src.push("    raw := `\nfunc FakeRaw() {}\n`\n")
+    go_src.push("}\n")
+    go_src.push("func helper() {}\n")
+    let g: FileMap = extract_source("srv.go", .Go, go_src, false)
+    assert g.symbols.len() == 4
+    assert g.symbols[0].kind == "struct" && g.symbols[0].is_pub
+    assert g.symbols[1].kind == "interface" && g.symbols[1].is_pub
+    assert g.symbols[2].kind == "fn" && g.symbols[2].is_pub
+    assert g.symbols[3].kind == "fn" && !g.symbols[3].is_pub
+
+    let c_src: str = "typedef unsigned long u64_t;\n"
+    c_src.push("struct Point { int x; int y; };\n")
+    c_src.push("static int internal_add(int a, int b) {\n")
+    c_src.push("    return a + b;\n")
+    c_src.push("}\n")
+    c_src.push("int public_api(int n);\n")
+    let c: FileMap = extract_source("pt.c", .C, c_src, false)
+    assert c.symbols.len() == 4
+    assert c.symbols[0].kind == "type"
+    assert c.symbols[1].kind == "struct"
+    assert c.symbols[2].kind == "fn" && !c.symbols[2].is_pub
+    assert c.symbols[3].kind == "fn" && c.symbols[3].is_pub
+
+    let sh_src: str = "build_all() {\n"
+    sh_src.push("  cat <<EOF\n")
+    sh_src.push("fake_in_heredoc() {\n")
+    sh_src.push("EOF\n")
+    sh_src.push("}\n")
+    sh_src.push("function _private_step {\n")
+    sh_src.push("  echo ok\n")
+    sh_src.push("}\n")
+    let sh: FileMap = extract_source("run.sh", .Shell, sh_src, false)
+    assert sh.symbols.len() == 2
+    assert sh.symbols[0].kind == "fn" && sh.symbols[0].is_pub
+    assert sh.symbols[1].kind == "fn" && !sh.symbols[1].is_pub
+
+    let sql_src: str = "-- CREATE TABLE fake_comment (id INT);\n"
+    sql_src.push("CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY);\n")
+    sql_src.push("CREATE VIEW active_users AS SELECT * FROM users;\n")
+    sql_src.push("CREATE UNIQUE INDEX idx_users_id ON users(id);\n")
+    sql_src.push("CREATE TRIGGER trg_users AFTER INSERT ON users BEGIN END;\n")
+    let sq: FileMap = extract_source("schema.sql", .Sql, sql_src, false)
+    assert sq.symbols.len() == 4
+    for sym in sq.symbols {
+        assert sym.kind == "table"
+    }
+}
+
+test "binary check, cli parsing, and json encoding shape" {
+    assert is_binary([65u8, 0u8, 66u8])
+    assert !is_binary([65u8, 66u8, 10u8])
+
+    let ok_args = parse_args(["src", "--lang", "rust", "--max-files=10", "--max-depth", "4", "--pub-only", "--json"])
+    assert ok_args is .Ok(_)
+    if ok_args is .Ok(c) {
+        assert c.paths.len() == 1 && c.paths[0] == "src"
+        assert c.lang == .Some(.Rust)
+        assert c.max_files == 10
+        assert c.max_depth == 4
+        assert c.pub_only && c.json && !c.stats
+    }
+
+    assert parse_args(["--bogus"]) is .Err(_)
+    assert parse_args(["--max-files", "abc"]) is .Err(_)
+
+    let fm: FileMap = extract_source("a.rs", .Rust, "pub fn demo() {}\n", false)
+    let files: Vec<FileMap> = [fm]
+    let totals: Totals = compute_totals(files)
+    let j: str = format_json(files, totals, [], .Complete, 1, 0)
+    let cur: std.json.Cursor = std.json.Cursor.new(j)
+    assert cur.field("complete")?.as_bool()? == true
+    assert cur.field("truncated")?.as_bool()? == false
+    assert cur.field("searched_files")?.as_u64()? == 1
+    assert cur.field("skipped_files")?.as_u64()? == 0
+    assert cur.field("totals")?.field("files")?.as_u64()? == 1
+    assert cur.field("totals")?.field("symbols")?.as_u64()? == 1
+    assert cur.field("totals")?.field("lines")?.as_u64()? == 1
+    let f0: std.json.Cursor = cur.field("files")?.index(0)?
+    assert f0.field("path")?.as_str()? == "a.rs"
+    assert f0.field("lang")?.as_str()? == "rust"
+    let s0: std.json.Cursor = f0.field("symbols")?.index(0)?
+    assert s0.field("line")?.as_u64()? == 1
+    assert s0.field("kind")?.as_str()? == "fn"
+    assert s0.field("pub")?.as_bool()? == true
+}
+
+test "walk respects gitignore and skips .git in temp directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmap-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "ignored_dir"))?
+        std.sys.Fs.write(std.path.join(root, ".gitignore"), std.bytes.of_str("ignored_dir/\n"))?
+        std.sys.Fs.write(std.path.join(root, "keep.rs"), std.bytes.of_str("pub fn kept() {}\n"))?
+        std.sys.Fs.write(std.path.join(root, "ignored_dir/skip.rs"), std.bytes.of_str("pub fn skipped() {}\n"))?
+        std.sys.Fs.write(std.path.join(root, ".git/inside.rs"), std.bytes.of_str("pub fn git_file() {}\n"))?
+
+        let rc: u8 = run([root, "--json"])
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let cur: std.json.Cursor = std.json.Cursor.new(out)
+        assert cur.field("complete")?.as_bool()? == true
+        assert cur.field("truncated")?.as_bool()? == false
+        assert cur.field("skipped_files")?.as_u64()? == 0
+        assert out.contains("kept")
+        assert !out.contains("skip.rs")
+        assert !out.contains("fn skipped")
+        assert !out.contains("git_file")
+    }
+}
+
+test "js const fn ignores escaped quotes inside string and template literals" {
+    let src: str = "const fakeDq = \"a\\\" => b\";\n"
+    src.push("export const exportedStr = \"a\\\" => b\";\n")
+    src.push("const fakeSq = 'a\\' => b';\n")
+    src.push("const fakeTpl = `a\\` => b`;\n")
+    src.push("const realAfterEsc = \"a\\\\\" + ((x) => x + 1);\n")
+    src.push("export const realArrow = (x) => x * 2;\n")
+
+    let fm: FileMap = extract_source("esc.js", .Js, src, false)
+    assert fm.symbols.len() == 3
+    assert fm.symbols[0].line == 2 && fm.symbols[0].kind == "const" && fm.symbols[0].is_pub
+    assert fm.symbols[1].line == 5 && fm.symbols[1].kind == "fn" && !fm.symbols[1].is_pub
+    assert fm.symbols[2].line == 6 && fm.symbols[2].kind == "fn" && fm.symbols[2].is_pub
+}
+
+test "cpp default args, template default args, and extern C linkage headers" {
+    let src: str = "extern \"C\" int c_api_init(int flags = 0);\n"
+    src.push("extern \"C++\" void cpp_bridge(const char* host = \"localhost\") {\n")
+    src.push("}\n")
+    src.push("template <typename T = int> T clamp_val(T v, T lo = 0, T hi = 100) {\n")
+    src.push("    return v;\n")
+    src.push("}\n")
+    src.push("int connect_peer(const char* host = \"127.0.0.1\", int port = 8080);\n")
+    src.push("int not_a_fn = connect_peer(\"x\", 1);\n")
+    src.push("const char* str_var = \"fake(1)\";\n")
+    src.push("extern \"C\" {\n")
+    src.push("}\n")
+
+    let fm: FileMap = extract_source("api.cpp", .Cpp, src, false)
+    assert fm.symbols.len() == 4
+    assert fm.symbols[0].line == 1 && fm.symbols[0].kind == "fn" && fm.symbols[0].is_pub
+    assert fm.symbols[1].line == 2 && fm.symbols[1].kind == "fn" && fm.symbols[1].is_pub
+    assert fm.symbols[2].line == 4 && fm.symbols[2].kind == "fn" && fm.symbols[2].is_pub
+    assert fm.symbols[3].line == 7 && fm.symbols[3].kind == "fn" && fm.symbols[3].is_pub
+}
+
+test "skips files over 2 MiB and invalid UTF-8 files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmap-skip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+
+        std.sys.Fs.write(std.path.join(root, "good.rs"), std.bytes.of_str("pub fn good_fn() {}\n"))?
+        // Invalid UTF-8 source file
+        let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x80u8, 0x0Au8]
+        std.sys.Fs.write(std.path.join(root, "bad_utf8.rs"), bad_utf8)?
+        // Over 2 MiB source file
+        let huge: Vec<u8> = Vec.filled<u8>(MAX_FILE_BYTES + 16, 'a')
+        std.sys.Fs.write(std.path.join(root, "huge.rs"), huge)?
+
+        let rc: u8 = run([root, "--json"])
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let cur: std.json.Cursor = std.json.Cursor.new(out)
+        assert cur.field("complete")?.as_bool()? == false
+        assert cur.field("truncated")?.as_bool()? == false
+        assert cur.field("searched_files")?.as_u64()? == 3
+        assert cur.field("skipped_files")?.as_u64()? == 2
+        assert cur.field("totals")?.field("files")?.as_u64()? == 1
+        assert cur.field("totals")?.field("symbols")?.as_u64()? == 1
+        assert out.contains("good_fn")
+        assert !out.contains("bad_utf8.rs")
+        assert !out.contains("huge.rs")
+    }
+}
+
+test "stats text and json formatting and alphabetical language ordering" {
+    let f_rs: FileMap = extract_source("a.rs", .Rust, "pub fn r() {}\n", false)
+    let f_bl: FileMap = extract_source("b.blood", .Blood, "pub fn b() -> u64 { 1 }\n", false)
+    let f_ts: FileMap = extract_source("c.ts", .Ts, "export function t() {}\n", false)
+    let files: Vec<FileMap> = [f_ts, f_rs, f_bl]
+    let totals: Totals = compute_totals(files)
+    let stats: Vec<LangStat> = compute_stats(files)
+
+    assert stats.len() == 3
+    assert stats[0].lang == "blood" && stats[0].files == 1 && stats[0].symbols == 1
+    assert stats[1].lang == "rust" && stats[1].files == 1 && stats[1].symbols == 1
+    assert stats[2].lang == "ts" && stats[2].files == 1 && stats[2].symbols == 1
+
+    let txt: str = format_stats_text(stats, totals)
+    assert txt.starts_with("lang       files  lines    symbols\n")
+    assert txt.contains("blood      1  1  1\n")
+    assert txt.contains("rust       1  1  1\n")
+    assert txt.contains("ts         1  1  1\n")
+    assert txt.contains("summary: files=3 symbols=3 total_lines=3\n")
+
+    let j: str = format_json(files, totals, stats, .Complete, 3, 0)
+    let cur: std.json.Cursor = std.json.Cursor.new(j)
+    assert cur.field("complete")?.as_bool()? == true
+    assert cur.field("truncated")?.as_bool()? == false
+    assert cur.field("searched_files")?.as_u64()? == 3
+    assert cur.field("skipped_files")?.as_u64()? == 0
+    assert cur.field("stats")?.index(0)?.field("lang")?.as_str()? == "blood"
+    assert cur.field("stats")?.index(1)?.field("lang")?.as_str()? == "rust"
+    assert cur.field("stats")?.index(2)?.field("lang")?.as_str()? == "ts"
+}
+
+test "go block comments containing backticks do not corrupt raw-string tracking" {
+    let src: str = "/* a single ` */\n"
+    src.push("func Real() {}\n")
+    src.push("/* multi-line `\n")
+    src.push("func FakeInsideBlock() {}\n")
+    src.push("still comment ` */\n")
+    src.push("func AfterMultiBlock() {}\n")
+    src.push("/* comment */ var s = `\n")
+    src.push("func FakeInRawAfterBlock() {}\n")
+    src.push("`\n")
+    src.push("func FinalReal() {}\n")
+
+    let fm: FileMap = extract_source("block_tick.go", .Go, src, false)
+    assert fm.symbols.len() == 3
+    assert fm.symbols[0].line == 2 && fm.symbols[0].sig == "func Real()"
+    assert fm.symbols[1].line == 6 && fm.symbols[1].sig == "func AfterMultiBlock()"
+    assert fm.symbols[2].line == 10 && fm.symbols[2].sig == "func FinalReal()"
+}
+
+test "max-files 0 and truncation warning with deterministic multi-chunk parallel ordering" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmap-det")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+
+        // Create 21 valid source files (crossing the 16-file multi-chunk threshold with uneven chunks)
+        // plus skipped binary, invalid UTF-8, and non-source files.
+        let expected_names: Vec<str> = []
+        for idx in 0u64..21u64 {
+            let tag = if idx < 10 { "0${idx}" } else { "${idx}" }
+            let fname = "f${tag}.rs"
+            expected_names.push(fname.clone())
+            let body = "pub fn fn_${tag}() {}\n"
+            std.sys.Fs.write(std.path.join(root, fname), std.bytes.of_str(body))?
+        }
+        // Skipped source-extension files (binary and invalid UTF-8) and non-source file
+        let bin_data: Vec<u8> = [0x00u8, 0x01u8, 0x02u8]
+        std.sys.Fs.write(std.path.join(root, "f07_bin.rs"), bin_data)?
+        let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x80u8, 0x0Au8]
+        std.sys.Fs.write(std.path.join(root, "f15_bad.rs"), bad_utf8)?
+        std.sys.Fs.write(std.path.join(root, "notes.txt"), std.bytes.of_str("ignored non-source\n"))?
+
+        // --max-files 0 returns 0 files, marks complete=false truncated=true, and warns on stderr
+        provide { std.sys.Stdio.Capture } {
+            let rc0: u8 = run([root.clone(), "--max-files", "0", "--json"])
+            assert rc0 == 0u8
+            let out0: str = std.sys.Stdio.Capture.stdout_text()?
+            let err0: str = std.sys.Stdio.Capture.stderr_text()?
+            let cur0: std.json.Cursor = std.json.Cursor.new(out0)
+            assert cur0.field("complete")?.as_bool()? == false
+            assert cur0.field("truncated")?.as_bool()? == true
+            assert cur0.field("searched_files")?.as_u64()? == 0
+            assert cur0.field("skipped_files")?.as_u64()? == 0
+            assert cur0.field("totals")?.field("files")?.as_u64()? == 0
+            assert err0.contains("reached --max-files limit (0)")
+        }
+
+        // --json=false disables JSON; --json=xyz fails with rc=2; -- --help treats --help as path (rc=1)
+        provide { std.sys.Stdio.Capture } {
+            let rc_f: u8 = run([root.clone(), "--json=false"])
+            assert rc_f == 0u8
+            assert !std.sys.Stdio.Capture.stdout_text()?.starts_with("{")
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert run([root.clone(), "--json=xyz"]) == 2u8
+            assert run(["--", "--help"]) == 1u8
+        }
+
+        // Deterministic ordering across multi-chunk parallel map (23 jobs -> 4 uneven chunks)
+        let out1: str = provide { std.sys.Stdio.Capture } {
+            let rc1: u8 = run([root.clone(), "--json"])
+            assert rc1 == 0u8
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        let out2: str = provide { std.sys.Stdio.Capture } {
+            let rc2: u8 = run([root.clone(), "--json"])
+            assert rc2 == 0u8
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert out1 == out2
+        let cur1: std.json.Cursor = std.json.Cursor.new(out1)
+        assert cur1.field("totals")?.field("files")?.as_u64()? == 21
+        assert cur1.field("totals")?.field("symbols")?.as_u64()? == 21
+        let files_cur = cur1.field("files")?
+        for idx in 0u64..21u64 {
+            let p: str = files_cur.index(idx)?.field("path")?.as_str()?
+            assert p.ends_with(expected_names[idx])
+        }
+    }
+}
+
+/// Convenience pure helper invoking `focus_source_reuse` on one source string.
+priv fn focus_source(path: str, lang: Lang, text: str, needle: str, pub_only: bool) -> FocusFile {
+    let spans: Vec<syntax.Span> = Vec.with_capacity<syntax.Span>(32)
+    let (ff, _) = focus_source_reuse(path.clone(), lang, text, needle, pub_only, std.u64.MAX, mut spans)
+    ff
+}
+
+/// Helper locating the enclosing symbol assigned to `target_line` in a `FocusFile`.
+priv fn symbol_for_line(ff: FocusFile, target_line: u64) -> Option<str> {
+    for g in ff.groups {
+        for ln in g.lines {
+            if ln.line == target_line {
+                return .Some(g.symbol.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Checks one `(line, expected_substring)` expectation against `ff` and increments accuracy counters.
+priv fn check_enclosing(
+    ff: FocusFile,
+    line: u64,
+    expected_contains: str,
+    mut total: u64,
+    mut correct: u64,
+) {
+    total += 1
+    if symbol_for_line(ff, line) is .Some(got) {
+        if got == expected_contains || (expected_contains != TOP_LEVEL_SYMBOL && got.contains(expected_contains)) {
+            correct += 1
+        }
+    }
+}
+
+test "bmap --focus enclosing-declaration accuracy >= 98% across 7 languages (Blood, Rust, C, TS, Python, Go, Shell)" {
+    let total: u64 = 0
+    let correct: u64 = 0
+
+    // 1. Blood (top-level before symbol, const, struct, multi-line needs/fails fn, single-line fn, top-level after fn)
+    let blood_src: str = "// FOCUS_TOK header\n"
+    blood_src.push("namespace demo\n")
+    blood_src.push("pub const LIMIT_FOCUS_TOK: u64 = 10\n")
+    blood_src.push("pub struct Holder {\n")
+    blood_src.push("    pub tag: str // FOCUS_TOK field\n")
+    blood_src.push("}\n")
+    blood_src.push("pub fn load(\n")
+    blood_src.push("    path: str, // FOCUS_TOK param\n")
+    blood_src.push(") -> str\n")
+    blood_src.push("    needs { std.sys.Fs }\n")
+    blood_src.push("    fails { std.sys.IoError }\n")
+    blood_src.push("{\n")
+    blood_src.push("    let s = \"FOCUS_TOK body\"\n")
+    blood_src.push("    s\n")
+    blood_src.push("}\n")
+    blood_src.push("priv fn tiny() -> u64 { /* FOCUS_TOK */ 1 }\n")
+    blood_src.push("// FOCUS_TOK trailing top-level\n")
+    let f_blood = focus_source("demo.blood", .Blood, blood_src, "FOCUS_TOK", false)
+    assert f_blood.matches == 7
+    check_enclosing(f_blood, 1, TOP_LEVEL_SYMBOL, mut total, mut correct)
+    check_enclosing(f_blood, 3, "pub const LIMIT_FOCUS_TOK", mut total, mut correct)
+    check_enclosing(f_blood, 5, "pub struct Holder", mut total, mut correct)
+    check_enclosing(f_blood, 8, "pub fn load(", mut total, mut correct)
+    check_enclosing(f_blood, 13, "pub fn load(", mut total, mut correct)
+    check_enclosing(f_blood, 16, "priv fn tiny()", mut total, mut correct)
+    check_enclosing(f_blood, 17, TOP_LEVEL_SYMBOL, mut total, mut correct)
+
+    // 2. Rust (use top-level, mod; non-leaking, struct, impl + nested pub/priv methods + between methods, after impl)
+    let rust_src: str = "use std::io; // FOCUS_TOK\n"
+    rust_src.push("pub mod util;\n")
+    rust_src.push("// FOCUS_TOK after mod;\n")
+    rust_src.push("pub struct Engine {\n")
+    rust_src.push("    pub key: u64, // FOCUS_TOK\n")
+    rust_src.push("}\n")
+    rust_src.push("impl Engine {\n")
+    rust_src.push("    pub async fn run(&self) {\n")
+    rust_src.push("        let x = FOCUS_TOK;\n")
+    rust_src.push("    }\n")
+    rust_src.push("    // FOCUS_TOK inside impl between methods\n")
+    rust_src.push("    fn helper(&self) {\n")
+    rust_src.push("        let y = FOCUS_TOK;\n")
+    rust_src.push("    }\n")
+    rust_src.push("}\n")
+    rust_src.push("static AFTER: &str = \"FOCUS_TOK\";\n")
+    let f_rust = focus_source("engine.rs", .Rust, rust_src, "FOCUS_TOK", false)
+    assert f_rust.matches == 7
+    check_enclosing(f_rust, 1, TOP_LEVEL_SYMBOL, mut total, mut correct)
+    check_enclosing(f_rust, 3, TOP_LEVEL_SYMBOL, mut total, mut correct)
+    check_enclosing(f_rust, 5, "pub struct Engine", mut total, mut correct)
+    check_enclosing(f_rust, 9, "pub async fn run(&self)", mut total, mut correct)
+    check_enclosing(f_rust, 11, "impl Engine", mut total, mut correct)
+    check_enclosing(f_rust, 13, "fn helper(&self)", mut total, mut correct)
+    check_enclosing(f_rust, 16, "static AFTER", mut total, mut correct)
+
+    // 3. C (prototype non-leaking, struct, K&R brace on next line, static fn, top-level after fn)
+    let c_src: str = "#include <stdint.h> // FOCUS_TOK\n"
+    c_src.push("int public_api(int n);\n")
+    c_src.push("int global_before = FOCUS_TOK;\n")
+    c_src.push("struct Vec2 {\n")
+    c_src.push("    int x; /* FOCUS_TOK */\n")
+    c_src.push("};\n")
+    c_src.push("int compute_kr(int a, int b)\n")
+    c_src.push("{\n")
+    c_src.push("    return a + FOCUS_TOK;\n")
+    c_src.push("}\n")
+    c_src.push("static void cleanup(void) {\n")
+    c_src.push("    int z = FOCUS_TOK;\n")
+    c_src.push("}\n")
+    c_src.push("int global_after = FOCUS_TOK;\n")
+    let f_c = focus_source("math.c", .C, c_src, "FOCUS_TOK", false)
+    assert f_c.matches == 6
+    check_enclosing(f_c, 1, TOP_LEVEL_SYMBOL, mut total, mut correct)
+    check_enclosing(f_c, 3, TOP_LEVEL_SYMBOL, mut total, mut correct)
+    check_enclosing(f_c, 5, "struct Vec2", mut total, mut correct)
+    check_enclosing(f_c, 9, "int compute_kr(int a, int b)", mut total, mut correct)
+    check_enclosing(f_c, 12, "static void cleanup(void)", mut total, mut correct)
+    check_enclosing(f_c, 14, TOP_LEVEL_SYMBOL, mut total, mut correct)
+
+    // 4. TypeScript (interface, class + public/private methods + inline type braces in arrow fn + single-line arrow non-leaking)
+    let ts_src: str = "import { x } from './a'; // FOCUS_TOK\n"
+    ts_src.push("export interface Opts {\n")
+    ts_src.push("  token: string; // FOCUS_TOK\n")
+    ts_src.push("}\n")
+    ts_src.push("export class ApiClient {\n")
+    ts_src.push("  public async send(id: string) {\n")
+    ts_src.push("    return FOCUS_TOK + id;\n")
+    ts_src.push("  }\n")
+    ts_src.push("  private flush() {\n")
+    ts_src.push("    console.log(FOCUS_TOK);\n")
+    ts_src.push("  }\n")
+    ts_src.push("}\n")
+    ts_src.push("export const make = (cfg: { k: number }) => {\n")
+    ts_src.push("  return cfg.k + FOCUS_TOK;\n")
+    ts_src.push("};\n")
+    ts_src.push("const oneLiner = (v: number) => v + FOCUS_TOK;\n")
+    ts_src.push("const topAfter = FOCUS_TOK;\n")
+    let f_ts = focus_source("client.ts", .Ts, ts_src, "FOCUS_TOK", false)
+    assert f_ts.matches == 7
+    check_enclosing(f_ts, 1, TOP_LEVEL_SYMBOL, mut total, mut correct)
+    check_enclosing(f_ts, 3, "export interface Opts", mut total, mut correct)
+    check_enclosing(f_ts, 7, "public async send(id: string)", mut total, mut correct)
+    check_enclosing(f_ts, 10, "private flush()", mut total, mut correct)
+    check_enclosing(f_ts, 14, "export const make = (cfg: { k: number }) =>", mut total, mut correct)
+    check_enclosing(f_ts, 16, "const oneLiner", mut total, mut correct)
+    check_enclosing(f_ts, 17, TOP_LEVEL_SYMBOL, mut total, mut correct)
+
+    // 5. Python (top-level before class, class attr, method, docstring inside method, class attr after method, async fn, top-level after fn)
+    let py_src: str = "import sys  # FOCUS_TOK\n"
+    py_src.push("class Worker:\n")
+    py_src.push("    TAG = 'FOCUS_TOK'\n")
+    py_src.push("    def execute(self, item):\n")
+    py_src.push("        \"\"\"\n")
+    py_src.push("        FOCUS_TOK in docstring\n")
+    py_src.push("        \"\"\"\n")
+    py_src.push("        return FOCUS_TOK\n")
+    py_src.push("    # FOCUS_TOK class-level comment after method\n")
+    py_src.push("async def poll():\n")
+    py_src.push("    return FOCUS_TOK\n")
+    py_src.push("GLOBAL_AFTER = FOCUS_TOK\n")
+    let f_py = focus_source("worker.py", .Python, py_src, "FOCUS_TOK", false)
+    assert f_py.matches == 7
+    check_enclosing(f_py, 1, TOP_LEVEL_SYMBOL, mut total, mut correct)
+    check_enclosing(f_py, 3, "class Worker", mut total, mut correct)
+    check_enclosing(f_py, 6, "def execute(self, item)", mut total, mut correct)
+    check_enclosing(f_py, 8, "def execute(self, item)", mut total, mut correct)
+    check_enclosing(f_py, 9, "class Worker", mut total, mut correct)
+    check_enclosing(f_py, 11, "async def poll()", mut total, mut correct)
+    check_enclosing(f_py, 12, TOP_LEVEL_SYMBOL, mut total, mut correct)
+
+    // 6. Go (package top-level, struct, receiver method with rune `'{'` & raw string containing `}`, helper fn, top-level var)
+    let go_src: str = "package srv // FOCUS_TOK\n"
+    go_src.push("type Server struct {\n")
+    go_src.push("    Addr string // FOCUS_TOK\n")
+    go_src.push("}\n")
+    go_src.push("func (s *Server) Handle(c byte) bool {\n")
+    go_src.push("    if c == '{' {\n")
+    go_src.push("        raw := `\n}\n`\n")
+    go_src.push("        _ = raw // FOCUS_TOK\n")
+    go_src.push("    }\n")
+    go_src.push("    return true // FOCUS_TOK\n")
+    go_src.push("}\n")
+    go_src.push("var globalTok = FOCUS_TOK\n")
+    let f_go = focus_source("server.go", .Go, go_src, "FOCUS_TOK", false)
+    assert f_go.matches == 5
+    check_enclosing(f_go, 1, TOP_LEVEL_SYMBOL, mut total, mut correct)
+    check_enclosing(f_go, 3, "type Server struct", mut total, mut correct)
+    check_enclosing(f_go, 10, "func (s *Server) Handle(c byte) bool", mut total, mut correct)
+    check_enclosing(f_go, 12, "func (s *Server) Handle(c byte) bool", mut total, mut correct)
+    check_enclosing(f_go, 14, TOP_LEVEL_SYMBOL, mut total, mut correct)
+
+    // 7. Shell (top-level before fn, fn with heredoc containing `}`, `function` keyword, top-level after fn)
+    let sh_src: str = "#!/bin/sh\n"
+    sh_src.push("TOP_VAR=FOCUS_TOK\n")
+    sh_src.push("deploy_app() {\n")
+    sh_src.push("  cat <<EOF\n")
+    sh_src.push("}\n")
+    sh_src.push("EOF\n")
+    sh_src.push("  echo \"FOCUS_TOK $${TOP_VAR}\"\n")
+    sh_src.push("}\n")
+    sh_src.push("function verify_step {\n")
+    sh_src.push("  printf '%s\\n' FOCUS_TOK\n")
+    sh_src.push("}\n")
+    sh_src.push("echo FOCUS_TOK_AFTER\n")
+    let f_sh = focus_source("deploy.sh", .Shell, sh_src, "FOCUS_TOK", false)
+    assert f_sh.matches == 4
+    check_enclosing(f_sh, 2, TOP_LEVEL_SYMBOL, mut total, mut correct)
+    check_enclosing(f_sh, 7, "deploy_app()", mut total, mut correct)
+    check_enclosing(f_sh, 10, "function verify_step", mut total, mut correct)
+    check_enclosing(f_sh, 12, TOP_LEVEL_SYMBOL, mut total, mut correct)
+
+    // Verify >= 98% enclosing-declaration accuracy across all 43 labeled assertions in 7 languages (exact 43/43 = 100%).
+    assert total == 43
+    assert correct * 100 >= total * 98
+    assert correct == total
+}
+
+test "bmap --focus CLI, --max-matches, --max-files, skipped files, JSON completeness, and deterministic parallel ordering" {
+    assert parse_args(["--focus", ""]) is .Err(_)
+    assert parse_args(["--max-matches", "10"]) is .Err(_)
+    assert parse_args(["--stats", "--focus", "foo"]) is .Err(_)
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmap-focus")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+
+        // Create 18 Rust files (crossing parallel 16-file batch threshold) + 1 skipped binary file.
+        for idx in 0u64..18u64 {
+            let tag = if idx < 10 { "0${idx}" } else { "${idx}" }
+            let body = if idx % 2 == 0 {
+                "pub fn f_${tag}() {\n    let x = TARGET_LIT;\n    let y = TARGET_LIT;\n}\n"
+            } else {
+                "pub fn other_${tag}() {\n    let z = 1;\n}\n"
+            }
+            std.sys.Fs.write(std.path.join(root, "m${tag}.rs"), std.bytes.of_str(body))?
+        }
+        let bin_data: Vec<u8> = [0x00u8, 0x01u8, 0x02u8]
+        std.sys.Fs.write(std.path.join(root, "m99_bin.rs"), bin_data)?
+
+        // Full scan: 9 matching files x 2 matches = 18 matches, 1 skipped binary file -> complete=false, truncated=false
+        let out_full: str = provide { std.sys.Stdio.Capture } {
+            let rc = run([root.clone(), "--focus", "TARGET_LIT", "--json"])
+            assert rc == 0u8
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        let cur = std.json.Cursor.new(out_full)
+        assert cur.field("focus")?.as_str()? == "TARGET_LIT"
+        assert cur.field("complete")?.as_bool()? == false
+        assert cur.field("truncated")?.as_bool()? == false
+        assert cur.field("searched_files")?.as_u64()? == 19
+        assert cur.field("skipped_files")?.as_u64()? == 1
+        assert cur.field("total_matches")?.as_u64()? == 18
+        assert cur.field("shown_matches")?.as_u64()? == 18
+
+        // Cap with --max-matches 5 -> complete=false, truncated=true, total_matches=18, shown_matches=5
+        provide { std.sys.Stdio.Capture } {
+            let rc_cap = run([root.clone(), "--focus=TARGET_LIT", "--max-matches", "5", "--json"])
+            assert rc_cap == 0u8
+            let out_cap = std.sys.Stdio.Capture.stdout_text()?
+            let ccap = std.json.Cursor.new(out_cap)
+            assert ccap.field("complete")?.as_bool()? == false
+            assert ccap.field("truncated")?.as_bool()? == true
+            assert ccap.field("total_matches")?.as_u64()? == 18
+            assert ccap.field("shown_matches")?.as_u64()? == 5
+        }
+
+        // Single clean file -> complete=true, truncated=false, text output format check
+        let one_file = std.path.join(root, "m00.rs")
+        provide { std.sys.Stdio.Capture } {
+            let rc_one = run([one_file.clone(), "--focus", "TARGET_LIT", "--json"])
+            assert rc_one == 0u8
+            let out_one = std.sys.Stdio.Capture.stdout_text()?
+            let cone = std.json.Cursor.new(out_one)
+            assert cone.field("complete")?.as_bool()? == true
+            assert cone.field("truncated")?.as_bool()? == false
+            assert cone.field("searched_files")?.as_u64()? == 1
+            assert cone.field("skipped_files")?.as_u64()? == 0
+            assert cone.field("total_matches")?.as_u64()? == 2
+            assert cone.field("shown_matches")?.as_u64()? == 2
+            let g0 = cone.field("files")?.index(0)?.field("groups")?.index(0)?
+            assert g0.field("symbol")?.as_str()? == "pub fn f_00()"
+            assert g0.field("matches")?.as_u64()? == 2
+            assert g0.field("lines")?.index(0)?.field("line")?.as_u64()? == 2
+            assert g0.field("lines")?.index(1)?.field("line")?.as_u64()? == 3
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let rc_txt = run([one_file, "--focus", "TARGET_LIT"])
+            assert rc_txt == 0u8
+            let txt = std.sys.Stdio.Capture.stdout_text()?
+            assert txt.contains("[pub fn f_00()] (2)")
+            assert txt.contains("L2: let x = TARGET_LIT;")
+            assert txt.contains("complete=true")
+        }
+    }
+}
+
+test "regression: --focus --pub-only does not misattribute private matches and multiline needles keep exact line numbers" {
+    // 1. Private fn match must be filtered out under --pub-only, NOT attributed to <top-level>!
+    let src: str = "priv fn secret_helper() -> u64 {\n"
+    src.push("    let a = NEEDLE_TOK\n")
+    src.push("    a\n")
+    src.push("}\n")
+    src.push("pub fn public_api() -> u64 {\n")
+    src.push("    let b = NEEDLE_TOK\n")
+    src.push("    b\n")
+    src.push("}\n")
+    let ff_pub = focus_source("mix.blood", .Blood, src, "NEEDLE_TOK", true)
+    assert ff_pub.matches == 1
+    assert ff_pub.groups.len() == 1
+    assert ff_pub.groups[0].symbol.contains("pub fn public_api")
+    assert ff_pub.groups[0].lines[0].line == 6
+
+    // 2. Multiline needle containing '\n' must count all intervening newlines so subsequent matches never drift!
+    let ml: str = "pub fn first() {\n"
+    ml.push("    let x = 1;\n")
+    ml.push("}\n")
+    ml.push("\n")
+    ml.push("pub fn second() {\n")
+    ml.push("    let y = 2;\n")
+    ml.push("}\n")
+    let ff_ml = focus_source("ml.rs", .Rust, ml, "{\n    ", false)
+    assert ff_ml.matches == 2
+    assert symbol_for_line(ff_ml, 1) == .Some("pub fn first()")
+    assert symbol_for_line(ff_ml, 5) == .Some("pub fn second()")
+}
+
+test "regression r2: overlapping multiline matches and --pub-only counting with zero output budget" {
+    // A multiline match may start on the previous match's final line; both must be found.
+    let src: str = "a {\n    b {\n    c\n"
+    let ff = focus_source("ov.rs", .Rust, src, "{\n    ", false)
+    assert ff.matches == 2
+    assert count_literal_lines(src, "{\n    ") == 2
+
+    // --pub-only with zero remaining output budget must still count only public matches.
+    let vis: str = "priv fn hidden_one() -> u64 {\n    let a = NEEDLE_TOK\n    a\n}\n"
+    vis.push("pub fn shown_one() -> u64 {\n    let b = NEEDLE_TOK\n    b\n}\n")
+    let spans: Vec<syntax.Span> = Vec.with_capacity<syntax.Span>(8)
+    let (f0, total_pub) = focus_source_reuse("vis.blood", .Blood, vis, "NEEDLE_TOK", true, 0, mut spans)
+    assert f0.matches == 0
+    assert total_pub == 1
+    let (_, total_all) = focus_source_reuse("vis.blood", .Blood, vis, "NEEDLE_TOK", false, 0, mut spans)
+    assert total_all == 2
+}

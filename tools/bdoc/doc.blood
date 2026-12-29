@@ -1,0 +1,610 @@
+/// GFM Markdown structural parser over `pkg/md` (`md.parse_events` + `Batch.sources` / `Batch.source_span`).
+namespace bdoc
+
+/// One top-level Markdown heading with its exact subtree byte/line bounds and own-body bounds.
+@derive(Eq)
+pub struct Heading {
+    pub level: u64,
+    pub title: str,
+    pub raw_title: str,
+    pub slug: str,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub own_end_line: u64,
+    pub own_end_byte: u64,
+}
+
+/// One parsed GFM pipe table.
+@derive(Eq)
+pub struct Table {
+    pub start_line: u64,
+    pub end_line: u64,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub section: str,
+    pub headers: Vec<str>,
+    pub alignments: Vec<str>,
+    pub rows: Vec<Vec<str>>,
+}
+
+/// One extracted Markdown link, image target, or autolink.
+@derive(Eq)
+pub struct LinkRef {
+    pub line: u64,
+    pub dest: str,
+    pub is_autolink_www: bool,
+    pub is_autolink_email: bool,
+}
+
+/// Parsed structural summary of a Markdown document.
+pub struct ParsedDoc {
+    pub headings: Vec<Heading>,
+    pub tables: Vec<Table>,
+    pub links: Vec<LinkRef>,
+    pub tasks_open: u64,
+    pub tasks_done: u64,
+    pub total_lines: u64,
+}
+
+/// Options controlling which optional passes `parse_markdown` collects.
+@derive(Copy, Eq)
+pub struct ParseOptions {
+    pub collect_tables: bool = false,
+    pub collect_links: bool = false,
+}
+
+/// Section lookup result distinguishing not-found from ambiguous substring matches.
+@derive(Copy, Eq)
+pub enum SectionMatch {
+    Found { index: u64 },
+    NotFound,
+    Ambiguous { count: u64 },
+}
+
+priv struct SlugCount {
+    priv key: str,
+    priv next: u64,
+}
+
+priv struct ParseState {
+    priv opts: ParseOptions,
+    priv src_len: u64,
+    priv line_starts: Vec<u64>,
+    priv headings: Vec<Heading>,
+    priv tables: Vec<Table>,
+    priv links: Vec<LinkRef>,
+    priv seen_slugs: Vec<SlugCount>,
+    priv row_spans: Vec<md.Span>,
+    priv quote_depth: u64,
+    priv list_depth: u64,
+    priv tasks_open: u64,
+    priv tasks_done: u64,
+}
+
+/// Builds 0-based byte start offsets for each 1-based line in `bytes`.
+@cold
+pub fn build_line_starts(bytes: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let nl = std.bytes.find_byte(bytes, pos, bytes.len, '\n')
+        if nl >= bytes.len {
+            break
+        }
+        starts.push(nl + 1)
+        pos = nl + 1
+    }
+    starts
+}
+
+/// Maps a 0-based byte offset to a 1-based line number using `line_starts`.
+@cold
+pub fn line_of_byte(line_starts: [u64], off: u64) -> u64 {
+    if line_starts.len == 0 {
+        return 1
+    }
+    let lo: u64 = 0
+    let hi: u64 = line_starts.len
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if line_starts[mid] <= off {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo + 1
+}
+
+/// Counts total lines in `bytes` (0 for empty, otherwise LF-delimited lines).
+@cold
+pub fn count_lines(bytes: [u8]) -> u64 {
+    if bytes.len == 0 {
+        return 0
+    }
+    let lines: u64 = 0
+    let pos: u64 = 0
+    while pos < bytes.len {
+        lines += 1
+        let nl = std.bytes.find_byte(bytes, pos, bytes.len, '\n')
+        if nl >= bytes.len {
+            break
+        }
+        pos = nl + 1
+    }
+    lines
+}
+
+@cold
+priv fn align_label(a: md.Align) -> str {
+    match a {
+        .None => "none",
+        .Left => "left",
+        .Right => "right",
+        .Center => "center",
+    }
+}
+
+/// Generates a clean GFM/pkg-md compatible heading slug from plain heading text.
+@inline(never)
+pub fn slugify(title: str) -> str {
+    let bs: [u8] = title
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0..bs.len {
+        let b = bs[i]
+        if std.text.is_ascii_alnum(b) {
+            w_b(mut out, std.text.ascii_lower(b))
+            dash = false
+        } else if b == '_' || b >= 0x80u8 {
+            w_b(mut out, b)
+            dash = false
+        } else if (b == ' ' || b == '-' || b == '\t' || b == '\n') && out.len() > 0 && !dash {
+            w_b(mut out, '-')
+            dash = true
+        }
+    }
+    let s = buf_to_str(out)
+    if s.ends_with("-") {
+        s[0..s.len() - 1].clone()
+    } else {
+        s
+    }
+}
+
+@inline(never)
+priv fn find_slug_idx(seen: [SlugCount], key: str) -> Option<u64> {
+    for i in 0..seen.len {
+        if seen[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@inline(never)
+priv fn unique_slug(base: str, mut seen: Vec<SlugCount>) -> str {
+    let key = if base.is_empty() { "section" } else { base.clone() }
+    if find_slug_idx(seen.view_of(), key) is .None {
+        seen.push(SlugCount { key: key.clone(), next: 1 })
+        return key
+    }
+    let idx = find_slug_idx(seen.view_of(), key) ?? 0u64
+    let n = seen[idx].next
+    loop {
+        let cand = std.bytes.Bytes.new()
+        w_s(mut cand, key)
+        w_b(mut cand, '-')
+        push_dec_u64(mut cand, n)
+        let cand_s = buf_to_str(cand)
+        if find_slug_idx(seen.view_of(), cand_s) is .None {
+            seen[idx].next = n + 1
+            seen.push(SlugCount { key: cand_s.clone(), next: 1 })
+            return cand_s
+        }
+        n += 1
+    }
+}
+
+@inline(never)
+priv fn handle_inline_event(
+    ev: md.Inline,
+    collect_text: bool,
+    collect_links: bool,
+    base_line: u64,
+    mut line_off: u64,
+    mut buf: std.bytes.Bytes,
+    mut links: Vec<LinkRef>,
+) {
+    match ev {
+        .Text { text } => {
+            if collect_text { w_bs(mut buf, text) }
+        },
+        .Code { text } => {
+            if collect_text { w_bs(mut buf, text) }
+        },
+        .Autolink { kind, text, .. } => {
+            if collect_text { w_bs(mut buf, text) }
+            if collect_links {
+                links.push(LinkRef {
+                    line: base_line + line_off,
+                    dest: utf8_str(text),
+                    is_autolink_www: kind is .Www,
+                    is_autolink_email: kind is .Email,
+                })
+            }
+        },
+        .Link { dest, .. } => {
+            if collect_links {
+                links.push(LinkRef {
+                    line: base_line + line_off,
+                    dest: utf8_str(dest),
+                    is_autolink_www: false,
+                    is_autolink_email: false,
+                })
+            }
+        },
+        .Image { dest, .. } => {
+            if collect_links {
+                links.push(LinkRef {
+                    line: base_line + line_off,
+                    dest: utf8_str(dest),
+                    is_autolink_www: false,
+                    is_autolink_email: false,
+                })
+            }
+        },
+        .Break { .. } => {
+            if collect_text { w_b(mut buf, ' ') }
+            line_off += 1
+        },
+        _ => (),
+    }
+}
+
+@inline(never)
+priv fn scan_inlines(
+    bytes: [u8],
+    is_cell: bool,
+    collect_text: bool,
+    collect_links: bool,
+    base_line: u64,
+    mut inlines: md.Inlines,
+    mut links: Vec<LinkRef>,
+) -> str {
+    let buf = std.bytes.Bytes.new()
+    let line_off: u64 = 0
+    if is_cell {
+        inlines.parse_cell(bytes) { ev =>
+            handle_inline_event(ev, collect_text, collect_links, base_line, mut line_off, mut buf, mut links)
+        }
+    } else {
+        inlines.parse(bytes) { ev =>
+            handle_inline_event(ev, collect_text, collect_links, base_line, mut line_off, mut buf, mut links)
+        }
+    }
+    buf_to_str(buf)
+}
+
+@cold
+priv fn handle_batch(batch: md.Batch, mut inlines: md.Inlines, mut st: ParseState) {
+    let evs = batch.events
+    let ls = st.line_starts.view_of()
+    for i in 0..evs.len {
+        let src_sp = batch.sources[i]
+        match evs[i] {
+            .Quote { count } => {
+                st.quote_depth += count
+            },
+            .EndQuote { count } => {
+                st.quote_depth = if st.quote_depth >= count { st.quote_depth - count } else { 0 }
+            },
+            .Item { position, task, .. } => {
+                if position is .First { .. } {
+                    st.list_depth += 1
+                }
+                match task {
+                    .Unchecked => { st.tasks_open += 1 },
+                    .Checked => { st.tasks_done += 1 },
+                    .None => (),
+                }
+            },
+            .EndList { count, .. } => {
+                st.list_depth = if st.list_depth >= count { st.list_depth - count } else { 0 }
+            },
+            .Heading { level, text } => {
+                let text_sp = batch.source_span(text)
+                let start_byte = src_sp.start
+                let start_line = line_of_byte(ls, start_byte)
+                let link_line = line_of_byte(ls, text_sp.start)
+                let norm_bytes = text.slice(batch.text)
+                let title = scan_inlines(
+                    norm_bytes,
+                    false,
+                    true,
+                    st.opts.collect_links,
+                    link_line,
+                    mut inlines,
+                    mut st.links,
+                )
+                if st.quote_depth == 0 && st.list_depth == 0 {
+                    let raw_title = utf8_str(norm_bytes)
+                    let slug = unique_slug(slugify(title), mut st.seen_slugs)
+                    st.headings.push(Heading {
+                        level,
+                        title: move title,
+                        raw_title: move raw_title,
+                        slug: move slug,
+                        start_line,
+                        end_line: start_line,
+                        start_byte,
+                        end_byte: st.src_len,
+                        own_end_line: start_line,
+                        own_end_byte: st.src_len,
+                    })
+                }
+            },
+            .Para { text, .. } => {
+                if st.opts.collect_links {
+                    let mapped = batch.source_span(text)
+                    let p_line = line_of_byte(ls, mapped.start)
+                    let _ = scan_inlines(
+                        text.slice(batch.text),
+                        false,
+                        false,
+                        true,
+                        p_line,
+                        mut inlines,
+                        mut st.links,
+                    )
+                }
+            },
+            .Table { text, layout } => {
+                if st.opts.collect_tables || st.opts.collect_links {
+                    let tbl_bytes = text.slice(batch.text)
+                    let start_byte = src_sp.start
+                    let end_byte = src_sp.end
+                    let start_line = line_of_byte(ls, start_byte)
+                    let end_line = if end_byte > start_byte {
+                        line_of_byte(ls, end_byte - 1)
+                    } else {
+                        start_line
+                    }
+                    let ncols = if layout.end >= layout.start { layout.end - layout.start } else { 0 }
+                    let headers = Vec.with_capacity<str>(if st.opts.collect_tables { ncols } else { 0 })
+                    let alignments = Vec.with_capacity<str>(if st.opts.collect_tables { ncols } else { 0 })
+                    for ci in layout.start..layout.end {
+                        let col = batch.columns[ci]
+                        let cell_str = scan_inlines(
+                            col.cell.slice(tbl_bytes),
+                            true,
+                            st.opts.collect_tables,
+                            st.opts.collect_links,
+                            start_line,
+                            mut inlines,
+                            mut st.links,
+                        )
+                        if st.opts.collect_tables {
+                            headers.push(move cell_str)
+                            alignments.push(align_label(col.align))
+                        }
+                    }
+
+                    let rows: Vec<Vec<str>> = []
+                    let pos = layout.body
+                    let row_num: u64 = 0
+                    while pos < tbl_bytes.len {
+                        let nl = std.bytes.find_byte(tbl_bytes, pos, tbl_bytes.len, '\n')
+                        let line_end = if nl > pos && tbl_bytes[nl - 1] == '\r' { nl - 1 } else { nl }
+                        let row_slice = tbl_bytes[pos..line_end]
+                        let row_line = start_line + 2 + row_num
+                        if row_slice.len > 0 {
+                            md.split_table_row(row_slice, mut st.row_spans)
+                            let row_cells = Vec.with_capacity<str>(if st.opts.collect_tables { ncols } else { 0 })
+                            let present = st.row_spans.len()
+                            let limit = if present < ncols { present } else { ncols }
+                            for ri in 0..limit {
+                                let cell_str = scan_inlines(
+                                    st.row_spans[ri].slice(row_slice),
+                                    true,
+                                    st.opts.collect_tables,
+                                    st.opts.collect_links,
+                                    row_line,
+                                    mut inlines,
+                                    mut st.links,
+                                )
+                                if st.opts.collect_tables {
+                                    row_cells.push(move cell_str)
+                                }
+                            }
+                            if st.opts.collect_tables {
+                                let cur_len = row_cells.len()
+                                if cur_len < ncols {
+                                    row_cells.reserve(ncols - cur_len)
+                                    for _ in cur_len..ncols {
+                                        row_cells.push("")
+                                    }
+                                }
+                                rows.push(move row_cells)
+                            }
+                            row_num += 1
+                        }
+                        if nl >= tbl_bytes.len {
+                            break
+                        }
+                        pos = nl + 1
+                    }
+
+                    if st.opts.collect_tables {
+                        let sec_slug = if !st.headings.is_empty() {
+                            st.headings[st.headings.len() - 1].slug.clone()
+                        } else {
+                            ""
+                        }
+                        st.tables.push(Table {
+                            start_line,
+                            end_line,
+                            start_byte,
+                            end_byte,
+                            section: move sec_slug,
+                            headers: move headers,
+                            alignments: move alignments,
+                            rows: move rows,
+                        })
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Parses a UTF-8 GFM Markdown document in a single streaming pass over `md.parse_events`.
+@cold
+pub fn parse_markdown(src: str, opts: ParseOptions) -> ParsedDoc {
+    let src_bytes: [u8] = src
+    let total_lines = count_lines(src_bytes)
+    let st = ParseState {
+        opts,
+        src_len: src_bytes.len,
+        line_starts: build_line_starts(src_bytes),
+        headings: [],
+        tables: [],
+        links: [],
+        seen_slugs: [],
+        row_spans: [],
+        quote_depth: 0,
+        list_depth: 0,
+        tasks_open: 0,
+        tasks_done: 0,
+    }
+
+    md.parse_events(src, .Gfm) { batch, mut inlines =>
+        handle_batch(batch, mut inlines, mut st)
+    }
+
+    let ls = st.line_starts.view_of()
+    let hcount = st.headings.len()
+    for k in 0..hcount {
+        let own_end = if k + 1 < hcount { st.headings[k + 1].start_byte } else { src_bytes.len }
+        let sub_end = src_bytes.len
+        let lvl = st.headings[k].level
+        for j in (k + 1)..hcount {
+            if st.headings[j].level <= lvl {
+                sub_end = st.headings[j].start_byte
+                break
+            }
+        }
+        st.headings[k].end_byte = sub_end
+        st.headings[k].end_line = if sub_end > st.headings[k].start_byte {
+            line_of_byte(ls, sub_end - 1)
+        } else {
+            st.headings[k].start_line
+        }
+        st.headings[k].own_end_byte = own_end
+        st.headings[k].own_end_line = if own_end > st.headings[k].start_byte {
+            line_of_byte(ls, own_end - 1)
+        } else {
+            st.headings[k].start_line
+        }
+    }
+
+    ParsedDoc {
+        headings: move st.headings,
+        tables: move st.tables,
+        links: move st.links,
+        tasks_open: st.tasks_open,
+        tasks_done: st.tasks_done,
+        total_lines,
+    }
+}
+
+@inline(never)
+priv fn ascii_lower_str(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for i in 0..bs.len {
+        w_b(mut out, std.text.ascii_lower(bs[i]))
+    }
+    buf_to_str(out)
+}
+
+@cold
+priv fn contains_sub(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len == 0 { return true }
+    if hb.len < nb.len { return false }
+    let lim = hb.len - nb.len
+    let i: u64 = 0
+    while i <= lim {
+        let ok = for j in 0..nb.len {
+            if hb[i + j] != nb[j] { break false }
+        } else {
+            true
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+/// Finds a heading by exact slug, exact title, exact raw title, normalized slug-of-query,
+/// or unique case-insensitive substring match.
+@cold
+pub fn find_section(headings: [Heading], query: str) -> SectionMatch {
+    let q_trim = query.trim()
+    if q_trim.is_empty() {
+        return .NotFound
+    }
+    let q_slug_cand = if q_trim.starts_with("#") {
+        q_trim[1..q_trim.len()].trim()
+    } else {
+        q_trim.clone()
+    }
+    let q_low = ascii_lower_str(q_trim)
+    let q_slug_low = ascii_lower_str(q_slug_cand)
+
+    for i in 0..headings.len {
+        if ascii_lower_str(headings[i].slug) == q_slug_low {
+            return .Found { index: i }
+        }
+    }
+    for i in 0..headings.len {
+        if ascii_lower_str(headings[i].title.trim()) == q_low {
+            return .Found { index: i }
+        }
+    }
+    for i in 0..headings.len {
+        if ascii_lower_str(headings[i].raw_title.trim()) == q_low {
+            return .Found { index: i }
+        }
+    }
+    let q_norm_slug = slugify(q_slug_cand)
+    if !q_norm_slug.is_empty() {
+        for i in 0..headings.len {
+            if headings[i].slug == q_norm_slug {
+                return .Found { index: i }
+            }
+        }
+    }
+    let match_idx: u64 = 0
+    let match_count: u64 = 0
+    for i in 0..headings.len {
+        let t_low = ascii_lower_str(headings[i].title)
+        let s_low = ascii_lower_str(headings[i].slug)
+        if contains_sub(t_low, q_low) || contains_sub(s_low, q_slug_low) {
+            match_idx = i
+            match_count += 1
+        }
+    }
+    if match_count == 1 {
+        return .Found { index: match_idx }
+    }
+    if match_count > 1 {
+        return .Ambiguous { count: match_count }
+    }
+    .NotFound
+}

@@ -1,0 +1,1025 @@
+/// Zero-leak auditing, schema diffing, and layered precedence analysis for `.env` and `.toml`
+/// configuration files via `pkg/config`.
+namespace benv
+
+/// Sanitized parse/syntax error carrying zero raw value bytes.
+@derive(Eq)
+pub struct SafeParseError {
+    pub file: str,
+    pub line: u64,
+    pub col: u64,
+    pub key: str,
+    pub kind: str,
+    pub message: str,
+}
+
+/// One audited configuration entry containing only safe structural metadata.
+@derive(Eq)
+pub struct SafeEntry {
+    pub key: str,
+    pub display_key: str,
+    pub line: u64,
+    pub meta: ValueMeta,
+}
+
+/// One structured check issue (`file:line` + safe issue kind/message).
+@derive(Eq)
+pub struct CheckIssue {
+    pub file: str,
+    pub line: u64,
+    pub key: str,
+    pub kind: str,
+    pub message: str,
+}
+
+/// Complete audit result for one configuration file.
+pub struct FileAudit {
+    pub file: str,
+    pub format: str,
+    pub ok: bool,
+    pub key_count: u64,
+    pub duplicate_count: u64,
+    pub empty_count: u64,
+    pub placeholder_count: u64,
+    pub warning_count: u64,
+    pub error_count: u64,
+    pub parse_errors: Vec<SafeParseError>,
+    pub entries: Vec<SafeEntry>,
+    pub issues: Vec<CheckIssue>,
+}
+
+/// Key reference used in `benv diff` reports (no raw value).
+@derive(Eq)
+pub struct DiffKeyRef {
+    pub key: str,
+    pub line: u64,
+    pub shape: Shape,
+    pub url_scheme: Option<str>,
+}
+
+/// Structural shape mismatch between target and template keys.
+@derive(Eq)
+pub struct ShapeMismatch {
+    pub key: str,
+    pub target_line: u64,
+    pub template_line: u64,
+    pub target_shape: Shape,
+    pub template_shape: Shape,
+    pub target_url_scheme: Option<str>,
+    pub template_url_scheme: Option<str>,
+}
+
+/// Schema comparison between a target file and template file.
+pub struct DiffReport {
+    pub target: str,
+    pub template: str,
+    pub in_sync: bool,
+    pub missing_keys: Vec<DiffKeyRef>,
+    pub extra_keys: Vec<DiffKeyRef>,
+    pub empty_in_target: Vec<DiffKeyRef>,
+    pub placeholder_in_target: Vec<DiffKeyRef>,
+    pub shape_mismatch: Vec<ShapeMismatch>,
+}
+
+/// Winning merged entry with provenance and overridden source list.
+pub struct LayerEntry {
+    pub key: str,
+    pub origin: str,
+    pub file: str,
+    pub line: u64,
+    pub meta: ValueMeta,
+    pub overridden: Vec<str>,
+}
+
+/// Merged layered provenance report across multiple `.env`/`.toml` files.
+pub struct LayersReport {
+    pub files: Vec<str>,
+    pub key_count: u64,
+    pub entries: Vec<LayerEntry>,
+}
+
+/// Failure wrapper carrying sanitized parse errors when `diff` or `layers` cannot proceed.
+pub struct AuditParseFail {
+    pub errors: Vec<SafeParseError>,
+}
+
+/// One named input file (display path, format flag, and validated UTF-8 contents).
+pub struct InputFile {
+    pub path: str,
+    pub is_toml: bool,
+    pub text: str,
+}
+
+/// Returns `true` when `seg` uses only bare TOML key characters (`[A-Za-z0-9_-]`) and is bounded.
+priv fn is_safe_bare_key_segment(seg: str) -> bool {
+    let bs: [u8] = seg
+    if bs.len == 0 || bs.len > 64 {
+        return false
+    }
+    for i in 0..bs.len {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Sanitizes a single TOML key segment for external display so quoted hostnames/URLs never leak.
+priv fn sanitize_toml_key_segment(seg: str) -> str {
+    if is_safe_bare_key_segment(seg) {
+        seg.clone()
+    } else {
+        "<redacted-key>"
+    }
+}
+
+/// Sanitizes an arbitrary dotted key string emitted from parse error diagnostics.
+priv fn sanitize_dotted_key(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let parts = raw.split(".")
+    let out = std.text.Builder.new()
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('.') }
+        out.push_str(sanitize_toml_key_segment(parts[i]))
+    }
+    out.to_str()
+}
+
+/// Returns `true` when `path` ends with `.toml` (ASCII case-insensitive).
+pub fn is_toml_path(path: str) -> bool {
+    let bs: [u8] = path
+    if bs.len < 5 {
+        return false
+    }
+    let off = bs.len - 5
+    bs[off] == '.'
+        && (bs[off + 1] | 0x20u8) == 't'
+        && (bs[off + 2] | 0x20u8) == 'o'
+        && (bs[off + 3] | 0x20u8) == 'm'
+        && (bs[off + 4] | 0x20u8) == 'l'
+}
+
+/// Defense-in-depth allowlist for `config.Issue.message` so unexpected raw text can never leak.
+priv fn sanitize_config_message(kind: config.IssueKind, raw_msg: str) -> str {
+    if raw_msg == "unexpected bare carriage return" { return "unexpected bare carriage return" }
+    if raw_msg == "unexpected NUL byte" { return "unexpected NUL byte" }
+    if raw_msg == "unterminated double-quoted value" { return "unterminated double-quoted value" }
+    if raw_msg == "invalid escape sequence in double-quoted value" { return "invalid escape sequence in double-quoted value" }
+    if raw_msg == "unterminated single-quoted value" { return "unterminated single-quoted value" }
+    if raw_msg == "unexpected trailing characters after quoted value" { return "unexpected trailing characters after quoted value" }
+    if raw_msg == "expected variable name after 'export'" { return "expected variable name after 'export'" }
+    if raw_msg == "missing '=' in assignment" { return "missing '=' in assignment" }
+    if raw_msg == "empty key before '='" { return "empty key before '='" }
+    if raw_msg == "invalid key name" { return "invalid key name" }
+    if raw_msg == "invalid TOML syntax" { return "invalid TOML syntax" }
+    if raw_msg == "TOML document exceeds maximum nesting depth" { return "TOML document exceeds maximum nesting depth" }
+    if raw_msg == "duplicate flattened TOML key" { return "duplicate flattened TOML key" }
+    if raw_msg == "file is not valid UTF-8" { return "file is not valid UTF-8" }
+    match kind {
+        .Missing => "missing configuration key or file",
+        .InvalidValue => "invalid configuration value",
+        .InvalidSyntax => "invalid configuration syntax",
+        .UnknownKey => "unknown configuration key",
+        .DuplicateKey => "duplicate configuration key",
+    }
+}
+
+priv fn issue_kind_str(kind: config.IssueKind) -> str {
+    match kind {
+        .Missing => "missing",
+        .InvalidValue => "invalid_value",
+        .InvalidSyntax => "invalid_syntax",
+        .UnknownKey => "unknown_key",
+        .DuplicateKey => "duplicate_key",
+    }
+}
+
+priv fn safe_parse_error_from_issue(issue: config.Issue, fallback_file: str) -> SafeParseError {
+    let file = fallback_file.clone()
+    let line: u64 = 0
+    let col: u64 = 0
+    if issue.origin is .Some(orig) {
+        match orig {
+            .DotEnv { label, location, .. } => {
+                if !label.is_empty() {
+                    file = label.clone()
+                }
+                if location is .Some(loc) {
+                    line = loc.line()
+                    col = loc.col()
+                }
+            },
+            .File { label, location, .. } => {
+                if !label.is_empty() {
+                    file = label.clone()
+                }
+                if location is .Some(loc) {
+                    line = loc.line()
+                    col = loc.col()
+                }
+            },
+            _ => (),
+        }
+    }
+    let safe_key = if is_safe_bare_key_segment(issue.key) { issue.key.clone() } else { "" }
+    SafeParseError {
+        file: move file,
+        line,
+        col,
+        key: move safe_key,
+        kind: issue_kind_str(issue.kind),
+        message: sanitize_config_message(issue.kind, issue.message),
+    }
+}
+
+priv fn safe_errors_from_config(err: config.Error, fallback_file: str) -> Vec<SafeParseError> {
+    let out: Vec<SafeParseError> = []
+    for i in 0..err.issues.len() {
+        out.push(safe_parse_error_from_issue(err.issues[i], fallback_file))
+    }
+    out
+}
+
+/// Formats `file:line` when `line > 0`, or just `file` when line info is absent.
+pub fn format_origin_str(file: str, line: u64) -> str {
+    if line > 0 {
+        "$file:$line"
+    } else {
+        file.clone()
+    }
+}
+
+priv fn trim_toml_seg(bs: [u8], st0: u64, en0: u64) -> str {
+    let st = st0
+    let en = en0
+    while st < en && (bs[st] == ' ' || bs[st] == '\t') { st += 1 }
+    while en > st && (bs[en - 1] == ' ' || bs[en - 1] == '\t') { en -= 1 }
+    if en >= st + 2 && ((bs[st] == '"' && bs[en - 1] == '"') || (bs[st] == '\'' && bs[en - 1] == '\'')) {
+        st += 1
+        en -= 1
+    }
+    if en > st {
+        std.text.from_utf8_lossy(bs[st..en])
+    } else {
+        ""
+    }
+}
+
+priv fn parse_toml_dotted_key(bs: [u8], st: u64, en: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(en - st)
+    let seg_st = st
+    let in_q: u8 = 0u8
+    let i = st
+    while i <= en {
+        let at_end = i == en
+        if !at_end {
+            let b = bs[i]
+            if in_q != 0u8 {
+                if b == '\\' && in_q == '"' && i + 1 < en {
+                    i += 2
+                    continue
+                }
+                if b == in_q { in_q = 0u8 }
+                i += 1
+                continue
+            }
+            if b == '"' || b == '\'' {
+                in_q = b
+                i += 1
+                continue
+            }
+            if b != '.' {
+                i += 1
+                continue
+            }
+        }
+        let seg = trim_toml_seg(bs, seg_st, i)
+        if !seg.is_empty() {
+            if out.len() > 0 { out.push_byte('.') }
+            out.push_str(seg)
+        }
+        seg_st = i + 1
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn lookup_toml_line(lines: std.OrderedMap<str, u64>, key: str) -> u64 {
+    if lines.get_cloned(key) is .Some(n) {
+        return n
+    }
+    // Fall back to nearest parent dotted prefix (for array elements or inline tables).
+    let bs: [u8] = key
+    let cur = bs.len
+    while cur > 0 {
+        cur -= 1
+        if bs[cur] == '.' {
+            if lines.get_cloned(key[0..cur]) is .Some(n) {
+                return n
+            }
+        }
+    }
+    0u64
+}
+
+/// Lightweight line-number scanner over pre-validated TOML text (avoids linking CST parser).
+@cold
+priv fn collect_toml_line_map(text: str) -> std.OrderedMap<str, u64> {
+    let lines = std.OrderedMap.new<str, u64>()
+    let aot_counts = std.OrderedMap.new<str, u64>()
+    let bs: [u8] = text
+    let section = ""
+    let line_no: u64 = 1
+    let pos: u64 = 0
+    let bracket_depth: u64 = 0
+    let in_ml_dq = false
+    let in_ml_sq = false
+
+    while pos < bs.len {
+        let nl = std.bytes.find_byte(bs, pos, bs.len, '\n')
+        let en = if nl > pos && bs[nl - 1] == '\r' { nl - 1 } else { nl }
+        let p = pos
+        while p < en && (bs[p] == ' ' || bs[p] == '\t') { p += 1 }
+
+        if !in_ml_dq && !in_ml_sq && bracket_depth == 0 && p < en && bs[p] != '#' {
+            if p + 1 < en && bs[p] == '[' && bs[p + 1] == '[' {
+                let close = en
+                for j in (p + 2)..en {
+                    if j + 1 < en && bs[j] == ']' && bs[j + 1] == ']' {
+                        close = j
+                        break
+                    }
+                }
+                let hdr = parse_toml_dotted_key(bs, p + 2, close)
+                let idx = aot_counts.get_cloned(hdr) ?? 0u64
+                aot_counts.insert(hdr.clone(), idx + 1)
+                section = "$hdr.$idx"
+            } else if bs[p] == '[' {
+                let close = std.bytes.find_byte(bs, p + 1, en, ']')
+                section = parse_toml_dotted_key(bs, p + 1, close)
+            } else {
+                // Find '=' outside quotes.
+                let q: u8 = 0u8
+                let eq = en
+                let j = p
+                while j < en {
+                    let b = bs[j]
+                    if q != 0u8 {
+                        if b == '\\' && q == '"' && j + 1 < en { j += 2; continue }
+                        if b == q { q = 0u8 }
+                    } else if b == '"' || b == '\'' {
+                        q = b
+                    } else if b == '=' {
+                        eq = j
+                        break
+                    } else if b == '#' {
+                        break
+                    }
+                    j += 1
+                }
+                if eq < en {
+                    let lhs = parse_toml_dotted_key(bs, p, eq)
+                    if !lhs.is_empty() {
+                        let full = if section.is_empty() { lhs } else { "$section.$lhs" }
+                        lines.insert(move full, line_no)
+                    }
+                }
+            }
+        }
+
+        // Track multiline string delimiters and array bracket depth across lines.
+        let k = p
+        let sq_line: u8 = 0u8
+        while k < en {
+            if in_ml_dq {
+                if bs[k] == '\\' && k + 1 < en { k += 2; continue }
+                if k + 2 < en && bs[k] == '"' && bs[k + 1] == '"' && bs[k + 2] == '"' {
+                    in_ml_dq = false
+                    k += 3
+                    continue
+                }
+                k += 1
+                continue
+            }
+            if in_ml_sq {
+                if k + 2 < en && bs[k] == '\'' && bs[k + 1] == '\'' && bs[k + 2] == '\'' {
+                    in_ml_sq = false
+                    k += 3
+                    continue
+                }
+                k += 1
+                continue
+            }
+            let b = bs[k]
+            if sq_line != 0u8 {
+                if b == '\\' && sq_line == '"' && k + 1 < en { k += 2; continue }
+                if b == sq_line { sq_line = 0u8 }
+                k += 1
+                continue
+            }
+            if b == '#' { break }
+            if k + 2 < en && b == '"' && bs[k + 1] == '"' && bs[k + 2] == '"' {
+                in_ml_dq = true
+                k += 3
+                continue
+            }
+            if k + 2 < en && b == '\'' && bs[k + 1] == '\'' && bs[k + 2] == '\'' {
+                in_ml_sq = true
+                k += 3
+                continue
+            }
+            if b == '"' || b == '\'' { sq_line = b; k += 1; continue }
+            if b == '[' && k > p { bracket_depth += 1 }
+            else if b == ']' && bracket_depth > 0 { bracket_depth -= 1 }
+            k += 1
+        }
+
+        if nl >= bs.len { break }
+        pos = nl + 1
+        line_no += 1
+    }
+    lines
+}
+
+priv fn flatten_toml_scalar_meta(
+    move val: toml.Value,
+    move key: str,
+    move display_key: str,
+    line_map: std.OrderedMap<str, u64>,
+    mut out: Vec<SafeEntry>,
+) {
+    let raw: str = match move val {
+        .Str { v } => v,
+        .Int { v } => {
+            let s = ""
+            std.text.push_i64(mut s, v)
+            s
+        },
+        .Float { v } => {
+            let s = ""
+            std.text.push_f64_shortest(mut s, v)
+            s
+        },
+        .Bool { v } => if v { "true" } else { "false" },
+        .DateTime { raw, .. } => raw,
+        _ => return,
+    }
+    let meta = classify_value(raw, RawHints {})
+    let line = lookup_toml_line(line_map, key)
+    out.push(SafeEntry { key: move key, display_key: move display_key, line, meta: move meta })
+}
+
+priv fn flatten_toml_child_meta(
+    move val: toml.Value,
+    mut path: std.text.Builder,
+    mut disp_path: std.text.Builder,
+    line_map: std.OrderedMap<str, u64>,
+    mut out: Vec<SafeEntry>,
+) {
+    match move val {
+        .Array { items } => {
+            let idx: u64 = 0
+            let base_len = path.len()
+            let disp_len = disp_path.len()
+            for item in move items {
+                path.push_byte('.')
+                path.push_u64(idx)
+                disp_path.push_byte('.')
+                disp_path.push_u64(idx)
+                flatten_toml_child_meta(move item, mut path, mut disp_path, line_map, mut out)
+                path.truncate(base_len)
+                disp_path.truncate(disp_len)
+                idx += 1
+            }
+        },
+        .Table { entries } => {
+            let base_len = path.len()
+            let disp_len = disp_path.len()
+            for entry in move entries {
+                let toml.Entry { key, value } = move entry
+                let safe_seg = sanitize_toml_key_segment(key)
+                path.push_byte('.')
+                path.push_str(key)
+                disp_path.push_byte('.')
+                disp_path.push_str(safe_seg)
+                flatten_toml_child_meta(move value, mut path, mut disp_path, line_map, mut out)
+                path.truncate(base_len)
+                disp_path.truncate(disp_len)
+            }
+        },
+        scalar => {
+            let k = path.to_str()
+            let dk = disp_path.to_str()
+            flatten_toml_scalar_meta(move scalar, move k, move dk, line_map, mut out)
+        },
+    }
+}
+
+priv fn push_entry_issues(file: str, entry: SafeEntry, mut audit: FileAudit) {
+    let meta = entry.meta
+    let dk = entry.display_key
+    if meta.shape is .Empty {
+        audit.empty_count += 1
+        audit.issues.push(CheckIssue {
+            file: file.clone(),
+            line: entry.line,
+            key: dk.clone(),
+            kind: "empty_value",
+            message: "empty value",
+        })
+    } else if meta.shape is .Whitespace {
+        audit.empty_count += 1
+        audit.issues.push(CheckIssue {
+            file: file.clone(),
+            line: entry.line,
+            key: dk.clone(),
+            kind: "whitespace_value",
+            message: "whitespace-only value",
+        })
+    } else if meta.shape is .Placeholder {
+        audit.placeholder_count += 1
+    }
+    if meta.has_userinfo_warning {
+        audit.warning_count += 1
+        audit.issues.push(CheckIssue {
+            file: file.clone(),
+            line: entry.line,
+            key: dk.clone(),
+            kind: "userinfo_in_url",
+            message: "URL contains embedded userinfo credentials",
+        })
+    }
+    for i in 0..meta.warnings.len() {
+        let w = meta.warnings[i]
+        audit.warning_count += 1
+        if w == "duplicate_key" {
+            audit.duplicate_count += 1
+            audit.issues.push(CheckIssue {
+                file: file.clone(),
+                line: entry.line,
+                key: dk.clone(),
+                kind: "duplicate_key",
+                message: "duplicate key overrides earlier definition",
+            })
+        } else if w == "placeholder_value" {
+            if !(meta.shape is .Placeholder) {
+                audit.placeholder_count += 1
+            }
+            audit.issues.push(CheckIssue {
+                file: file.clone(),
+                line: entry.line,
+                key: dk.clone(),
+                kind: "placeholder_value",
+                message: "placeholder value detected",
+            })
+        } else if w == "unquoted_spaces" {
+            audit.issues.push(CheckIssue {
+                file: file.clone(),
+                line: entry.line,
+                key: dk.clone(),
+                kind: "unquoted_spaces",
+                message: "unquoted value contains spaces",
+            })
+        } else if w == "trailing_whitespace" {
+            audit.issues.push(CheckIssue {
+                file: file.clone(),
+                line: entry.line,
+                key: dk.clone(),
+                kind: "trailing_whitespace",
+                message: "value has trailing whitespace",
+            })
+        }
+    }
+}
+
+/// Audits one `.env` or `.toml` document strictly through `pkg/config`, emitting zero raw values.
+pub fn audit_text(path: str, text: str) -> FileAudit {
+    audit_text_with_display(path, path, text)
+}
+
+/// Audits one `.env` or `.toml` document using `raw_path` for format detection and `disp_path` for output.
+pub fn audit_text_with_display(raw_path: str, disp_path: str, text: str) -> FileAudit {
+    let toml_mode = is_toml_path(raw_path)
+    audit_text_mode(disp_path, toml_mode, text)
+}
+
+priv fn audit_text_mode(path: str, toml_mode: bool, text: str) -> FileAudit {
+    let format = if toml_mode { "toml" } else { "dotenv" }
+    let audit = FileAudit {
+        file: path.clone(),
+        format,
+        ok: true,
+        key_count: 0,
+        duplicate_count: 0,
+        empty_count: 0,
+        placeholder_count: 0,
+        warning_count: 0,
+        error_count: 0,
+        parse_errors: [],
+        entries: [],
+        issues: [],
+    }
+
+    if toml_mode {
+        let _snap = try {
+            config.parse_toml_config(text, path)?
+        } catch {
+            err => {
+                let safe_errs = safe_errors_from_config(err, path)
+                for pe in move safe_errs {
+                    audit.issues.push(CheckIssue {
+                        file: pe.file.clone(),
+                        line: pe.line,
+                        key: pe.key.clone(),
+                        kind: pe.kind.clone(),
+                        message: pe.message.clone(),
+                    })
+                    audit.parse_errors.push(move pe)
+                }
+                audit.error_count = audit.parse_errors.len()
+                audit.ok = false
+                return audit
+            },
+        }
+        if text.is_empty() {
+            return audit
+        }
+        let doc = toml.parse(text) catch {
+            toml.Error { line, col, .. } => {
+                let pe = SafeParseError {
+                    file: path.clone(),
+                    line,
+                    col,
+                    key: "",
+                    kind: "invalid_syntax",
+                    message: "invalid TOML syntax",
+                }
+                audit.issues.push(CheckIssue {
+                    file: pe.file.clone(),
+                    line: pe.line,
+                    key: "",
+                    kind: "invalid_syntax",
+                    message: "invalid TOML syntax",
+                })
+                audit.parse_errors.push(move pe)
+                audit.error_count = 1
+                audit.ok = false
+                return audit
+            },
+        }
+        let line_map = collect_toml_line_map(text)
+        let safe_entries: Vec<SafeEntry> = []
+        if move doc is toml.Value.Table { entries } {
+            let pbuf = std.text.Builder.new()
+            let dbuf = std.text.Builder.new()
+            for entry in move entries {
+                let toml.Entry { key, value } = move entry
+                let safe_seg = sanitize_toml_key_segment(key)
+                if value is toml.Value.Array { .. } || value is toml.Value.Table { .. } {
+                    pbuf.push_str(key)
+                    dbuf.push_str(safe_seg)
+                    flatten_toml_child_meta(move value, mut pbuf, mut dbuf, line_map, mut safe_entries)
+                    pbuf.clear()
+                    dbuf.clear()
+                } else {
+                    flatten_toml_scalar_meta(move value, move key, move safe_seg, line_map, mut safe_entries)
+                }
+            }
+        }
+        audit.key_count = safe_entries.len()
+        for entry in move safe_entries {
+            push_entry_issues(path, entry, mut audit)
+            audit.entries.push(move entry)
+        }
+        audit.ok = audit.issues.is_empty()
+        return audit
+    }
+
+    // DotEnv mode via `config.dotenv.parse`.
+    let raw_entries = try {
+        config.dotenv.parse(text, path)?
+    } catch {
+        err => {
+            let safe_errs = safe_errors_from_config(err, path)
+            for pe in move safe_errs {
+                audit.issues.push(CheckIssue {
+                    file: pe.file.clone(),
+                    line: pe.line,
+                    key: pe.key.clone(),
+                    kind: pe.kind.clone(),
+                    message: pe.message.clone(),
+                })
+                audit.parse_errors.push(move pe)
+            }
+            audit.error_count = audit.parse_errors.len()
+            audit.ok = false
+            return audit
+        },
+    }
+
+    let bs: [u8] = text
+    let line_starts = build_line_starts(bs)
+    let seen = std.OrderedMap.new<str, u64>()
+    for entry in move raw_entries {
+        let config.dotenv.Entry { key, value, line, .. } = move entry
+        let is_dup = seen.get_view(key) is .Some(_)
+        let (unquoted_spaces, trailing_whitespace) = raw_dotenv_line_hints(text, line_starts.view_of(), line)
+        let meta = classify_value(value, RawHints {
+            unquoted_spaces,
+            trailing_whitespace,
+            duplicate_key: is_dup,
+        })
+        seen.insert(key.clone(), line)
+        let dk = key.clone()
+        let se = SafeEntry { key: move key, display_key: move dk, line, meta: move meta }
+        push_entry_issues(path, se, mut audit)
+        audit.entries.push(move se)
+    }
+    audit.key_count = seen.len()
+    audit.ok = audit.issues.is_empty()
+    audit
+}
+
+priv fn is_concrete_shape(s: Shape) -> bool {
+    !(s is .Empty | .Whitespace | .Placeholder)
+}
+
+priv fn shapes_compatible(target: ValueMeta, template: ValueMeta) -> bool {
+    if target.shape != template.shape {
+        return false
+    }
+    if target.shape is .Url {
+        return target.url_scheme == template.url_scheme
+    }
+    true
+}
+
+priv fn has_placeholder_flag(meta: ValueMeta) -> bool {
+    if meta.shape is .Placeholder {
+        return true
+    }
+    for i in 0..meta.warnings.len() {
+        if meta.warnings[i] == "placeholder_value" {
+            return true
+        }
+    }
+    false
+}
+
+/// Compares `target` against `template`, reporting missing/extra/empty/placeholder keys and
+/// structural shape mismatches with zero raw value output.
+pub fn diff_texts(
+    target: InputFile,
+    template: InputFile,
+) -> DiffReport fails { AuditParseFail } {
+    let target_path = target.path
+    let template_path = template.path
+    let target_audit = audit_text_mode(target_path, target.is_toml, target.text)
+    let template_audit = audit_text_mode(template_path, template.is_toml, template.text)
+    if !target_audit.parse_errors.is_empty() || !template_audit.parse_errors.is_empty() {
+        let errs: Vec<SafeParseError> = []
+        for e in move target_audit.parse_errors {
+            errs.push(move e)
+        }
+        for e in move template_audit.parse_errors {
+            errs.push(move e)
+        }
+        fail AuditParseFail { errors: move errs }
+    }
+
+    let target_map = std.OrderedMap.new<str, SafeEntry>()
+    for entry in move target_audit.entries {
+        let k = entry.key.clone()
+        target_map.insert(move k, move entry)
+    }
+    let template_map = std.OrderedMap.new<str, SafeEntry>()
+    for entry in move template_audit.entries {
+        let k = entry.key.clone()
+        template_map.insert(move k, move entry)
+    }
+
+    let missing_keys: Vec<DiffKeyRef> = []
+    let extra_keys: Vec<DiffKeyRef> = []
+    let empty_in_target: Vec<DiffKeyRef> = []
+    let placeholder_in_target: Vec<DiffKeyRef> = []
+    let shape_mismatch: Vec<ShapeMismatch> = []
+
+    template_map.for_each { k, tpl =>
+        if target_map.get_view(k) is .Some(tgt) {
+            if is_concrete_shape(tpl.meta.shape)
+                && is_concrete_shape(tgt.meta.shape)
+                && !shapes_compatible(tgt.meta, tpl.meta)
+            {
+                shape_mismatch.push(ShapeMismatch {
+                    key: tgt.display_key.clone(),
+                    target_line: tgt.line,
+                    template_line: tpl.line,
+                    target_shape: tgt.meta.shape,
+                    template_shape: tpl.meta.shape,
+                    target_url_scheme: tgt.meta.url_scheme.clone(),
+                    template_url_scheme: tpl.meta.url_scheme.clone(),
+                })
+            }
+        } else {
+            missing_keys.push(DiffKeyRef {
+                key: tpl.display_key.clone(),
+                line: tpl.line,
+                shape: tpl.meta.shape,
+                url_scheme: tpl.meta.url_scheme.clone(),
+            })
+        }
+    }
+
+    target_map.for_each { k, tgt =>
+        if template_map.get_view(k) is .None {
+            extra_keys.push(DiffKeyRef {
+                key: tgt.display_key.clone(),
+                line: tgt.line,
+                shape: tgt.meta.shape,
+                url_scheme: tgt.meta.url_scheme.clone(),
+            })
+        }
+        if tgt.meta.shape is .Empty | .Whitespace {
+            empty_in_target.push(DiffKeyRef {
+                key: tgt.display_key.clone(),
+                line: tgt.line,
+                shape: tgt.meta.shape,
+                url_scheme: .None,
+            })
+        } else if has_placeholder_flag(tgt.meta) {
+            placeholder_in_target.push(DiffKeyRef {
+                key: tgt.display_key.clone(),
+                line: tgt.line,
+                shape: tgt.meta.shape,
+                url_scheme: tgt.meta.url_scheme.clone(),
+            })
+        }
+    }
+
+    let in_sync = missing_keys.is_empty()
+        && extra_keys.is_empty()
+        && empty_in_target.is_empty()
+        && placeholder_in_target.is_empty()
+        && shape_mismatch.is_empty()
+
+    DiffReport {
+        target: target_path.clone(),
+        template: template_path.clone(),
+        in_sync,
+        missing_keys: move missing_keys,
+        extra_keys: move extra_keys,
+        empty_in_target: move empty_in_target,
+        placeholder_in_target: move placeholder_in_target,
+        shape_mismatch: move shape_mismatch,
+    }
+}
+
+priv struct LayerOcc {
+    priv file: str,
+    priv display_key: str,
+    priv line: u64,
+    priv unquoted_spaces: bool,
+    priv trailing_whitespace: bool,
+}
+
+/// Merges `.env` and `.toml` layers in order through `config.Loader` and emits safe per-key
+/// winning provenance, value shape, and overridden source list with zero raw values.
+pub fn layers_texts(inputs: [InputFile]) -> LayersReport fails { AuditParseFail } {
+    let loader = config.Loader.new()
+    let files: Vec<str> = []
+    for i in 0..inputs.len {
+        let inp = inputs[i]
+        files.push(inp.path.clone())
+        if inp.is_toml {
+            loader = (move loader).with_toml_str(inp.text, inp.path)
+        } else {
+            loader = (move loader).with_dotenv_str(inp.text, inp.path)
+        }
+    }
+    let snap = try {
+        (move loader).finish()?
+    } catch {
+        err => {
+            let fallback = if files.len() > 0 { files[0].clone() } else { "" }
+            fail AuditParseFail { errors: safe_errors_from_config(err, fallback) }
+        },
+    }
+
+    // Track ordered key occurrences across all layers (zero raw values stored).
+    let occs = std.OrderedMap.new<str, Vec<LayerOcc>>()
+    for i in 0..inputs.len {
+        let inp = inputs[i]
+        if inp.is_toml {
+            let audit = audit_text_mode(inp.path, true, inp.text)
+            for se in move audit.entries {
+                let list = occs.get_cloned(se.key) ?? []
+                list.push(LayerOcc {
+                    file: inp.path.clone(),
+                    display_key: se.display_key.clone(),
+                    line: se.line,
+                    unquoted_spaces: false,
+                    trailing_whitespace: false,
+                })
+                occs.insert(move se.key, move list)
+            }
+        } else {
+            let raw_entries = config.dotenv.parse(inp.text, inp.path) catch {
+                err => fail AuditParseFail { errors: safe_errors_from_config(err, inp.path) },
+            }
+            let bs: [u8] = inp.text
+            let line_starts = build_line_starts(bs)
+            for re in move raw_entries {
+                let config.dotenv.Entry { key, line, .. } = move re
+                let (us, tw) = raw_dotenv_line_hints(inp.text, line_starts.view_of(), line)
+                let list = occs.get_cloned(key) ?? []
+                list.push(LayerOcc {
+                    file: inp.path.clone(),
+                    display_key: key.clone(),
+                    line,
+                    unquoted_spaces: us,
+                    trailing_whitespace: tw,
+                })
+                occs.insert(move key, move list)
+            }
+        }
+    }
+
+    let entries: Vec<LayerEntry> = []
+    occs.for_each { k, list =>
+        if !snap.contains(k) {
+            return
+        }
+        let .Some(raw_val) = snap.get_str(k) else {
+            return
+        }
+        let win_file = ""
+        let win_line: u64 = 0
+        if snap.origin(k) is .Some(orig) {
+            match orig {
+                .DotEnv { label, location, .. } => {
+                    win_file = label.clone()
+                    if location is .Some(loc) {
+                        win_line = loc.line()
+                    }
+                },
+                .File { label, location, .. } => {
+                    win_file = label.clone()
+                    if location is .Some(loc) {
+                        win_line = loc.line()
+                    }
+                },
+                _ => (),
+            }
+        }
+        let n = list.len()
+        let win_idx: u64 = if n > 0 { n - 1 } else { 0 }
+        if win_line == 0 && n > 0 {
+            win_line = list[win_idx].line
+        }
+        if win_file.is_empty() && n > 0 {
+            win_file = list[win_idx].file.clone()
+        }
+        let win_us = if n > 0 { list[win_idx].unquoted_spaces } else { false }
+        let win_tw = if n > 0 { list[win_idx].trailing_whitespace } else { false }
+        let same_file_dup = false
+        let overridden: Vec<str> = []
+        if n > 1 {
+            for j in 0..(n - 1) {
+                let occ = list[j]
+                if occ.file == win_file {
+                    same_file_dup = true
+                }
+                overridden.push(format_origin_str(occ.file, occ.line))
+            }
+        }
+        let meta = classify_value(raw_val, RawHints {
+            unquoted_spaces: win_us,
+            trailing_whitespace: win_tw,
+            duplicate_key: same_file_dup,
+        })
+        let disp_key = if n > 0 { list[win_idx].display_key.clone() } else { sanitize_dotted_key(k) }
+        let origin_str = format_origin_str(win_file, win_line)
+        entries.push(LayerEntry {
+            key: move disp_key,
+            origin: move origin_str,
+            file: move win_file,
+            line: win_line,
+            meta: move meta,
+            overridden: move overridden,
+        })
+    }
+
+    let key_count = entries.len()
+    LayersReport {
+        files: move files,
+        key_count,
+        entries: move entries,
+    }
+}

@@ -1,0 +1,40 @@
+/// Unit tests for `libs/btest`.
+namespace btest
+
+test "test_sip_key and deterministic SecureMap constructors are reproducible" {
+    let m1: std.SecureMap<str, u64> = secure_map_deterministic()
+    m1.insert("alpha", 1)
+    m1.insert("beta", 2)
+    assert m1.len() == 2
+    assert m1.get_cloned_str("alpha") == .Some(1)
+
+    let m2: std.SecureMap<str, u64> = secure_map_deterministic_with_capacity(16)
+    m2.insert("k", 42)
+    assert m2.get_cloned_str("k") == .Some(42)
+}
+
+test "FailingRandom always fails closed with Errno" {
+    provide { FailingRandom } {
+        let res = try std.crypto.SipKey.random()
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == 5i32,
+        }
+    }
+}
+
+test "TtyStdio reports fd 0 as TTY and CliOutcome helpers match contracts" {
+    provide { TtyStdio } {
+        assert std.sys.Stdio.is_tty(0)
+        assert !std.sys.Stdio.is_tty(1)
+    }
+
+    let ok = CliOutcome { code: 0u8, stdout: "demo - usage\n", stderr: "" }
+    assert is_help_ok(ok, "demo")
+
+    let usage = CliOutcome { code: 2u8, stdout: "", stderr: "demo: unknown flag" }
+    assert is_usage_error(usage, "unknown flag")
+
+    let rt = CliOutcome { code: 1u8, stdout: "", stderr: "demo: not found" }
+    assert is_runtime_error(rt, "not found")
+}

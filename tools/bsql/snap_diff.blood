@@ -1,0 +1,1165 @@
+/// Snapshot (`bsql snap`) and structural/row-count diff (`bsql diff`) for `bsql`.
+namespace bsql
+
+/// One user index summary for `bsql snap` and `bsql diff`.
+@derive(Eq, Show)
+pub struct IndexInfo {
+    pub name: str
+    pub tbl_name: str
+    pub unique: bool
+    pub sql: str
+}
+
+/// One user view summary for `bsql diff`.
+@derive(Eq, Show)
+pub struct ViewInfo {
+    pub name: str
+    pub sql: str
+}
+
+/// One table snapshot entry returned by `bsql snap`.
+pub struct SnapTable {
+    pub name: str
+    pub rows: u64
+    pub columns: Vec<ColumnDef>
+    pub indexes: Vec<IndexInfo>
+    pub sample_keys: Vec<str>
+    pub sample_rows: Vec<Vec<bsqlite.OwnedVal>>
+    pub sample_truncated: bool
+}
+
+/// Full single-call database snapshot returned by `bsql snap`.
+pub struct SnapReport {
+    pub info: DbInfo
+    pub sample_limit: u64
+    pub max_cell: u64
+    pub views: Vec<str>
+    pub tables: Vec<SnapTable>
+}
+
+/// One column modification detected by `bsql diff`.
+@derive(Eq, Show)
+pub struct ColumnChange {
+    pub name: str
+    pub from_type: str
+    pub to_type: str
+    pub from_not_null: bool
+    pub to_not_null: bool
+    pub from_default: Option<str>
+    pub to_default: Option<str>
+    pub from_pk: i64
+    pub to_pk: i64
+    pub from_cid: i64
+    pub to_cid: i64
+    pub from_hidden: i64
+    pub to_hidden: i64
+}
+
+/// One index modification detected by `bsql diff`.
+@derive(Eq, Show)
+pub struct IndexChange {
+    pub name: str
+    pub tbl_name: str
+    pub from_sql: str
+    pub to_sql: str
+}
+
+/// One view modification detected by `bsql diff`.
+@derive(Eq, Show)
+pub struct ViewChange {
+    pub name: str
+    pub from_sql: str
+    pub to_sql: str
+}
+
+/// Per-table structural and row-count diff entry.
+@derive(Eq, Show)
+pub struct TableDiff {
+    pub name: str
+    pub rows_a: u64
+    pub rows_b: u64
+    pub row_delta: i64
+    pub sql_changed: bool
+    pub from_sql: str
+    pub to_sql: str
+    pub columns_added: Vec<ColumnDef>
+    pub columns_removed: Vec<ColumnDef>
+    pub columns_changed: Vec<ColumnChange>
+    pub indexes_added: Vec<IndexInfo>
+    pub indexes_removed: Vec<IndexInfo>
+    pub indexes_changed: Vec<IndexChange>
+}
+
+/// Per-table row-count delta summary (including added and removed tables).
+@derive(Eq, Show)
+pub struct RowCountDelta {
+    pub table: str
+    pub rows_a: Option<u64>
+    pub rows_b: Option<u64>
+    pub delta: i64
+}
+
+/// Complete structural + row-count diff report returned by `bsql diff`.
+@derive(Eq, Show)
+pub struct DiffReport {
+    pub path_a: str
+    pub path_b: str
+    pub identical: bool
+    pub tables_added: Vec<str>
+    pub tables_removed: Vec<str>
+    pub table_diffs: Vec<TableDiff>
+    pub indexes_added: Vec<IndexInfo>
+    pub indexes_removed: Vec<IndexInfo>
+    pub indexes_changed: Vec<IndexChange>
+    pub views_added: Vec<str>
+    pub views_removed: Vec<str>
+    pub views_changed: Vec<ViewChange>
+    pub row_count_deltas: Vec<RowCountDelta>
+}
+
+priv struct TableSnapshotForDiff {
+    priv name: str
+    priv rows: u64
+    priv sql: str
+    priv columns: Vec<ColumnDef>
+    priv indexes: Vec<IndexInfo>
+}
+
+priv struct DbStructure {
+    priv tables: Vec<TableSnapshotForDiff>
+    priv indexes: Vec<IndexInfo>
+    priv views: Vec<ViewInfo>
+}
+
+/// Returns `true` when `sql` starts with `CREATE UNIQUE INDEX` (ASCII case-insensitive).
+priv fn sql_is_unique_index(sql: str) -> bool {
+    let raw: [u8] = sql
+    let i: u64 = 0
+    let t1 = next_sql_token(raw, mut i) catch {
+        BsqlError.ReadOnly { .. } | BsqlError.Io { .. } | BsqlError.Engine { .. } | BsqlError.NotFound { .. } => return false,
+    }
+    if t1.kind != .Word || t1.text != "CREATE" { return false }
+    let t2 = next_sql_token(raw, mut i) catch {
+        BsqlError.ReadOnly { .. } | BsqlError.Io { .. } | BsqlError.Engine { .. } | BsqlError.NotFound { .. } => return false,
+    }
+    t2.kind == .Word && t2.text == "UNIQUE"
+}
+
+/// Collapses whitespace runs to single spaces, trims, and strips a trailing `;` from `sql`.
+priv fn normalize_sql(sql: str) -> str {
+    let raw: [u8] = sql
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let pending_ws = false
+    for b in raw {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            pending_ws = true
+        } else {
+            if pending_ws && out.len() > 0 { out.push_byte(' ') }
+            pending_ws = false
+            out.push_byte(b)
+        }
+    }
+    let s = out.into_str_lossy()
+    if s.ends_with(";") { s[0..s.len() - 1].trim() } else { s }
+}
+
+/// Collects user indexes ordered by `(tbl_name, name)`; with `include_auto`, also includes implicit
+/// `sqlite_autoindex_*` indexes (UNIQUE/PRIMARY KEY constraints) with a synthesized column signature.
+priv fn query_user_indexes(mut db: bsqlite.Database, include_auto: bool) -> Vec<IndexInfo> needs { std.sys.Fs } fails { BsqlError } {
+    let q = if include_auto {
+        "SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'index' AND (lower(substr(name, 1, 7)) != 'sqlite_' OR name LIKE 'sqlite_autoindex_%') ORDER BY tbl_name, name"
+    } else {
+        "SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'index' AND lower(substr(name, 1, 7)) != 'sqlite_' ORDER BY tbl_name, name"
+    }
+    let rs = db.query(q) catch {
+        e => fail .Engine { err: e },
+    }
+    let out: Vec<IndexInfo> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        if row.vals.len() < 3 { continue }
+        let name = val_to_str(row.vals[0])
+        let tbl_name = val_to_str(row.vals[1])
+        let raw_sql = val_to_str(row.vals[2])
+        if raw_sql.is_empty() {
+            let sig = autoindex_signature(mut db, name, tbl_name)?
+            out.push(IndexInfo { name, tbl_name, unique: true, sql: sig })
+        } else {
+            let unique = sql_is_unique_index(raw_sql)
+            out.push(IndexInfo { name, tbl_name, unique, sql: normalize_sql(raw_sql) })
+        }
+    }
+    out
+}
+
+/// Builds `AUTOINDEX ON tbl(col1, col2)` from `PRAGMA index_info` for an implicit index.
+priv fn autoindex_signature(mut db: bsqlite.Database, name: str, tbl_name: str) -> str needs { std.sys.Fs } fails { BsqlError } {
+    let rs = db.query("PRAGMA index_info(${quote_ident(name)})") catch { e => fail .Engine { err: e } }
+    let cols: Vec<str> = []
+    for row in rs.rows {
+        if row.vals.len() < 3 { continue }
+        cols.push(val_to_str(row.vals[2]))
+    }
+    "AUTOINDEX ON ${tbl_name}(${std.text.join(cols, ", ")})"
+}
+
+/// Collects up to `sample_limit` rows from `table_name` using `prepare` + `step`.
+priv fn collect_table_samples(
+    mut db: bsqlite.Database,
+    table_name: str,
+    sample_limit: u64,
+    sip_key: std.crypto.SipKey,
+) -> (Vec<str>, Vec<Vec<bsqlite.OwnedVal>>) needs { std.sys.Fs } fails { BsqlError } {
+    if sample_limit == 0 {
+        return ([], [])
+    }
+    let sql = "SELECT * FROM ${quote_ident(table_name)} LIMIT ${sample_limit}"
+    let st = db.prepare(sql) catch { e => fail .Engine { err: e } }
+    let keys: Vec<str> = []
+    let rows: Vec<Vec<bsqlite.OwnedVal>> = []
+    let ran = try {
+        let ncols = st.column_count()
+        let raw_names: Vec<str> = Vec.with_capacity(ncols.to_u64())
+        for c in 0..ncols {
+            let rn = st.column_name(c) catch { e => fail .Engine { err: e } }
+            raw_names.push(bytes_to_str_lossy(rn))
+        }
+        keys = disambiguate_json_keys_with_key(raw_names.view_of(), sip_key)
+        let taken: u64 = 0
+        while taken < sample_limit {
+            let step = st.step(mut db) catch { e => fail .Engine { err: e } }
+            if step is .Done { break }
+            let vals: Vec<bsqlite.OwnedVal> = Vec.with_capacity(ncols.to_u64())
+            for c in 0..ncols {
+                let cell = st.column(c) catch { e => fail .Engine { err: e } }
+                vals.push(cell.to_owned())
+            }
+            rows.push(move vals)
+            taken += 1
+        }
+    }
+    let finish_err = cancel_owned_stmt(move st, mut db)
+    match ran {
+        .Err(e) => fail e,
+        .Ok(_) => {
+            if finish_err is .Some(fe) { fail .Engine { err: fe } }
+            (move keys, move rows)
+        },
+    }
+}
+
+/// Collects a full single-call snapshot (`bsql snap`) of database header/WAL, tables, columns,
+/// indexes, exact row counts, and bounded sample rows.
+pub fn collect_snap(
+    path: str,
+    sample_limit: u64,
+    max_cell: u64,
+) -> SnapReport needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
+    let (db, file_bytes, wal_bytes, wal_stat_error, sip_key) = open_readonly(path)?
+    defer bsqlite.Database.close(move db)
+
+    let _ = db.exec("BEGIN") catch { e => fail .Engine { err: e } }
+    let hdr = read_db_header_meta(path, file_bytes, wal_bytes, mut db, false)?
+    let rs = db.query("SELECT type, name FROM sqlite_schema WHERE lower(substr(name, 1, 7)) != 'sqlite_' ORDER BY type, name") catch {
+        e => fail .Engine { err: e },
+    }
+    let table_names: Vec<str> = []
+    let views: Vec<str> = []
+    let index_count: u64 = 0
+    let trigger_count: u64 = 0
+    for row in rs.rows {
+        if row.vals.len() < 2 { continue }
+        let kind = val_to_str(row.vals[0])
+        let name = val_to_str(row.vals[1])
+        if kind == "table" {
+            table_names.push(move name)
+        } else if kind == "view" {
+            views.push(move name)
+        } else if kind == "index" {
+            index_count += 1
+        } else if kind == "trigger" {
+            trigger_count += 1
+        }
+    }
+
+    let all_indexes = query_user_indexes(mut db, false)?
+    let table_counts: Vec<TableCount> = Vec.with_capacity(table_names.len())
+    let snap_tables: Vec<SnapTable> = Vec.with_capacity(table_names.len())
+    let total_rows: u64 = 0
+
+    for name in table_names {
+        let rows = count_table_rows(mut db, name)?
+        total_rows += rows
+        table_counts.push(TableCount { name: name.clone(), rows })
+        let columns = query_table_xcolumns(mut db, name)?
+        let t_indexes: Vec<IndexInfo> = []
+        for idx in all_indexes.view_of() {
+            if idx.tbl_name == name {
+                t_indexes.push(IndexInfo {
+                    name: idx.name.clone(),
+                    tbl_name: idx.tbl_name.clone(),
+                    unique: idx.unique,
+                    sql: idx.sql.clone(),
+                })
+            }
+        }
+        let (sample_keys, sample_rows) = collect_table_samples(mut db, name, sample_limit, sip_key)?
+        let sample_truncated = rows > sample_rows.len()
+        snap_tables.push(SnapTable {
+            name: name.clone(),
+            rows,
+            columns: move columns,
+            indexes: move t_indexes,
+            sample_keys: move sample_keys,
+            sample_rows: move sample_rows,
+            sample_truncated,
+        })
+    }
+
+    let _ = db.exec("ROLLBACK") catch { e => fail .Engine { err: e } }
+    let info = DbInfo {
+        path: path.clone(),
+        file_bytes,
+        wal_bytes,
+        complete: wal_stat_error.is_none(),
+        wal_stat_error,
+        page_size: hdr.page_size,
+        page_count: hdr.page_count,
+        freelist_count: hdr.freelist_count,
+        schema_version: hdr.schema_version,
+        user_version: hdr.user_version,
+        journal_mode: hdr.journal_mode,
+        encoding: hdr.encoding,
+        table_count: table_counts.len(),
+        view_count: views.len(),
+        index_count,
+        trigger_count,
+        total_rows,
+        tables: move table_counts,
+    }
+
+    SnapReport {
+        info: move info,
+        sample_limit,
+        max_cell,
+        views: move views,
+        tables: move snap_tables,
+    }
+}
+
+/// Formats `SnapReport` as compact deterministic JSON with UTF-8-safe cell truncation and explicit
+/// `truncated_cells` counters.
+pub fn format_snap_json(rep: SnapReport) -> std.bytes.Bytes {
+    // Format tables array first so we know exact total `truncated_cells` for top-level metadata.
+    let tables_buf = std.bytes.Bytes.with_capacity(1024)
+    let total_trunc_cells: u64 = 0
+    tables_buf.push_byte('[')
+    for ti in 0..rep.tables.len() {
+        if ti > 0 { tables_buf.push_byte(',') }
+        let t = rep.tables[ti]
+        let t_trunc_cells: u64 = 0
+
+        let rows_buf = std.bytes.Bytes.with_capacity(256)
+        rows_buf.push_byte('[')
+        for ri in 0..t.sample_rows.len() {
+            if ri > 0 { rows_buf.push_byte(',') }
+            rows_buf.push_byte('{')
+            let row = t.sample_rows[ri]
+            for ci in 0..row.len() {
+                if ci > 0 { rows_buf.push_byte(',') }
+                let k = if ci < t.sample_keys.len() { t.sample_keys[ci] } else { "col_${ci}" }
+                push_json_str(mut rows_buf, k)
+                rows_buf.push_byte(':')
+                if push_json_val_capped(mut rows_buf, row[ci], rep.max_cell) {
+                    t_trunc_cells += 1
+                }
+            }
+            rows_buf.push_byte('}')
+        }
+        rows_buf.push_byte(']')
+        total_trunc_cells += t_trunc_cells
+
+        tables_buf.push_str("{\"name\":")
+        push_json_str(mut tables_buf, t.name)
+        tables_buf.push_str(",\"rows\":")
+        tables_buf.push_u64(t.rows)
+        tables_buf.push_str(",\"columns\":[")
+        for ci in 0..t.columns.len() {
+            if ci > 0 { tables_buf.push_byte(',') }
+            push_column_def_json(mut tables_buf, t.columns[ci])
+        }
+        tables_buf.push_str("],\"indexes\":[")
+        for ii in 0..t.indexes.len() {
+            if ii > 0 { tables_buf.push_byte(',') }
+            push_index_info_json(mut tables_buf, t.indexes[ii], false)
+        }
+        tables_buf.push_str("],\"sample_rows\":")
+        tables_buf.push_bytes(rows_buf.view_of())
+        tables_buf.push_str(",\"sample_truncated\":")
+        tables_buf.push_str(if t.sample_truncated { "true" } else { "false" })
+        tables_buf.push_str(",\"truncated_cells\":")
+        tables_buf.push_u64(t_trunc_cells)
+        tables_buf.push_byte('}')
+    }
+    tables_buf.push_byte(']')
+
+    let out = std.bytes.Bytes.with_capacity(tables_buf.len() + 512)
+    let info = rep.info
+    out.push_str("{\"path\":")
+    push_json_str(mut out, info.path)
+    out.push_str(",\"file_bytes\":")
+    out.push_u64(info.file_bytes)
+    out.push_str(",\"wal_bytes\":")
+    out.push_u64(info.wal_bytes)
+    out.push_str(",\"complete\":")
+    out.push_str(if info.complete { "true" } else { "false" })
+    out.push_str(",\"page_size\":")
+    out.push_i64(info.page_size)
+    out.push_str(",\"page_count\":")
+    out.push_i64(info.page_count)
+    out.push_str(",\"freelist_count\":")
+    out.push_i64(info.freelist_count)
+    out.push_str(",\"schema_version\":")
+    out.push_i64(info.schema_version)
+    out.push_str(",\"user_version\":")
+    out.push_i64(info.user_version)
+    out.push_str(",\"journal_mode\":")
+    push_json_str(mut out, info.journal_mode)
+    out.push_str(",\"encoding\":")
+    push_json_str(mut out, info.encoding)
+    out.push_str(",\"table_count\":")
+    out.push_u64(info.table_count)
+    out.push_str(",\"view_count\":")
+    out.push_u64(info.view_count)
+    out.push_str(",\"index_count\":")
+    out.push_u64(info.index_count)
+    out.push_str(",\"trigger_count\":")
+    out.push_u64(info.trigger_count)
+    out.push_str(",\"total_rows\":")
+    out.push_u64(info.total_rows)
+    out.push_str(",\"sample_limit\":")
+    out.push_u64(rep.sample_limit)
+    out.push_str(",\"max_cell\":")
+    out.push_u64(rep.max_cell)
+    out.push_str(",\"truncated_cells\":")
+    out.push_u64(total_trunc_cells)
+    out.push_str(",\"views\":[")
+    for vi in 0..rep.views.len() {
+        if vi > 0 { out.push_byte(',') }
+        push_json_str(mut out, rep.views[vi])
+    }
+    out.push_str("],\"tables\":")
+    out.push_bytes(tables_buf.view_of())
+    out.push_str("}\n")
+    out
+}
+
+/// Formats `SnapReport` as compact human-readable text.
+pub fn format_snap_text(rep: SnapReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let info = rep.info
+    out.push_str("database: ")
+    out.push_str(info.path)
+    out.push_str(" (")
+    out.push_u64(info.file_bytes)
+    out.push_str(" B, wal=")
+    out.push_u64(info.wal_bytes)
+    out.push_str(" B, ")
+    out.push_str(info.journal_mode)
+    out.push_str(", ")
+    out.push_str(info.encoding)
+    out.push_str(", tables=")
+    out.push_u64(info.table_count)
+    out.push_str(", views=")
+    out.push_u64(info.view_count)
+    out.push_str(", indexes=")
+    out.push_u64(info.index_count)
+    out.push_str(", total_rows=")
+    out.push_u64(info.total_rows)
+    out.push_str(")\n")
+
+    for t in rep.tables {
+        out.push_str("\ntable ")
+        out.push_str(t.name)
+        out.push_str(" (rows=")
+        out.push_u64(t.rows)
+        out.push_str(", cols=")
+        out.push_u64(t.columns.len())
+        out.push_str(", indexes=")
+        out.push_u64(t.indexes.len())
+        out.push_str(")\n  columns: ")
+        for ci in 0..t.columns.len() {
+            if ci > 0 { out.push_str(", ") }
+            let col = t.columns[ci]
+            out.push_str(col.name)
+            if !col.col_type.is_empty() {
+                out.push_byte(' ')
+                out.push_str(col.col_type)
+            }
+            if col.pk > 0 { out.push_str(" PK") }
+            if col.not_null { out.push_str(" NOT NULL") }
+        }
+        out.push_byte('\n')
+        if !t.indexes.is_empty() {
+            out.push_str("  indexes: ")
+            for ii in 0..t.indexes.len() {
+                if ii > 0 { out.push_str(", ") }
+                out.push_str(t.indexes[ii].name)
+                if t.indexes[ii].unique { out.push_str(" (UNIQUE)") }
+            }
+            out.push_byte('\n')
+        }
+        if !t.sample_rows.is_empty() {
+            out.push_str("  sample (")
+            out.push_u64(t.sample_rows.len())
+            out.push_str(" of ")
+            out.push_u64(t.rows)
+            out.push_str("):\n")
+            for ri in 0..t.sample_rows.len() {
+                out.push_str("    ")
+                let row = t.sample_rows[ri]
+                for ci in 0..row.len() {
+                    if ci > 0 { out.push_byte('\t') }
+                    let _ = push_tsv_val_capped(mut out, row[ci], rep.max_cell)
+                }
+                out.push_byte('\n')
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_db_structure(path: str) -> DbStructure needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
+    let (db, _, _, _, _) = open_readonly(path)?
+    defer bsqlite.Database.close(move db)
+
+    let _ = db.exec("BEGIN") catch { e => fail .Engine { err: e } }
+    let rs = db.query("SELECT type, name, sql FROM sqlite_schema WHERE lower(substr(name, 1, 7)) != 'sqlite_' ORDER BY type, name") catch {
+        e => fail .Engine { err: e },
+    }
+    let table_names: Vec<str> = []
+    let table_sqls: Vec<str> = []
+    let views: Vec<ViewInfo> = []
+    for row in rs.rows {
+        if row.vals.len() < 3 { continue }
+        let kind = val_to_str(row.vals[0])
+        let name = val_to_str(row.vals[1])
+        let sql = val_to_str(row.vals[2])
+        if kind == "table" {
+            table_names.push(move name)
+            table_sqls.push(move sql)
+        } else if kind == "view" {
+            views.push(ViewInfo { name, sql: normalize_sql(sql) })
+        }
+    }
+
+    let indexes = query_user_indexes(mut db, true)?
+    let tables: Vec<TableSnapshotForDiff> = Vec.with_capacity(table_names.len())
+    for ti in 0..table_names.len() {
+        let name = table_names[ti]
+        let rows = count_table_rows(mut db, name)?
+        let columns = query_table_xcolumns(mut db, name)?
+        let t_idxs: Vec<IndexInfo> = []
+        for idx in indexes.view_of() {
+            if idx.tbl_name == name {
+                t_idxs.push(IndexInfo {
+                    name: idx.name.clone(),
+                    tbl_name: idx.tbl_name.clone(),
+                    unique: idx.unique,
+                    sql: idx.sql.clone(),
+                })
+            }
+        }
+        tables.push(TableSnapshotForDiff {
+            name: name.clone(),
+            rows,
+            sql: normalize_sql(table_sqls[ti]),
+            columns: move columns,
+            indexes: move t_idxs,
+        })
+    }
+    let _ = db.exec("ROLLBACK") catch { e => fail .Engine { err: e } }
+    DbStructure { tables: move tables, indexes: move indexes, views: move views }
+}
+
+priv fn find_table_idx(tables: [TableSnapshotForDiff], name: str) -> Option<u64> {
+    for i in 0..tables.len {
+        if tables[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_col_idx(cols: [ColumnDef], name: str) -> Option<u64> {
+    for i in 0..cols.len {
+        if cols[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_index_idx(idxs: [IndexInfo], name: str) -> Option<u64> {
+    for i in 0..idxs.len {
+        if idxs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_view_idx(views: [ViewInfo], name: str) -> Option<u64> {
+    for i in 0..views.len {
+        if views[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn clone_col(c: ColumnDef) -> ColumnDef {
+    ColumnDef {
+        cid: c.cid,
+        name: c.name.clone(),
+        col_type: c.col_type.clone(),
+        not_null: c.not_null,
+        default_value: c.default_value.clone(),
+        pk: c.pk,
+        hidden: c.hidden,
+    }
+}
+
+priv fn clone_idx(idx: IndexInfo) -> IndexInfo {
+    IndexInfo {
+        name: idx.name.clone(),
+        tbl_name: idx.tbl_name.clone(),
+        unique: idx.unique,
+        sql: idx.sql.clone(),
+    }
+}
+
+priv fn diff_index_lists(
+    a: [IndexInfo],
+    b: [IndexInfo],
+) -> (Vec<IndexInfo>, Vec<IndexInfo>, Vec<IndexChange>) {
+    let added: Vec<IndexInfo> = []
+    let removed: Vec<IndexInfo> = []
+    let changed: Vec<IndexChange> = []
+    for ib in b {
+        match find_index_idx(a, ib.name) {
+            .None => added.push(clone_idx(ib)),
+            .Some(ai) => {
+                let ia = a[ai]
+                if ia.sql != ib.sql || ia.tbl_name != ib.tbl_name {
+                    changed.push(IndexChange {
+                        name: ib.name.clone(),
+                        tbl_name: ib.tbl_name.clone(),
+                        from_sql: ia.sql.clone(),
+                        to_sql: ib.sql.clone(),
+                    })
+                }
+            },
+        }
+    }
+    for ia in a {
+        if find_index_idx(b, ia.name) is .None {
+            removed.push(clone_idx(ia))
+        }
+    }
+    (move added, move removed, move changed)
+}
+
+/// Computes a deterministic structural schema + row-count diff between `path_a` and `path_b`.
+pub fn collect_diff(path_a: str, path_b: str) -> DiffReport needs { std.sys.Fs, std.sys.Random } fails { BsqlError } {
+    let sa = collect_db_structure(path_a)?
+    let sb = collect_db_structure(path_b)?
+
+    let tables_added: Vec<str> = []
+    let tables_removed: Vec<str> = []
+    let table_diffs: Vec<TableDiff> = []
+    let row_count_deltas: Vec<RowCountDelta> = []
+
+    for tb in sb.tables.view_of() {
+        if find_table_idx(sa.tables.view_of(), tb.name) is .None {
+            tables_added.push(tb.name.clone())
+            row_count_deltas.push(RowCountDelta {
+                table: tb.name.clone(),
+                rows_a: .None,
+                rows_b: .Some(tb.rows),
+                delta: tb.rows.to_i64(),
+            })
+        }
+    }
+
+    for ta in sa.tables.view_of() {
+        match find_table_idx(sb.tables.view_of(), ta.name) {
+            .None => {
+                tables_removed.push(ta.name.clone())
+                row_count_deltas.push(RowCountDelta {
+                    table: ta.name.clone(),
+                    rows_a: .Some(ta.rows),
+                    rows_b: .None,
+                    delta: -(ta.rows.to_i64()),
+                })
+            },
+            .Some(bi) => {
+                let tb = sb.tables[bi]
+                let cols_added: Vec<ColumnDef> = []
+                let cols_removed: Vec<ColumnDef> = []
+                let cols_changed: Vec<ColumnChange> = []
+
+                for cb in tb.columns.view_of() {
+                    match find_col_idx(ta.columns.view_of(), cb.name) {
+                        .None => cols_added.push(clone_col(cb)),
+                        .Some(aci) => {
+                            let ca = ta.columns[aci]
+                            if ca.col_type != cb.col_type
+                                || ca.not_null != cb.not_null
+                                || ca.default_value != cb.default_value
+                                || ca.pk != cb.pk
+                                || ca.cid != cb.cid
+                                || ca.hidden != cb.hidden
+                            {
+                                cols_changed.push(ColumnChange {
+                                    name: cb.name.clone(),
+                                    from_type: ca.col_type.clone(),
+                                    to_type: cb.col_type.clone(),
+                                    from_not_null: ca.not_null,
+                                    to_not_null: cb.not_null,
+                                    from_default: ca.default_value.clone(),
+                                    to_default: cb.default_value.clone(),
+                                    from_pk: ca.pk,
+                                    to_pk: cb.pk,
+                                    from_cid: ca.cid,
+                                    to_cid: cb.cid,
+                                    from_hidden: ca.hidden,
+                                    to_hidden: cb.hidden,
+                                })
+                            }
+                        },
+                    }
+                }
+                for ca in ta.columns.view_of() {
+                    if find_col_idx(tb.columns.view_of(), ca.name) is .None {
+                        cols_removed.push(clone_col(ca))
+                    }
+                }
+
+                let (t_idx_add, t_idx_rem, t_idx_chg) = diff_index_lists(ta.indexes.view_of(), tb.indexes.view_of())
+                let rdelta = tb.rows.to_i64() - ta.rows.to_i64()
+                let sql_changed = ta.sql != tb.sql
+                if rdelta != 0 {
+                    row_count_deltas.push(RowCountDelta {
+                        table: ta.name.clone(),
+                        rows_a: .Some(ta.rows),
+                        rows_b: .Some(tb.rows),
+                        delta: rdelta,
+                    })
+                }
+                if rdelta != 0
+                    || sql_changed
+                    || !cols_added.is_empty()
+                    || !cols_removed.is_empty()
+                    || !cols_changed.is_empty()
+                    || !t_idx_add.is_empty()
+                    || !t_idx_rem.is_empty()
+                    || !t_idx_chg.is_empty()
+                {
+                    table_diffs.push(TableDiff {
+                        name: ta.name.clone(),
+                        rows_a: ta.rows,
+                        rows_b: tb.rows,
+                        row_delta: rdelta,
+                        sql_changed,
+                        from_sql: if sql_changed { ta.sql.clone() } else { "" },
+                        to_sql: if sql_changed { tb.sql.clone() } else { "" },
+                        columns_added: move cols_added,
+                        columns_removed: move cols_removed,
+                        columns_changed: move cols_changed,
+                        indexes_added: move t_idx_add,
+                        indexes_removed: move t_idx_rem,
+                        indexes_changed: move t_idx_chg,
+                    })
+                }
+            },
+        }
+    }
+
+    let (indexes_added, indexes_removed, indexes_changed) = diff_index_lists(sa.indexes.view_of(), sb.indexes.view_of())
+
+    let views_added: Vec<str> = []
+    let views_removed: Vec<str> = []
+    let views_changed: Vec<ViewChange> = []
+    for vb in sb.views.view_of() {
+        match find_view_idx(sa.views.view_of(), vb.name) {
+            .None => views_added.push(vb.name.clone()),
+            .Some(ai) => {
+                let va = sa.views[ai]
+                if va.sql != vb.sql {
+                    views_changed.push(ViewChange {
+                        name: vb.name.clone(),
+                        from_sql: va.sql.clone(),
+                        to_sql: vb.sql.clone(),
+                    })
+                }
+            },
+        }
+    }
+    for va in sa.views.view_of() {
+        if find_view_idx(sb.views.view_of(), va.name) is .None {
+            views_removed.push(va.name.clone())
+        }
+    }
+
+    let identical = tables_added.is_empty()
+        && tables_removed.is_empty()
+        && table_diffs.is_empty()
+        && indexes_added.is_empty()
+        && indexes_removed.is_empty()
+        && indexes_changed.is_empty()
+        && views_added.is_empty()
+        && views_removed.is_empty()
+        && views_changed.is_empty()
+
+    DiffReport {
+        path_a: path_a.clone(),
+        path_b: path_b.clone(),
+        identical,
+        tables_added: move tables_added,
+        tables_removed: move tables_removed,
+        table_diffs: move table_diffs,
+        indexes_added: move indexes_added,
+        indexes_removed: move indexes_removed,
+        indexes_changed: move indexes_changed,
+        views_added: move views_added,
+        views_removed: move views_removed,
+        views_changed: move views_changed,
+        row_count_deltas: move row_count_deltas,
+    }
+}
+
+priv fn push_column_def_json(mut out: std.bytes.Bytes, col: ColumnDef) {
+    out.push_str("{\"cid\":")
+    out.push_i64(col.cid)
+    out.push_str(",\"name\":")
+    push_json_str(mut out, col.name)
+    out.push_str(",\"type\":")
+    push_json_str(mut out, col.col_type)
+    out.push_str(",\"not_null\":")
+    out.push_str(if col.not_null { "true" } else { "false" })
+    out.push_str(",\"default\":")
+    match col.default_value {
+        .Some(dv) => push_json_str(mut out, dv),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"pk\":")
+    out.push_i64(col.pk)
+    out.push_str(",\"hidden\":")
+    out.push_i64(col.hidden)
+    out.push_byte('}')
+}
+
+priv fn push_index_info_json(mut out: std.bytes.Bytes, idx: IndexInfo, include_table: bool) {
+    out.push_str("{\"name\":")
+    push_json_str(mut out, idx.name)
+    if include_table {
+        out.push_str(",\"table\":")
+        push_json_str(mut out, idx.tbl_name)
+    }
+    out.push_str(",\"unique\":")
+    out.push_str(if idx.unique { "true" } else { "false" })
+    out.push_str(",\"sql\":")
+    push_json_str(mut out, idx.sql)
+    out.push_byte('}')
+}
+
+priv fn push_index_change_json(mut out: std.bytes.Bytes, ch: IndexChange) {
+    out.push_str("{\"name\":")
+    push_json_str(mut out, ch.name)
+    out.push_str(",\"table\":")
+    push_json_str(mut out, ch.tbl_name)
+    out.push_str(",\"from_sql\":")
+    push_json_str(mut out, ch.from_sql)
+    out.push_str(",\"to_sql\":")
+    push_json_str(mut out, ch.to_sql)
+    out.push_byte('}')
+}
+
+priv fn push_str_list_json(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+/// Formats `DiffReport` as compact deterministic JSON.
+pub fn format_diff_json(rep: DiffReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"path_a\":")
+    push_json_str(mut out, rep.path_a)
+    out.push_str(",\"path_b\":")
+    push_json_str(mut out, rep.path_b)
+    out.push_str(",\"identical\":")
+    out.push_str(if rep.identical { "true" } else { "false" })
+    out.push_str(",\"tables_added\":")
+    push_str_list_json(mut out, rep.tables_added.view_of())
+    out.push_str(",\"tables_removed\":")
+    push_str_list_json(mut out, rep.tables_removed.view_of())
+
+    out.push_str(",\"table_diffs\":[")
+    for ti in 0..rep.table_diffs.len() {
+        if ti > 0 { out.push_byte(',') }
+        let td = rep.table_diffs[ti]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, td.name)
+        out.push_str(",\"rows_a\":")
+        out.push_u64(td.rows_a)
+        out.push_str(",\"rows_b\":")
+        out.push_u64(td.rows_b)
+        out.push_str(",\"row_delta\":")
+        out.push_i64(td.row_delta)
+        out.push_str(",\"sql_changed\":")
+        out.push_str(if td.sql_changed { "true" } else { "false" })
+        if td.sql_changed {
+            out.push_str(",\"from_sql\":")
+            push_json_str(mut out, td.from_sql)
+            out.push_str(",\"to_sql\":")
+            push_json_str(mut out, td.to_sql)
+        }
+        out.push_str(",\"columns_added\":[")
+        for i in 0..td.columns_added.len() {
+            if i > 0 { out.push_byte(',') }
+            push_column_def_json(mut out, td.columns_added[i])
+        }
+        out.push_str("],\"columns_removed\":[")
+        for i in 0..td.columns_removed.len() {
+            if i > 0 { out.push_byte(',') }
+            push_column_def_json(mut out, td.columns_removed[i])
+        }
+        out.push_str("],\"columns_changed\":[")
+        for i in 0..td.columns_changed.len() {
+            if i > 0 { out.push_byte(',') }
+            let cc = td.columns_changed[i]
+            out.push_str("{\"name\":")
+            push_json_str(mut out, cc.name)
+            out.push_str(",\"from_type\":")
+            push_json_str(mut out, cc.from_type)
+            out.push_str(",\"to_type\":")
+            push_json_str(mut out, cc.to_type)
+            out.push_str(",\"from_not_null\":")
+            out.push_str(if cc.from_not_null { "true" } else { "false" })
+            out.push_str(",\"to_not_null\":")
+            out.push_str(if cc.to_not_null { "true" } else { "false" })
+            out.push_str(",\"from_default\":")
+            match cc.from_default {
+                .Some(s) => push_json_str(mut out, s),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"to_default\":")
+            match cc.to_default {
+                .Some(s) => push_json_str(mut out, s),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"from_pk\":")
+            out.push_i64(cc.from_pk)
+            out.push_str(",\"to_pk\":")
+            out.push_i64(cc.to_pk)
+            out.push_str(",\"from_cid\":")
+            out.push_i64(cc.from_cid)
+            out.push_str(",\"to_cid\":")
+            out.push_i64(cc.to_cid)
+            out.push_str(",\"from_hidden\":")
+            out.push_i64(cc.from_hidden)
+            out.push_str(",\"to_hidden\":")
+            out.push_i64(cc.to_hidden)
+            out.push_byte('}')
+        }
+        out.push_str("],\"indexes_added\":[")
+        for i in 0..td.indexes_added.len() {
+            if i > 0 { out.push_byte(',') }
+            push_index_info_json(mut out, td.indexes_added[i], false)
+        }
+        out.push_str("],\"indexes_removed\":[")
+        for i in 0..td.indexes_removed.len() {
+            if i > 0 { out.push_byte(',') }
+            push_index_info_json(mut out, td.indexes_removed[i], false)
+        }
+        out.push_str("],\"indexes_changed\":[")
+        for i in 0..td.indexes_changed.len() {
+            if i > 0 { out.push_byte(',') }
+            push_index_change_json(mut out, td.indexes_changed[i])
+        }
+        out.push_str("]}")
+    }
+
+    out.push_str("],\"indexes_added\":[")
+    for i in 0..rep.indexes_added.len() {
+        if i > 0 { out.push_byte(',') }
+        push_index_info_json(mut out, rep.indexes_added[i], true)
+    }
+    out.push_str("],\"indexes_removed\":[")
+    for i in 0..rep.indexes_removed.len() {
+        if i > 0 { out.push_byte(',') }
+        push_index_info_json(mut out, rep.indexes_removed[i], true)
+    }
+    out.push_str("],\"indexes_changed\":[")
+    for i in 0..rep.indexes_changed.len() {
+        if i > 0 { out.push_byte(',') }
+        push_index_change_json(mut out, rep.indexes_changed[i])
+    }
+    out.push_str("],\"views_added\":")
+    push_str_list_json(mut out, rep.views_added.view_of())
+    out.push_str(",\"views_removed\":")
+    push_str_list_json(mut out, rep.views_removed.view_of())
+    out.push_str(",\"views_changed\":[")
+    for i in 0..rep.views_changed.len() {
+        if i > 0 { out.push_byte(',') }
+        let vc = rep.views_changed[i]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, vc.name)
+        out.push_str(",\"from_sql\":")
+        push_json_str(mut out, vc.from_sql)
+        out.push_str(",\"to_sql\":")
+        push_json_str(mut out, vc.to_sql)
+        out.push_byte('}')
+    }
+    out.push_str("],\"row_count_deltas\":[")
+    for i in 0..rep.row_count_deltas.len() {
+        if i > 0 { out.push_byte(',') }
+        let rd = rep.row_count_deltas[i]
+        out.push_str("{\"table\":")
+        push_json_str(mut out, rd.table)
+        out.push_str(",\"rows_a\":")
+        match rd.rows_a {
+            .Some(n) => out.push_u64(n),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"rows_b\":")
+        match rd.rows_b {
+            .Some(n) => out.push_u64(n),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"delta\":")
+        out.push_i64(rd.delta)
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out
+}
+
+priv fn push_col_attr_changes(mut out: std.bytes.Bytes, cc: ColumnChange) {
+    let first = true
+    if cc.from_cid != cc.to_cid {
+        out.push_str("cid ${cc.from_cid} -> ${cc.to_cid}")
+        first = false
+    }
+    if cc.from_type != cc.to_type {
+        if !first { out.push_str(", ") }
+        out.push_str("type '${cc.from_type}' -> '${cc.to_type}'")
+        first = false
+    }
+    if cc.from_not_null != cc.to_not_null {
+        if !first { out.push_str(", ") }
+        out.push_str(if cc.to_not_null { "NOT NULL added" } else { "NOT NULL removed" })
+        first = false
+    }
+    if cc.from_default != cc.to_default {
+        if !first { out.push_str(", ") }
+        let fd = cc.from_default ?? "NULL"
+        let td = cc.to_default ?? "NULL"
+        out.push_str("default $fd -> $td")
+        first = false
+    }
+    if cc.from_pk != cc.to_pk {
+        if !first { out.push_str(", ") }
+        out.push_str("pk ${cc.from_pk} -> ${cc.to_pk}")
+        first = false
+    }
+    if cc.from_hidden != cc.to_hidden {
+        if !first { out.push_str(", ") }
+        out.push_str("hidden ${cc.from_hidden} -> ${cc.to_hidden}")
+    }
+}
+
+priv fn push_row_delta_text(mut out: std.bytes.Bytes, rd: RowCountDelta) {
+    out.push_str(" (rows: ")
+    match rd.rows_a {
+        .Some(n) => out.push_u64(n),
+        .None => out.push_str("-"),
+    }
+    out.push_str(" -> ")
+    match rd.rows_b {
+        .Some(n) => out.push_u64(n),
+        .None => out.push_str("-"),
+    }
+    out.push_str(", delta=")
+    if rd.delta > 0 { out.push_byte('+') }
+    out.push_i64(rd.delta)
+    out.push_byte(')')
+}
+
+priv fn find_row_delta(deltas: [RowCountDelta], table: str) -> Option<u64> {
+    for i in 0..deltas.len {
+        if deltas[i].table == table { return .Some(i) }
+    }
+    .None
+}
+
+/// Formats `DiffReport` as concise human-readable text (tables, columns with changed attributes,
+/// table definitions, indexes, views, and row-count deltas).
+pub fn format_diff_text(rep: DiffReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    if rep.identical {
+        out.push_str("identical: ${rep.path_a} == ${rep.path_b}\n")
+        return out
+    }
+    out.push_str("diff: ${rep.path_a} -> ${rep.path_b}\n")
+    let deltas = rep.row_count_deltas.view_of()
+    for t in rep.tables_added {
+        out.push_str("  + table ${t}")
+        if find_row_delta(deltas, t) is .Some(di) { push_row_delta_text(mut out, deltas[di]) }
+        out.push_byte('\n')
+    }
+    for t in rep.tables_removed {
+        out.push_str("  - table ${t}")
+        if find_row_delta(deltas, t) is .Some(di) { push_row_delta_text(mut out, deltas[di]) }
+        out.push_byte('\n')
+    }
+    for td in rep.table_diffs {
+        out.push_str("  ~ table ${td.name}")
+        if td.row_delta != 0 && find_row_delta(deltas, td.name) is .Some(di) {
+            push_row_delta_text(mut out, deltas[di])
+        }
+        out.push_byte('\n')
+        if td.sql_changed {
+            out.push_str("    ~ definition: ${td.from_sql}\n")
+            out.push_str("               -> ${td.to_sql}\n")
+        }
+        for c in td.columns_added {
+            out.push_str("    + col ${c.name}")
+            if !c.col_type.is_empty() { out.push_str(" ${c.col_type}") }
+            out.push_byte('\n')
+        }
+        for c in td.columns_removed {
+            out.push_str("    - col ${c.name}\n")
+        }
+        for cc in td.columns_changed {
+            out.push_str("    ~ col ${cc.name} (")
+            push_col_attr_changes(mut out, cc)
+            out.push_str(")\n")
+        }
+    }
+    for idx in rep.indexes_added {
+        out.push_str("  + index ${idx.name} on ${idx.tbl_name}: ${idx.sql}\n")
+    }
+    for idx in rep.indexes_removed {
+        out.push_str("  - index ${idx.name} on ${idx.tbl_name}: ${idx.sql}\n")
+    }
+    for ch in rep.indexes_changed {
+        out.push_str("  ~ index ${ch.name} on ${ch.tbl_name}: ${ch.from_sql} -> ${ch.to_sql}\n")
+    }
+    for v in rep.views_added {
+        out.push_str("  + view ${v}\n")
+    }
+    for v in rep.views_removed {
+        out.push_str("  - view ${v}\n")
+    }
+    for vc in rep.views_changed {
+        out.push_str("  ~ view ${vc.name}\n")
+    }
+    out
+}

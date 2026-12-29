@@ -1,0 +1,10 @@
+/// bfile: narrow Fs adapter for read-only mmap, zero-size pseudo-file probing, and bounded fd reads.
+Package {
+    name: "bfile"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "bcore", source: .Path { path: "../bcore" }, caps: [] }
+    ]
+}

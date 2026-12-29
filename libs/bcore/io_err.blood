@@ -1,0 +1,45 @@
+/// Shared pure I/O error formatting helpers for `busyblood`.
+namespace bcore
+
+/// Formats a `std.sys.IoKind` without path reflection or pulling the full 134-entry POSIX errno table.
+pub fn format_io_kind(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory",
+        .Denied => "Permission denied",
+        .NotPermitted => "Operation not permitted",
+        .Exists => "File exists",
+        .NotDir => "Not a directory",
+        .IsDir => "Is a directory",
+        .NotEmpty => "Directory not empty",
+        .Invalid => "Invalid argument",
+        .TimedOut => "Operation timed out",
+        .BrokenPipe => "Broken pipe",
+        .UnexpectedEof => "Unexpected end of file",
+        .WouldBlock => "Resource temporarily unavailable",
+        .Other { code } => "I/O error (errno $code)",
+    }
+}
+
+/// Formats a `std.sys.IoError` as `<path>: <reason>` (or `<reason>` when `path` is empty).
+pub fn format_io_error(e: std.sys.IoError) -> str {
+    let reason = format_io_kind(e.kind)
+    if e.path.is_empty() {
+        reason
+    } else {
+        "${e.path}: $reason"
+    }
+}
+
+/// Attaches `fallback` path to `e` when `e.path` is empty.
+pub fn with_fallback_path(e: std.sys.IoError, fallback: str) -> std.sys.IoError {
+    if e.path.is_empty() {
+        std.sys.IoError { kind: e.kind, path: fallback.clone() }
+    } else {
+        e
+    }
+}
+
+/// Formats `e` with `fallback` when `e.path` is empty.
+pub fn format_io_error_with_path(e: std.sys.IoError, fallback: str) -> str {
+    format_io_error(with_fallback_path(e, fallback))
+}

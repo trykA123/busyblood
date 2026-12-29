@@ -1,0 +1,96 @@
+/// Narrow `std.sys.Fs` adapter for read-only file mapping and bounded descriptor reads.
+namespace bfile
+
+/// Reads an already-opened descriptor `fd` up to `max_bytes`, failing with `bcore.StreamLimitError`
+/// if more than `max_bytes` are produced.
+pub fn read_fd_bounded(
+    fd: std.os.Fd,
+    path: str,
+    max_bytes: u64,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { bcore.StreamLimitError, std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(65_536)
+    let first = std.sys.Fs.read_some(fd, mut chunk) catch { e => fail bcore.with_fallback_path(e, path) }
+    if first == 0 {
+        return std.bytes.Bytes.new()
+    }
+    if first > max_bytes {
+        fail bcore.StreamLimitError { max_bytes }
+    }
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    out.push_bytes(chunk.view_of())
+    loop {
+        chunk.clear()
+        let got = std.sys.Fs.read_some(fd, mut chunk) catch { e => fail bcore.with_fallback_path(e, path) }
+        if got == 0 {
+            break
+        }
+        if got > max_bytes - out.len() {
+            fail bcore.StreamLimitError { max_bytes }
+        }
+        out.push_bytes(chunk.view_of())
+    }
+    out
+}
+
+/// Maps an already-opened regular non-empty file via `Fs.mmap_ro_fd`, or probes zero-size
+/// regular files (such as Linux `/proc/*` pseudo-files) and non-regular readable streams via
+/// `read_fd_bounded` up to `max_stream_bytes`. Rejects directories (`IsDir`).
+pub fn map_opened_fd_bounded(
+    fd: std.os.Fd,
+    st: std.sys.Stat,
+    path: str,
+    max_stream_bytes: u64,
+) -> std.ReadMap needs { std.sys.Fs } fails { bcore.StreamLimitError, std.sys.IoError } {
+    if st.kind == .Dir {
+        fail std.sys.IoError { kind: .IsDir, path: path.clone() }
+    }
+    if st.kind == .File && st.len > 0 {
+        return std.sys.Fs.mmap_ro_fd(fd) catch { e => fail bcore.with_fallback_path(e, path) }
+    }
+    let raw = read_fd_bounded(fd, path, max_stream_bytes)?
+    if raw.is_empty() {
+        return std.ReadMap.empty()
+    }
+    std.ReadMap.from_bytes(move raw)
+}
+
+/// Opens `path` read-only via `map_opened_fd_bounded`, returning `bcore.StreamLimitError` if a
+/// zero-size pseudo-file or non-regular stream exceeds `max_stream_bytes`.
+pub fn open_ro_map_bounded(
+    path: str,
+    max_stream_bytes: u64,
+) -> std.ReadMap needs { std.sys.Fs } fails { bcore.StreamLimitError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail bcore.with_fallback_path(e, path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail bcore.with_fallback_path(e, path) }
+    map_opened_fd_bounded(fd, st, path, max_stream_bytes)?
+}
+
+/// Opens a regular file read-only via `std.sys.Fs.mmap_ro_fd`, probing 0-byte regular files
+/// (such as `/proc/version`) via `read_fd_bounded`. Rejects directories (`IsDir`) and
+/// non-regular files (`Invalid`).
+pub fn open_ro_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail bcore.with_fallback_path(e, path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail bcore.with_fallback_path(e, path) }
+    if st.kind == .Dir {
+        fail std.sys.IoError { kind: .IsDir, path: path.clone() }
+    }
+    if st.kind != .File {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    map_opened_fd_bounded(fd, st, path, bcore.DEFAULT_PSEUDO_FILE_CAP) catch {
+        bcore.StreamLimitError { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+        std.sys.IoError { kind, path: ep } => fail bcore.with_fallback_path(std.sys.IoError { kind, path: ep }, path),
+    }
+}
+
+/// Opens `path` via `Fs.mmap_ro_fd` when it is a non-empty regular file, or reads up to
+/// `max_stream_bytes` from zero-size pseudo-files and non-regular readable streams (such as
+/// FIFOs or `/dev/stdin`). Rejects directories (`IsDir`).
+pub fn open_ro_map_or_stream(path: str, max_stream_bytes: u64) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_ro_map_bounded(path, max_stream_bytes) catch {
+        bcore.StreamLimitError { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+        std.sys.IoError { kind, path: ep } => fail bcore.with_fallback_path(std.sys.IoError { kind, path: ep }, path),
+    }
+}

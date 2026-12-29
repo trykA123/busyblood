@@ -1,0 +1,533 @@
+/// Unit and CLI integration tests for bimg.
+namespace bimg
+
+/// Builds a synthetic RGBA `image.Image` with distinct RGB gradients and optional alpha.
+priv fn make_synthetic_rgba(w: u32, h: u32, with_alpha: bool) -> image.Image {
+    let total = w.to_u64() * h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity(total)
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x * 255) / (if w > 1 { w - 1 } else { 1 })).to_u8()
+            let g = ((y * 255) / (if h > 1 { h - 1 } else { 1 })).to_u8()
+            let b = (((x + y) * 127) / (if w + h > 2 { w + h - 2 } else { 1 })).to_u8()
+            let a: u8 = if with_alpha && (x + y) % 2 == 0 { 128 } else { 255 }
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(a)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+/// Builds a 4-color synthetic RGBA `image.Image` suitable for exact GIF89a encoding.
+priv fn make_palette_rgba(w: u32, h: u32) -> image.Image {
+    let total = w.to_u64() * h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity(total)
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (x + y) % 4
+            if idx == 0 {
+                pixels.push(255); pixels.push(0); pixels.push(0); pixels.push(255)
+            } else if idx == 1 {
+                pixels.push(0); pixels.push(255); pixels.push(0); pixels.push(255)
+            } else if idx == 2 {
+                pixels.push(0); pixels.push(0); pixels.push(255); pixels.push(255)
+            } else {
+                pixels.push(0); pixels.push(0); pixels.push(0); pixels.push(0)
+            }
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+test "encodes synthetic RGBA image to PNG, JPEG, WebP, QOI, BMP, PPM, GIF and probes headers" {
+    let img = make_synthetic_rgba(32, 24, true)
+    let caps = image.Caps.default()
+
+    let png_bytes = encode_image(img, .Png, EncodeOptions {})?
+    let png_h = image.inspect(png_bytes, caps)?
+    assert png_h.format == .Png && png_h.w == 32 && png_h.h == 24 && png_h.has_alpha
+
+    let jpg444 = encode_image(img, .Jpeg, EncodeOptions { quality: 90, subsampling: .S444, bg: 0x00ff_ffff })?
+    let jpg444_h = image.inspect(jpg444, caps)?
+    assert jpg444_h.format == .Jpeg && jpg444_h.w == 32 && jpg444_h.h == 24 && !jpg444_h.has_alpha
+
+    let jpg420 = encode_image(img, .Jpeg, EncodeOptions { quality: 80, subsampling: .S420, bg: 0x0010_2030 })?
+    let jpg420_h = image.inspect(jpg420, caps)?
+    assert jpg420_h.format == .Jpeg && jpg420_h.w == 32 && jpg420_h.h == 24
+
+    let webp_bytes = encode_image(img, .Webp, EncodeOptions {})?
+    let webp_h = image.inspect(webp_bytes, caps)?
+    assert webp_h.format == .Webp && webp_h.w == 32 && webp_h.h == 24 && webp_h.has_alpha
+
+    let qoi_bytes = encode_image(img, .Qoi, EncodeOptions {})?
+    let qoi_h = image.inspect(qoi_bytes, caps)?
+    assert qoi_h.format == .Qoi && qoi_h.w == 32 && qoi_h.h == 24 && qoi_h.has_alpha
+
+    let bmp_bytes = encode_image(img, .Bmp, EncodeOptions {})?
+    let bmp_h = image.inspect(bmp_bytes, caps)?
+    assert bmp_h.format == .Bmp && bmp_h.w == 32 && bmp_h.h == 24 && bmp_h.has_alpha
+
+    let ppm_bytes = encode_image(img, .Ppm, EncodeOptions { bg: 0x0000_ff00 })?
+    let ppm_h = image.inspect(ppm_bytes, caps)?
+    assert ppm_h.format == .Ppm && ppm_h.w == 32 && ppm_h.h == 24 && !ppm_h.has_alpha
+
+    let pal = make_palette_rgba(16, 12)
+    let gif_bytes = encode_image(pal, .Gif, EncodeOptions {})?
+    let gif_h = image.inspect(gif_bytes, caps)?
+    assert gif_h.format == .Gif && gif_h.w == 16 && gif_h.h == 12 && gif_h.has_alpha
+}
+
+test "flattens semi-transparent pixels onto requested --bg color for PPM and JPEG" {
+    // 2x1 image: pixel 0 is transparent black (alpha=0), pixel 1 is opaque red.
+    let pixels: Vec<u8> = [0u8, 0, 0, 0, 255, 0, 0, 255]
+    let img = image.Image { w: 2, h: 1, pixels: move pixels }
+    let ppm_bytes = encode_image(img, .Ppm, EncodeOptions { bg: 0x0011_2233 })?
+    let decoded = image.decode(ppm_bytes, image.Caps.default())?
+    assert decoded.w == 2 && decoded.h == 1
+    assert decoded.pixels[0] == 0x11 && decoded.pixels[1] == 0x22 && decoded.pixels[2] == 0x33 && decoded.pixels[3] == 255
+    assert decoded.pixels[4] == 255 && decoded.pixels[5] == 0 && decoded.pixels[6] == 0 && decoded.pixels[7] == 255
+}
+
+test "calculates aspect-preserving target dimensions accurately" {
+    assert target_dimensions(1920, 1080, .Some(640), .None)? == (640, 360)
+    assert target_dimensions(1920, 1080, .None, .Some(540))? == (960, 540)
+    assert target_dimensions(100, 50, .Some(33), .Some(77))? == (33, 77)
+    // Minimum clamp to 1 px on extreme aspect ratio.
+    assert target_dimensions(1000, 1, .Some(10), .None)? == (10, 1)
+    assert target_dimensions(1, 1000, .None, .Some(10))? == (1, 10)
+    // Error cases.
+    assert (try target_dimensions(100, 100, .None, .None)) is .Err(.Unsupported)
+    assert (try target_dimensions(100, 100, .Some(0), .None)) is .Err(.Malformed)
+    assert (try target_dimensions(0, 100, .Some(50), .None)) is .Err(.Malformed)
+}
+
+test "parses format extensions, hex colors, and resampling filters" {
+    assert format_from_path("photo.JPG") == .Some(.Jpeg)
+    assert format_from_path("/tmp/sub/img.webp") == .Some(.Webp)
+    assert format_from_path("a.qoi") == .Some(.Qoi)
+    assert format_from_path("a.ppm") == .Some(.Ppm)
+    assert format_from_path("a.bmp") == .Some(.Bmp)
+    assert format_from_path("a.gif") == .Some(.Gif)
+    assert format_from_path("a.png") == .Some(.Png)
+    assert format_from_path("a.tga") == .Some(.Tga)
+    assert format_from_path("a.tif") == .Some(.Tiff)
+    assert format_from_path("file.tiff") == .Some(.Tiff)
+    assert format_from_path("noext") is .None
+    assert format_from_path("file.xyz") is .None
+
+    assert parse_hex_rgb("ff8010") == .Some(0x00ff_8010)
+    assert parse_hex_rgb("#00FFaa") == .Some(0x0000_ffaa)
+    assert parse_hex_rgb("0x123456") == .Some(0x0012_3456)
+    assert parse_hex_rgb("fff") is .None
+    assert parse_hex_rgb("zzzzzz") is .None
+    assert format_hex_rgb(0x000a_bc05) == "0abc05"
+
+    assert filter_from_str("Lanczos") == .Some(.Lanczos)
+    assert filter_from_str("bilinear") == .Some(.Bilinear)
+    assert filter_from_str("NEAREST") == .Some(.Nearest)
+    assert filter_from_str("unknown") is .None
+}
+
+test "resizes and round-trip verifies dimensions across filters" {
+    let src = make_synthetic_rgba(64, 48, true)
+    let filters: Vec<image.Filter> = [.Lanczos, .Bilinear, .Nearest]
+    for i in 0..filters.len() {
+        let (tw, th) = target_dimensions(src.w, src.h, .Some(32), .None)?
+        assert tw == 32 && th == 24
+        let resized = image.resample(src, tw, th, filters[i])?
+        let encoded = encode_image(resized, .Webp, EncodeOptions {})?
+        let hdr = image.inspect(encoded, image.Caps.default())?
+        assert hdr.format == .Webp && hdr.w == 32 && hdr.h == 24
+        let decoded = image.decode(encoded, image.Caps.default())?
+        assert decoded.w == 32 && decoded.h == 24
+    }
+}
+
+test "CLI info, resize, and convert work end-to-end with MemFs and Stdio.Capture" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let src = make_synthetic_rgba(40, 20, true)
+        let src_png = encode_image(src, .Png, EncodeOptions {})?
+        std.sys.Fs.write("/sample.png", src_png)?
+
+        // 1. info --json (single file)
+        let rc1 = run_cli(["info", "/sample.png", "--json"])
+        assert rc1 == 0
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        let doc1 = std.json.Cursor.new(out1)
+        assert doc1.field("ok")?.as_bool()?
+        assert doc1.field("format")?.as_str()? == "png"
+        assert doc1.field("width")?.as_u64()? == 40
+        assert doc1.field("height")?.as_u64()? == 20
+        assert doc1.field("has_alpha")?.as_bool()?
+        assert doc1.field("file_bytes")?.as_u64()? == src_png.len()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. resize aspect-preserving (-w 20 -> 20x10) to WebP with --json
+        let rc2 = run_cli(["resize", "/sample.png", "-o", "/thumb.webp", "-w", "20", "--filter", "bilinear", "--json"])
+        assert rc2 == 0
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        let doc2 = std.json.Cursor.new(out2)
+        assert doc2.field("ok")?.as_bool()?
+        assert doc2.field("dst_format")?.as_str()? == "webp"
+        assert doc2.field("dst_width")?.as_u64()? == 20
+        assert doc2.field("dst_height")?.as_u64()? == 10
+        assert doc2.field("filter")?.as_str()? == "bilinear"
+        let webp_probe = image.inspect(std.sys.Fs.read("/thumb.webp")?, image.Caps.default())?
+        assert webp_probe.format == .Webp && webp_probe.w == 20 && webp_probe.h == 10
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 3. convert PNG to JPEG 420 with --bg and --quality
+        let rc3 = run_cli(["convert", "/sample.png", "-o", "/out.jpg", "--quality", "82", "--subsampling", "420", "--bg", "112233", "--json"])
+        assert rc3 == 0
+        let out3 = std.sys.Stdio.Capture.stdout_text()?
+        let doc3 = std.json.Cursor.new(out3)
+        assert doc3.field("ok")?.as_bool()?
+        assert doc3.field("dst_format")?.as_str()? == "jpeg"
+        assert doc3.field("quality")?.as_u64()? == 82
+        assert doc3.field("subsampling")?.as_str()? == "420"
+        assert doc3.field("bg")?.as_str()? == "112233"
+        let jpg_probe = image.inspect(std.sys.Fs.read("/out.jpg")?, image.Caps.default())?
+        assert jpg_probe.format == .Jpeg && jpg_probe.w == 40 && jpg_probe.h == 20
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 4. multi-file info --json
+        let rc4 = run_cli(["info", "/sample.png", "/thumb.webp", "/out.jpg", "--json"])
+        assert rc4 == 0
+        let out4 = std.sys.Stdio.Capture.stdout_text()?
+        let doc4 = std.json.Cursor.new(out4)
+        assert doc4.field("ok")?.as_bool()?
+        assert doc4.field("total")?.as_u64()? == 3
+        assert doc4.field("failed")?.as_u64()? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 5. resize missing -w/-h exits non-zero
+        let rc5 = run_cli(["resize", "/sample.png", "-o", "/bad.png", "--json"])
+        assert rc5 != 0
+        let out5 = std.sys.Stdio.Capture.stdout_text()?
+        let doc5 = std.json.Cursor.new(out5)
+        assert !doc5.field("ok")?.as_bool()?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 6. --help exits 0
+        let rc6 = run_cli(["--help"])
+        assert rc6 == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("convert")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 7. resize with -h only (height-preserving aspect ratio: 40x20 -> 16x8)
+        let rc7 = run_cli(["resize", "/sample.png", "-o", "/h8.qoi", "-h", "8", "--filter=nearest", "--json"])
+        assert rc7 == 0
+        let doc7 = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert doc7.field("ok")?.as_bool()?
+        assert doc7.field("dst_format")?.as_str()? == "qoi"
+        assert doc7.field("dst_width")?.as_u64()? == 16
+        assert doc7.field("dst_height")?.as_u64()? == 8
+        let qoi_probe = image.inspect(std.sys.Fs.read("/h8.qoi")?, image.Caps.default())?
+        assert qoi_probe.format == .Qoi && qoi_probe.w == 16 && qoi_probe.h == 8
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 8. convert to BMP and PPM and GIF via CLI
+        assert run_cli(["convert", "/sample.png", "-o", "/out.bmp"]) == 0
+        assert image.inspect(std.sys.Fs.read("/out.bmp")?, image.Caps.default())?.format == .Bmp
+        assert run_cli(["convert", "/sample.png", "-o", "/out.ppm", "--bg", "#224466"]) == 0
+        assert image.inspect(std.sys.Fs.read("/out.ppm")?, image.Caps.default())?.format == .Ppm
+        let pal_png = encode_image(make_palette_rgba(12, 8), .Png, EncodeOptions {})?
+        std.sys.Fs.write("/pal.png", pal_png)?
+        assert run_cli(["convert", "/pal.png", "-o", "/out.gif"]) == 0
+        let gif_probe = image.inspect(std.sys.Fs.read("/out.gif")?, image.Caps.default())?
+        assert gif_probe.format == .Gif && gif_probe.w == 12 && gif_probe.h == 8
+    }
+}
+
+test "handles corrupt/truncated images, 0-byte file, PixelLimit bomb, batch partial-failure, -- and broken pipe" {
+    // 1. 0-byte and corrupt/truncated buffers via probe_bytes
+    let caps = image.Caps.default()
+    let empty_bytes: Vec<u8> = []
+    let e0 = probe_bytes("/empty.png", empty_bytes, caps)
+    assert !e0.ok && e0.file_bytes == 0
+
+    let trunc_png: Vec<u8> = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]
+    let e1 = probe_bytes("/trunc.png", trunc_png, caps)
+    assert !e1.ok
+
+    // 2. PixelLimit bomb: minimal PNG signature + IHDR claiming 50000x50000 (2.5B pixels > default limit)
+    let bomb = std.bytes.Bytes.new()
+    bomb.push_bytes([0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    bomb.push_u32_be(13)
+    bomb.push_bytes("IHDR")
+    bomb.push_u32_be(50_000)
+    bomb.push_u32_be(50_000)
+    bomb.push_byte(8)
+    bomb.push_byte(6)
+    bomb.push_byte(0)
+    bomb.push_byte(0)
+    bomb.push_byte(0)
+    bomb.push_u32_be(0) // dummy CRC; inspect checks IHDR dims before full decode
+    let bomb_entry = probe_bytes("/bomb.png", bomb.view_of(), caps)
+    assert !bomb_entry.ok
+    assert (bomb_entry.error ?? "").contains("limit") || (bomb_entry.error ?? "").contains("malformed")
+
+    // 3. Batch partial-failure, 0-byte file, and -- end-of-flags via CLI
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let valid_png = encode_image(make_synthetic_rgba(8, 6, false), .Png, EncodeOptions {})?
+        std.sys.Fs.write("/ok.png", valid_png)?
+        std.sys.Fs.write("/empty.png", empty_bytes)?
+        std.sys.Fs.write("/trunc.png", trunc_png)?
+        std.sys.Fs.write("-dash.png", valid_png)?
+
+        let rc = run_cli(["info", "/ok.png", "/empty.png", "/trunc.png", "/missing.png", "--json"])
+        assert rc == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let doc = std.json.Cursor.new(out)
+        assert !doc.field("ok")?.as_bool()?
+        assert doc.field("total")?.as_u64()? == 4
+        assert doc.field("failed")?.as_u64()? == 3
+        assert doc.field("files")?.index(0)?.field("ok")?.as_bool()?
+        assert !doc.field("files")?.index(1)?.field("ok")?.as_bool()?
+        assert !doc.field("files")?.index(2)?.field("ok")?.as_bool()?
+        assert !doc.field("files")?.index(3)?.field("ok")?.as_bool()?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // -- end-of-flags allows dash-prefixed filename in info/convert/resize
+        let rc_dash = run_cli(["info", "--json", "--", "-dash.png"])
+        assert rc_dash == 0
+        let dash_doc = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert dash_doc.field("ok")?.as_bool()?
+        assert dash_doc.field("file")?.as_str()? == "-dash.png"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["convert", "-o", "/dash_out.qoi", "--", "-dash.png"]) == 0
+        assert run_cli(["resize", "-o", "/dash_rz.qoi", "-w", "4", "--", "-dash.png"]) == 0
+    }
+
+    // 4. Broken pipe exits 0 cleanly
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+        let valid_png = encode_image(make_synthetic_rgba(4, 4, false), .Png, EncodeOptions {})?
+        std.sys.Fs.write("/ok.png", valid_png)?
+        assert run_cli(["info", "/ok.png", "--json"]) == 0
+    }
+
+    // 5. Uniform -- termination, --json=false, invalid bool rejection, and preserved resize -h <height>
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let valid_png = encode_image(make_synthetic_rgba(8, 4, false), .Png, EncodeOptions {})?
+        std.sys.Fs.write("/src.png", valid_png)?
+        assert run_cli(["info", "--json=false", "/src.png"]) == 0
+        assert !std.sys.Stdio.Capture.stdout_text()?.starts_with("{")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["info", "--json=xyz", "/src.png"]) == 2
+        assert run_cli(["info", "--", "--help"]) == 1
+        assert run_cli(["resize", "/src.png", "-o", "/h2.png", "-h", "2", "--json=false"]) == 0
+        assert !std.sys.Stdio.Capture.stdout_text()?.starts_with("{")
+    }
+}
+
+test "SVG 1.1 info, convert, resize, fail-closed unsupported elements, --allow-partial-svg, and adversarial XML" {
+    let pure_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"80\" viewBox=\"0 0 120 80\"><defs><linearGradient id=\"g\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#ff6600\"/><stop offset=\"100%\" stop-color=\"#0055ff\"/></linearGradient></defs><rect x=\"4\" y=\"4\" width=\"112\" height=\"72\" rx=\"8\" fill=\"url(#g)\" stroke=\"#111\" stroke-width=\"2\"/><circle cx=\"60\" cy=\"40\" r=\"20\" fill=\"#ffffff\" fill-opacity=\"0.8\"/></svg>"
+    let viewbox_only_svg = "<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\"><rect width=\"200\" height=\"100\" fill=\"#22aa44\"/></svg>"
+    let unsupported_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:svg=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\" viewBox=\"0 0 200 100\"><style>.a { fill: red; }</style><defs><filter id=\"f\"/><marker id=\"m\"/></defs><rect x=\"0\" y=\"0\" width=\"200\" height=\"100\" fill=\"#eee\"/><svg:text x=\"10\" y=\"50\"><tspan>Hello</tspan></svg:text><image href=\"x.png\" width=\"10\" height=\"10\"/><foreignObject width=\"10\" height=\"10\"></foreignObject></svg>"
+    let malformed_svg = "<svg width=\"100\" height=\"100\"><rect x=\"0\""
+    let unclosed_svg = "<svg width=\"100\" height=\"100\"><rect x=\"0\" width=\"10\" height=\"10\"/>"
+    let mismatched_svg = "<svg width=\"100\" height=\"100\"><g></rect></svg>"
+    let not_svg_xml = "<?xml version=\"1.0\"?><root><item>hi</item></root>"
+    let huge_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"50000\" height=\"50000\"><rect width=\"10\" height=\"10\"/></svg>"
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/pure.svg", pure_svg)?
+        std.sys.write_text("/vb.svg", viewbox_only_svg)?
+        std.sys.write_text("/unsup.svg", unsupported_svg)?
+        std.sys.write_text("/malformed.svg", malformed_svg)?
+        std.sys.write_text("/unclosed.svg", unclosed_svg)?
+        std.sys.write_text("/mismatched.svg", mismatched_svg)?
+        std.sys.write_text("/notsvg.xml", not_svg_xml)?
+        std.sys.write_text("/huge.svg", huge_svg)?
+
+        // 1. info on pure SVG reports format=SVG, intrinsic width/height, and empty unsupported_elements
+        assert run_cli(["info", "/pure.svg", "--json"]) == 0
+        let d_pure = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert d_pure.field("ok")?.as_bool()?
+        assert d_pure.field("format")?.as_str()? == "SVG"
+        assert d_pure.field("mime")?.as_str()? == "image/svg+xml"
+        assert d_pure.field("width")?.as_u64()? == 120
+        assert d_pure.field("height")?.as_u64()? == 80
+        assert (try d_pure.field("unsupported_elements")?.index(0)).is_err()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. info on viewBox-only SVG resolves intrinsic viewport from viewBox
+        assert run_cli(["info", "/vb.svg", "--json"]) == 0
+        let d_vb = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert d_vb.field("ok")?.as_bool()?
+        assert d_vb.field("format")?.as_str()? == "SVG"
+        assert d_vb.field("width")?.as_u64()? == 200
+        assert d_vb.field("height")?.as_u64()? == 100
+        assert (try d_vb.field("unsupported_elements")?.index(0)).is_err()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 3. info on SVG with unsupported visual elements (including svg:text) lists all 7 tags
+        assert run_cli(["info", "/unsup.svg", "--json"]) == 0
+        let d_unsup = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert d_unsup.field("ok")?.as_bool()?
+        assert d_unsup.field("format")?.as_str()? == "SVG"
+        let uarr = d_unsup.field("unsupported_elements")?
+        assert uarr.index(0)?.as_str()? == "style"
+        assert uarr.index(1)?.as_str()? == "filter"
+        assert uarr.index(2)?.as_str()? == "marker"
+        assert uarr.index(3)?.as_str()? == "text"
+        assert uarr.index(4)?.as_str()? == "tspan"
+        assert uarr.index(5)?.as_str()? == "image"
+        assert uarr.index(6)?.as_str()? == "foreignObject"
+        assert (try uarr.index(7)).is_err()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 4. convert pure SVG to PNG, QOI, BMP, PPM, TGA, TIFF (and with -w / -h)
+        assert run_cli(["convert", "/pure.svg", "-o", "/out.png", "--json"]) == 0
+        let d_png = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert d_png.field("ok")?.as_bool()?
+        assert d_png.field("src_format")?.as_str()? == "SVG"
+        assert d_png.field("dst_format")?.as_str()? == "png"
+        assert d_png.field("src_width")?.as_u64()? == 120
+        assert d_png.field("src_height")?.as_u64()? == 80
+        assert d_png.field("dst_width")?.as_u64()? == 120
+        assert d_png.field("dst_height")?.as_u64()? == 80
+        let png_h = image.inspect(std.sys.Fs.read("/out.png")?, image.Caps.default())?
+        assert png_h.format == .Png && png_h.w == 120 && png_h.h == 80
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["convert", "/pure.svg", "-o", "/out.qoi", "-w", "60", "--json"]) == 0
+        let qoi_h = image.inspect(std.sys.Fs.read("/out.qoi")?, image.Caps.default())?
+        assert qoi_h.format == .Qoi && qoi_h.w == 60 && qoi_h.h == 40
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["convert", "/pure.svg", "-o", "/out.bmp", "-h", "40", "--json"]) == 0
+        let bmp_h = image.inspect(std.sys.Fs.read("/out.bmp")?, image.Caps.default())?
+        assert bmp_h.format == .Bmp && bmp_h.w == 60 && bmp_h.h == 40
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["convert", "/pure.svg", "-o", "/out.ppm"]) == 0
+        assert image.inspect(std.sys.Fs.read("/out.ppm")?, image.Caps.default())?.format == .Ppm
+        assert run_cli(["convert", "/pure.svg", "-o", "/out.tga"]) == 0
+        assert image.inspect(std.sys.Fs.read("/out.tga")?, image.Caps.default())?.format == .Tga
+        assert run_cli(["convert", "/pure.svg", "-o", "/out.tiff"]) == 0
+        assert image.inspect(std.sys.Fs.read("/out.tiff")?, image.Caps.default())?.format == .Tiff
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 5. resize SVG with -h <height> preserves aspect ratio and renders crisp vector at target size
+        assert run_cli(["resize", "/pure.svg", "-o", "/rz.png", "-h", "160", "--json"]) == 0
+        let d_rz = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert d_rz.field("ok")?.as_bool()?
+        assert d_rz.field("src_format")?.as_str()? == "SVG"
+        assert d_rz.field("src_width")?.as_u64()? == 120
+        assert d_rz.field("src_height")?.as_u64()? == 80
+        assert d_rz.field("dst_width")?.as_u64()? == 240
+        assert d_rz.field("dst_height")?.as_u64()? == 160
+        let rz_h = image.inspect(std.sys.Fs.read("/rz.png")?, image.Caps.default())?
+        assert rz_h.format == .Png && rz_h.w == 240 && rz_h.h == 160
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 6. FAIL-CLOSED GUARD: unsupported elements refuse with exit 1 and structured error
+        assert run_cli(["convert", "/unsup.svg", "-o", "/blocked.png", "--json"]) == 1
+        let d_blk = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !d_blk.field("ok")?.as_bool()?
+        assert d_blk.field("error")?.as_str()?.contains("<text>")
+        assert d_blk.field("omitted_elements")?.index(6)?.as_str()? == "foreignObject"
+        assert (try d_blk.field("omitted_elements")?.index(7)).is_err()
+        assert !std.sys.Fs.exists("/blocked.png")?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --allow-partial-svg=false also refuses; invalid bool exits 2
+        assert run_cli(["resize", "/unsup.svg", "-o", "/blocked2.png", "-w", "100", "--allow-partial-svg=false", "--json"]) == 1
+        assert !std.sys.Fs.exists("/blocked2.png")?
+        assert run_cli(["convert", "/unsup.svg", "-o", "/blocked3.png", "--allow-partial-svg=maybe"]) == 2
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 7. --allow-partial-svg / --allow-partial-svg=true renders geometry and reports partial_svg + omitted_elements
+        assert run_cli(["convert", "/unsup.svg", "-o", "/partial.png", "--allow-partial-svg=true", "--json"]) == 0
+        let d_part = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert d_part.field("ok")?.as_bool()?
+        assert d_part.field("partial_svg")?.as_bool()?
+        assert d_part.field("omitted_elements")?.index(3)?.as_str()? == "text"
+        assert d_part.field("omitted_elements")?.index(6)?.as_str()? == "foreignObject"
+        assert (try d_part.field("omitted_elements")?.index(7)).is_err()
+        let part_h = image.inspect(std.sys.Fs.read("/partial.png")?, image.Caps.default())?
+        assert part_h.format == .Png && part_h.w == 200 && part_h.h == 100
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Text mode with --allow-partial-svg emits note in stdout and warning in stderr
+        assert run_cli(["resize", "/unsup.svg", "-o", "/partial_rz.png", "-w", "100", "--allow-partial-svg"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("partial SVG")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("warning:")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 8. Adversarial XML: malformed, unclosed, mismatched, non-SVG root, and canvas-limit-exceeded fail closed
+        assert run_cli(["info", "/malformed.svg", "--json"]) == 1
+        assert run_cli(["convert", "/malformed.svg", "-o", "/bad1.png"]) == 1
+        assert run_cli(["info", "/unclosed.svg", "--json"]) == 1
+        assert run_cli(["info", "/mismatched.svg", "--json"]) == 1
+        assert run_cli(["info", "/notsvg.xml", "--json"]) == 1
+        assert run_cli(["info", "/huge.svg", "--json"]) == 1
+        assert run_cli(["convert", "/huge.svg", "-o", "/bad2.png"]) == 1
+        assert run_cli(["resize", "/pure.svg", "-o", "/bad3.png", "-w", "40000"]) == 1
+
+        // 9. Extra adversarial and fidelity checks: BOM, svg:svg namespace, self-closing, multi-root, deep nesting, pixel color
+        let bom_svg = std.bytes.Bytes.new()
+        bom_svg.push_bytes([0xefu8, 0xbb, 0xbf])
+        bom_svg.push_str("  <svg:svg xmlns:svg=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><svg:rect x=\"0\" y=\"0\" width=\"20\" height=\"10\" fill=\"#112233\"/></svg:svg>")
+        std.sys.Fs.write("/bom.svg", std.bytes.Bytes.into_vec(move bom_svg))?
+        assert run_cli(["convert", "/bom.svg", "-o", "/bom.png", "--allow-partial-svg", "--json"]) == 0
+        let bom_json = std.sys.Stdio.Capture.stdout_text()?
+        assert !bom_json.contains("partial_svg")
+        let bom_px = image.decode(std.sys.Fs.read("/bom.png")?, image.Caps.default())?
+        assert bom_px.w == 20 && bom_px.h == 10
+        assert bom_px.pixels[0] == 0x11 && bom_px.pixels[1] == 0x22 && bom_px.pixels[2] == 0x33 && bom_px.pixels[3] == 255
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.write_text("/selfclose.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"12\"/>")?
+        assert run_cli(["info", "/selfclose.svg", "--json"]) == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.write_text("/multiroot.svg", "<svg width=\"10\" height=\"10\"/><svg width=\"10\" height=\"10\"/>")?
+        assert run_cli(["info", "/multiroot.svg", "--json"]) == 1
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let deep_svg = std.bytes.Bytes.new()
+        deep_svg.push_str("<svg width=\"10\" height=\"10\">")
+        for _ in 0..1030 { deep_svg.push_str("<g>") }
+        for _ in 0..1030 { deep_svg.push_str("</g>") }
+        deep_svg.push_str("</svg>")
+        std.sys.Fs.write("/deep.svg", std.bytes.Bytes.into_vec(move deep_svg))?
+        assert run_cli(["info", "/deep.svg", "--json"]) == 1
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // convert -h alone shows help (rc=0); convert with file and dangling -h fails usage (rc=2)
+        assert run_cli(["convert", "-h"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage:")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["convert", "/pure.svg", "-o", "/x.png", "-h"]) == 2
+
+        // 10. P2 #13 regression: strict SVG allowlist rejects <animate>/<set> fail-closed,
+        //     and non-whitespace text outside <svg> root is rejected as malformed!
+        let anim_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"#000\"><animate attributeName=\"x\" from=\"0\" to=\"10\" dur=\"1s\"/><set attributeName=\"fill\" to=\"#fff\"/></rect></svg>"
+        std.sys.write_text("/anim.svg", anim_svg)?
+        assert run_cli(["convert", "/anim.svg", "-o", "/anim_blocked.png", "--json"]) == 1
+        let d_anim = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert !d_anim.field("ok")?.as_bool()?
+        assert d_anim.field("omitted_elements")?.index(0)?.as_str()? == "animate"
+        assert d_anim.field("omitted_elements")?.index(1)?.as_str()? == "set"
+        assert !std.sys.Fs.exists("/anim_blocked.png")?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["convert", "/anim.svg", "-o", "/anim_partial.png", "--allow-partial-svg", "--json"]) == 0
+        let d_anim_ok = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
+        assert d_anim_ok.field("ok")?.as_bool()?
+        assert d_anim_ok.field("partial_svg")?.as_bool()?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.write_text("/trail_txt.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>JUNK")?
+        assert run_cli(["info", "/trail_txt.svg", "--json"]) == 1
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("/lead_txt.svg", "JUNK<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>")?
+        assert run_cli(["info", "/lead_txt.svg", "--json"]) == 1
+        std.sys.Stdio.Capture.clear_stdout()
+    }
+}
