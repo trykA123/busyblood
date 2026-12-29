@@ -1,0 +1,310 @@
+/// House motion primitives: standard durations, critically-damped springs, cubic-bezier tweens,
+/// reduced-motion semantics, and a zero-frames-at-rest `Runner.next` animation clock (`caps: []`).
+namespace bui_tokens
+
+/// Standard House motion durations in milliseconds (0 ms for typing, caret step, hover, context menu).
+pub const DURATION_INSTANT_MS: u64 = 0u64
+pub const DURATION_PRESS_MS: u64 = 80u64
+pub const DURATION_FINDER_MS: u64 = 160u64
+pub const DURATION_SELECT_LEAD_MS: u64 = 180u64
+pub const DURATION_INLINE_OPEN_MS: u64 = 220u64
+pub const DURATION_SELECT_TRAIL_MS: u64 = 250u64
+pub const DURATION_PANEL_MS: u64 = 320u64
+pub const DURATION_THEME_SWITCH_MS: u64 = 480u64
+pub const DURATION_RESULT_SWEEP_MS: u64 = 600u64
+pub const DURATION_HOLD_CONFIRM_MS: u64 = 900u64
+pub const DURATION_RESULT_WAVE_MS: u64 = 1500u64
+
+/// Standard button press scale factor.
+pub const PRESS_SCALE: f32 = 0.97
+
+/// Spring rest thresholds from House motion rules (`0.05 px` and `1.0 px/s`).
+pub const SPRING_SETTLE_POS_PX: f32 = 0.05
+pub const SPRING_SETTLE_VEL_PX_S: f32 = 1.0
+
+/// Maximum frame delta integrated in a single step (`100 ms`), preventing jump spikes after sleep.
+pub const MAX_STEP_DT_SEC: f32 = 0.1
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+priv const SUBSTEP_SEC: f32 = 0.004
+
+/// Physical spring parameters (`c = 2 * damping_ratio * sqrt(stiffness * mass)`, 12 bytes).
+@derive(Eq, Show, Copy)
+pub struct SpringSpec {
+    pub stiffness: f32
+    pub damping_ratio: f32
+    pub mass: f32
+}
+
+/// Interruptible 1D spring state that preserves position and velocity across target redirects (12 bytes).
+@derive(Eq, Show, Copy)
+pub struct SpringState {
+    pub pos: f32
+    pub vel: f32
+    pub target: f32
+}
+
+// blood-polyfill(0.0.26): pure zero-GPU Runner.next animation clock -> retire when pkg/ui.app exports a pure FrameClock helper
+/// Zero-frames-at-rest animation clock matching `ui.app.Runner.next` (`sh.at(...)` only while animating, 40 bytes).
+@derive(Eq, Show, Copy)
+pub struct FrameClock {
+    pub now_ns: u64
+    pub last_tick_ns: u64
+    pub frame_interval_ns: u64
+    pub active_deadline_ns: u64
+    pub has_active_spring: bool
+    pub reduced_motion: bool
+}
+
+/// Leading edge of a moving selection highlight (`k = 620`, `zeta = 1.0`, `mass = 1.0`).
+pub fn SpringSpec.leading() -> SpringSpec {
+    SpringSpec { stiffness: 620.0, damping_ratio: 1.0, mass: 1.0 }
+}
+
+/// Trailing edge of a moving selection highlight (`k = 300`, `zeta = 1.0`, `mass = 1.0`).
+pub fn SpringSpec.trailing() -> SpringSpec {
+    SpringSpec { stiffness: 300.0, damping_ratio: 1.0, mass: 1.0 }
+}
+
+/// Side, column, or bottom panel reveal (`k = 260`, `zeta = 1.0`, `mass = 1.0`).
+pub fn SpringSpec.panel() -> SpringSpec {
+    SpringSpec { stiffness: 260.0, damping_ratio: 1.0, mass: 1.0 }
+}
+
+/// Closing or exiting path (`k = 620`, `zeta = 1.0`, `mass = 1.0`).
+pub fn SpringSpec.closing() -> SpringSpec {
+    SpringSpec { stiffness: 620.0, damping_ratio: 1.0, mass: 1.0 }
+}
+
+/// Liquid shell part with gentle <= 3% overshoot (`k = 300`, `zeta = 0.8`, `mass = 1.0`).
+pub fn SpringSpec.liquid() -> SpringSpec {
+    SpringSpec { stiffness: 300.0, damping_ratio: 0.8, mass: 1.0 }
+}
+
+/// Computes damping coefficient `c = 2 * damping_ratio * sqrt(stiffness * mass)`.
+pub fn SpringSpec.damping(spec: SpringSpec) -> f32 {
+    let k = std.f32.max(spec.stiffness, 0.0)
+    let m = std.f32.max(spec.mass, 0.0001)
+    let z = std.f32.max(spec.damping_ratio, 0.0)
+    2.0 * z * std.f32.sqrt(k * m)
+}
+
+/// Creates a spring resting cleanly at `pos` with zero velocity.
+pub fn SpringState.at(pos: f32) -> SpringState {
+    SpringState { pos, vel: 0.0, target: pos }
+}
+
+/// Snaps `s` immediately to its target with zero velocity.
+pub fn SpringState.snap(mut s: SpringState) {
+    s.pos = s.target
+    s.vel = 0.0
+}
+
+/// Updates target while preserving current position and velocity (or jumps immediately under reduced motion).
+pub fn SpringState.set_target(mut s: SpringState, next_target: f32, reduced_motion: bool) {
+    s.target = next_target
+    if reduced_motion {
+        s.pos = next_target
+        s.vel = 0.0
+    }
+}
+
+/// Returns true iff `s` is within House rest thresholds (`|pos - target| <= 0.05` and `|vel| <= 1.0`).
+pub fn SpringState.is_settled(s: SpringState) -> bool {
+    (s.target - s.pos).abs() <= SPRING_SETTLE_POS_PX && s.vel.abs() <= SPRING_SETTLE_VEL_PX_S
+}
+
+/// Advances `s` by `dt_sec` using fixed 4 ms semi-implicit Euler substeps.
+/// Returns `true` while still moving and `false` once settled (zero frames at rest).
+pub fn SpringState.step(mut s: SpringState, spec: SpringSpec, dt_sec: f32, reduced_motion: bool) -> bool {
+    if reduced_motion {
+        s.snap()
+        return false
+    }
+    if dt_sec.is_nan() || dt_sec <= 0.0 {
+        return !s.is_settled()
+    }
+    let k = std.f32.max(spec.stiffness, 0.0)
+    let m = std.f32.max(spec.mass, 0.0001)
+    let c = spec.damping()
+    let left = std.f32.min(dt_sec, MAX_STEP_DT_SEC)
+    while left > 0.0 {
+        let h = std.f32.min(left, SUBSTEP_SEC)
+        let accel = (k * (s.target - s.pos) - c * s.vel) / m
+        s.vel += accel * h
+        s.pos += s.vel * h
+        left -= h
+    }
+    if s.is_settled() {
+        s.snap()
+        false
+    } else {
+        true
+    }
+}
+
+priv fn bezier_coord(p1: f32, p2: f32, u: f32) -> f32 {
+    let inv = 1.0 - u
+    3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+}
+
+priv fn bezier_slope(p1: f32, p2: f32, u: f32) -> f32 {
+    let inv = 1.0 - u
+    3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
+}
+
+/// Evaluates CSS `cubic-bezier(x1, y1, x2, y2)` at normalized time `t` in `[0.0, 1.0]`.
+pub fn cubic_bezier_eval(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    if t.is_nan() || t <= 0.0 {
+        return 0.0
+    }
+    if t >= 1.0 {
+        return 1.0
+    }
+    let cx1 = std.f32.clamp(x1, 0.0, 1.0)
+    let cx2 = std.f32.clamp(x2, 0.0, 1.0)
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let u = t
+    for _ in 0..8 {
+        let x = bezier_coord(cx1, cx2, u)
+        let err = x - t
+        if err.abs() < 0.00001 {
+            break
+        }
+        if err < 0.0 {
+            lo = u
+        } else {
+            hi = u
+        }
+        let d = bezier_slope(cx1, cx2, u)
+        if d.abs() > 0.0001 {
+            let next = u - err / d
+            if next > lo && next < hi {
+                u = next
+                continue
+            }
+        }
+        u = 0.5 * (lo + hi)
+    }
+    bezier_coord(y1, y2, u)
+}
+
+/// Standard House tween and sweep curve `cubic-bezier(0.3, 0.0, 0.2, 1.0)`.
+pub fn ease_house_tween(t: f32) -> f32 {
+    cubic_bezier_eval(0.3, 0.0, 0.2, 1.0, t)
+}
+
+/// House night/day circular theme reveal curve `cubic-bezier(0.22, 1.0, 0.36, 1.0)`.
+pub fn ease_theme_reveal(t: f32) -> f32 {
+    cubic_bezier_eval(0.22, 1.0, 0.36, 1.0, t)
+}
+
+/// Creates a resting `FrameClock` positioned at `now_ns` with frame rate capped at `fps_cap` (clamped to `[1, 240]`).
+pub fn FrameClock.new(now_ns: u64, fps_cap: u32, reduced_motion: bool) -> FrameClock {
+    let clamped_fps = if fps_cap == 0u32 {
+        60u32
+    } else if fps_cap > 240u32 {
+        240u32
+    } else {
+        fps_cap
+    }
+    FrameClock {
+        now_ns
+        last_tick_ns: now_ns
+        frame_interval_ns: NS_PER_SEC / clamped_fps.to_u64()
+        active_deadline_ns: 0u64
+        has_active_spring: false
+        reduced_motion
+    }
+}
+
+/// Advances `c.now_ns` monotonically from `ev_time_ns` BEFORE stamping new animations or toasts.
+/// Returns the elapsed step duration in seconds, clamped to `[0.0, MAX_STEP_DT_SEC]`.
+pub fn FrameClock.advance(mut c: FrameClock, ev_time_ns: u64) -> f32 {
+    if ev_time_ns <= c.now_ns {
+        return 0.0
+    }
+    let delta_ns = ev_time_ns - c.now_ns
+    c.last_tick_ns = c.now_ns
+    c.now_ns = ev_time_ns
+    let dt = delta_ns.to_f32() / NS_PER_SEC.to_f32()
+    std.f32.min(dt, MAX_STEP_DT_SEC)
+}
+
+/// Arms timed animation wakeups for `duration_ms` starting from `c.now_ns`.
+/// No-op when `duration_ms == 0` or `c.reduced_motion` is true.
+pub fn FrameClock.arm_for_ms(mut c: FrameClock, duration_ms: u64) {
+    if c.reduced_motion || duration_ms == 0u64 {
+        return
+    }
+    let span_ns = if duration_ms > std.u64.MAX / NS_PER_MS {
+        std.u64.MAX - c.now_ns
+    } else {
+        duration_ms * NS_PER_MS
+    }
+    let deadline = if span_ns > std.u64.MAX - c.now_ns {
+        std.u64.MAX
+    } else {
+        c.now_ns + span_ns
+    }
+    if deadline > c.active_deadline_ns {
+        c.active_deadline_ns = deadline
+    }
+}
+
+/// Records whether any spring is still moving (forced false when `c.reduced_motion` is true).
+pub fn FrameClock.set_spring_active(mut c: FrameClock, active: bool) {
+    c.has_active_spring = if c.reduced_motion { false } else { active }
+}
+
+/// Updates reduced-motion mode, immediately disarming active deadlines and springs when enabled.
+pub fn FrameClock.set_reduced_motion(mut c: FrameClock, enabled: bool) {
+    c.reduced_motion = enabled
+    if enabled {
+        c.has_active_spring = false
+        c.active_deadline_ns = 0u64
+    }
+}
+
+/// Returns true iff an animation or active spring requires the next frame.
+pub fn FrameClock.is_animating(c: FrameClock) -> bool {
+    if c.reduced_motion {
+        return false
+    }
+    c.has_active_spring || c.now_ns < c.active_deadline_ns
+}
+
+/// Returns the next timer timestamp for `sh.at(...)`, or `.None` at rest (zero idle wakeups).
+pub fn FrameClock.next_wake_ns(c: FrameClock) -> Option<u64> {
+    if !c.is_animating() {
+        return .None
+    }
+    let next = if c.frame_interval_ns > std.u64.MAX - c.now_ns {
+        std.u64.MAX
+    } else {
+        c.now_ns + c.frame_interval_ns
+    }
+    .Some(next)
+}
+
+/// Computes clamped `[0.0, 1.0]` tween progress (returns `1.0` immediately under reduced motion or `0 ms`).
+pub fn FrameClock.progress(start_ns: u64, now_ns: u64, duration_ms: u64, reduced_motion: bool) -> f32 {
+    if reduced_motion || duration_ms == 0u64 {
+        return 1.0
+    }
+    if now_ns <= start_ns {
+        return 0.0
+    }
+    let elapsed_ns = now_ns - start_ns
+    let total_ns = if duration_ms > std.u64.MAX / NS_PER_MS {
+        std.u64.MAX
+    } else {
+        duration_ms * NS_PER_MS
+    }
+    if elapsed_ns >= total_ns {
+        return 1.0
+    }
+    elapsed_ns.to_f32() / total_ns.to_f32()
+}

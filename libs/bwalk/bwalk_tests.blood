@@ -1,0 +1,238 @@
+/// Unit tests for `libs/bwalk` (`caps: [.Fs]`).
+namespace bwalk
+
+test "language_for_path, is_default_skip_dir, and is_test_path match polyglot rules" {
+    assert is_default_skip_dir(".git")
+    assert is_default_skip_dir("node_modules")
+    assert is_default_skip_dir("target")
+    assert !is_default_skip_dir("src")
+    assert !is_default_skip_dir("libs")
+
+    assert language_for_path("src/app.py", false) == .Some("python")
+    assert language_for_path("src/types.PYI", false) == .Some("python")
+    assert language_for_path("src/lib.rs", false) == .Some("rust")
+    assert language_for_path("libs/blex/scan.blood", true) == .Some("blood")
+    assert language_for_path("libs/blex/scan.blood", false) == .None
+    assert language_for_path("web/index.tsx", false) == .Some("js_ts")
+    assert language_for_path("cmd/main.go", false) == .Some("go")
+    assert language_for_path("app/Main.kt", false) == .Some("kotlin")
+    assert language_for_path("app/Main.java", false) == .Some("java")
+    assert language_for_path("native/core.hpp", false) == .Some("cpp")
+    assert language_for_path("scripts/run.sh", false) == .Some("shell")
+    assert language_for_path("db/schema.sql", false) == .Some("sql")
+    assert language_for_path("README.md", true) == .None
+    assert language_for_path("Makefile", true) == .None
+
+    assert is_test_path("tests/unit.py")
+    assert is_test_path("src/__tests__/foo.ts")
+    assert is_test_path("benches/perf.rs")
+    assert is_test_path("examples/demo.go")
+    assert is_test_path("src/test_lexer.py")
+    assert is_test_path("src/lexer_test.go")
+    assert is_test_path("src/blex_tests.blood")
+    assert is_test_path("src/tests.blood")
+    assert is_test_path("src/app.spec.tsx")
+    assert is_test_path("src/ParserTest.java")
+    assert is_test_path("src/ParserTest.kt")
+    assert !is_test_path("src/lexer.py")
+    assert !is_test_path("libs/bwalk/walk.blood")
+}
+
+test "glob_match, matches_any_glob, and POSIX path helpers handle edge cases" {
+    assert glob_match("src/foo.rs", "src/*.rs")
+    assert glob_match("a1.txt", "a?.txt")
+    assert glob_match("a5.txt", "a[0-9].txt")
+    assert !glob_match("ax.txt", "a[0-9].txt")
+    assert glob_match("ax.txt", "a[!0-9].txt")
+    assert glob_match("ax.txt", "a[^0-9].txt")
+    assert glob_match("a]b", "a[]x]b")
+    assert glob_match("a[b", "a[b")
+    assert !glob_match("aXb", "a[b")
+
+    let pats: Vec<str> = ["./dist/", "/generated", "*.min.js", "  vendor/cache/*  "]
+    assert matches_any_glob("dist/bundle.js", pats.view_of())
+    assert matches_any_glob("generated/proto.rs", pats.view_of())
+    assert matches_any_glob("generated", pats.view_of())
+    assert matches_any_glob("web/app.min.js", pats.view_of())
+    assert matches_any_glob("vendor/cache/item.json", pats.view_of())
+    assert !matches_any_glob("src/generated_helper.rs", pats.view_of())
+    assert !matches_any_glob("src/app.js", pats.view_of())
+
+    assert normalize_posix("/repo/src/../libs/./bwalk/") == "/repo/libs/bwalk"
+    assert rel_display("/repo/src/main.rs", "/repo") == "src/main.rs"
+    assert rel_display("/other/file.rs", "/repo") == "file.rs"
+    assert is_under_root("/repo", "/repo")
+    assert is_under_root("/repo/src/a.rs", "/repo")
+    assert !is_under_root("/repo2/src/a.rs", "/repo")
+    assert commonpath_parent(["/a/b/c/x.py", "/a/b/d/y.py"]) == "/a"
+    assert commonpath_parent(["/x.py", "/y.py"]) == "/"
+}
+
+test "walk_repo sorts deterministically, skips skip dirs, ignore globs, symlinks, loops, and oversized files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/src/nested")?
+        std.sys.Fs.make_dir_all("/repo/.git/objects")?
+        std.sys.Fs.make_dir_all("/repo/node_modules/pkg")?
+        std.sys.Fs.make_dir_all("/repo/custom_skip")?
+        std.sys.Fs.make_dir_all("/outside")?
+
+        std.sys.write_text("/repo/z.py", "z = 1\n")?
+        std.sys.write_text("/repo/a.py", "a = 1\n")?
+        std.sys.write_text("/repo/src/b.rs", "fn b() {}\n")?
+        std.sys.write_text("/repo/src/nested/c.blood", "pub fn c() {}\n")?
+        std.sys.write_text("/repo/src/skip.min.js", "var x=1;\n")?
+        std.sys.write_text("/repo/src/huge.txt", "0123456789abcdef0123456789abcdef")?
+        std.sys.write_text("/repo/.git/objects/obj", "git\n")?
+        std.sys.write_text("/repo/node_modules/pkg/index.js", "js\n")?
+        std.sys.write_text("/repo/custom_skip/hidden.py", "h = 1\n")?
+        std.sys.write_text("/outside/secret.txt", "secret\n")?
+
+        // Symlink to outside file, symlink to outside dir, and symlink loop to parent dir
+        std.sys.Fs.symlink("/outside/secret.txt", "/repo/src/leak_link.txt")?
+        std.sys.Fs.symlink("/outside", "/repo/escape_dir")?
+        std.sys.Fs.symlink("/repo", "/repo/src/loop_dir")?
+
+        let opts = WalkOptions {
+            ignore_globs: ["*.min.js"],
+            extra_skip_dirs: ["custom_skip"],
+            use_default_skip_dirs: true,
+            max_file_bytes: .Some(24u64),
+        }
+        let rels = walk_repo_rel("/repo", opts)?
+        assert rels.len() == 4
+        assert rels[0] == "a.py"
+        assert rels[1] == "src/b.rs"
+        assert rels[2] == "src/nested/c.blood"
+        assert rels[3] == "z.py"
+
+        let abs_files = walk_repo("/repo", opts)?
+        assert abs_files.len() == 4
+        assert abs_files[0] == "/repo/a.py"
+        assert abs_files[3] == "/repo/z.py"
+
+        // When use_default_skip_dirs is false, default skip dirs such as .git are traversed
+        let all_opts = WalkOptions {
+            ignore_globs: [],
+            extra_skip_dirs: ["custom_skip"],
+            use_default_skip_dirs: false,
+            max_file_bytes: .None,
+        }
+        let all_rels = walk_repo_rel("/repo", all_opts)?
+        assert str_in_slice(".git/objects/obj", all_rels.view_of())
+        assert str_in_slice("node_modules/pkg/index.js", all_rels.view_of())
+        assert !str_in_slice("custom_skip/hidden.py", all_rels.view_of())
+
+        // NotDir on regular file target
+        let not_dir = try {
+            let _ = walk_repo("/repo/a.py", WalkOptions.default())?
+            false
+        } catch {
+            WalkError.NotDir { msg, .. } => msg.contains("not a directory"),
+            WalkError.NotFound { .. } | WalkError.PathEscape { .. } | WalkError.Io { .. } => false,
+        }
+        assert not_dir
+
+        // NotFound on missing target
+        let not_found = try {
+            let _ = walk_repo("/repo/does-not-exist", WalkOptions.default())?
+            false
+        } catch {
+            WalkError.NotFound { path, msg } => {
+                let err = WalkError.NotFound { path, msg }
+                err.message().contains("does not exist")
+            },
+            WalkError.NotDir { .. } | WalkError.PathEscape { .. } | WalkError.Io { .. } => false,
+        }
+        assert not_found
+    }
+}
+
+test "resolve_confined blocks traversal, symlink escapes, dangling escapes, and symlink loops" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/sub")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/repo/sub/ok.txt", "ok\n")?
+        std.sys.write_text("/outside/secret.txt", "no\n")?
+        std.sys.Fs.symlink("/outside/secret.txt", "/repo/sub/escape_file")?
+        std.sys.Fs.symlink("/outside", "/repo/sub/escape_dir")?
+        std.sys.Fs.symlink("/outside/nonexistent.txt", "/repo/sub/dangling_escape")?
+        std.sys.Fs.symlink("../../../outside/ghost.txt", "/repo/sub/rel_dangling")?
+        std.sys.Fs.symlink("/repo/sub/loop_b", "/repo/sub/loop_a")?
+        std.sys.Fs.symlink("/repo/sub/loop_a", "/repo/sub/loop_b")?
+
+        assert resolve_confined("/repo", "sub/ok.txt")? == "/repo/sub/ok.txt"
+        assert resolve_confined("/repo", "sub/new_file.txt")? == "/repo/sub/new_file.txt"
+
+        let cases: Vec<str> = [
+            "../outside/secret.txt",
+            "/outside/secret.txt",
+            "sub/escape_file",
+            "sub/escape_dir/secret.txt",
+            "sub/escape_dir/nonexistent/deep.txt",
+            "sub/dangling_escape",
+            "sub/rel_dangling",
+            "sub/loop_a",
+        ]
+        for bad in cases {
+            let escaped = try {
+                let _ = resolve_confined("/repo", bad)?
+                false
+            } catch {
+                WalkError.PathEscape { path, msg } => {
+                    let err = WalkError.PathEscape { path, msg }
+                    !err.message().is_empty()
+                },
+                WalkError.NotFound { .. } | WalkError.NotDir { .. } | WalkError.Io { .. } => false,
+            }
+            assert escaped
+        }
+    }
+}
+
+test "expand_cli_paths, infer_root_by_markers, and read_file_bounded enforce bounds and nofollow" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/sub/deep")?
+        std.sys.write_text("/proj/project.toml", "schema = \"project.v1\"\n")?
+        std.sys.write_text("/proj/sub/deep/a.py", "x = 1\n")?
+        std.sys.write_text("/proj/sub/big.txt", "0123456789")?
+        std.sys.Fs.symlink("/proj/sub/deep/a.py", "/proj/sub/link.py")?
+
+        assert infer_root_by_markers("/proj/sub/deep/a.py", ["project.toml", ".git"]) == "/proj"
+
+        let (root_res, files) = expand_cli_paths(["/proj/sub"], ["project.toml", ".git"])?
+        assert root_res == "/proj"
+        assert files.len() == 2
+        assert files[0] == "/proj/sub/big.txt"
+        assert files[1] == "/proj/sub/deep/a.py"
+
+        assert read_file_text_bounded_lossy("/proj/sub/deep/a.py", 64)? == "x = 1\n"
+        assert read_file_bounded("/proj/sub/big.txt", 10)?.len() == 10
+
+        // Oversized file rejected
+        let over = try {
+            let _ = read_file_bounded("/proj/sub/big.txt", 5)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .Invalid,
+        }
+        assert over
+
+        // Symlink rejected (O_NOFOLLOW)
+        let sym_refused = try {
+            let _ = read_file_bounded("/proj/sub/link.py", 64)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert sym_refused
+
+        // Directory rejected
+        let dir_refused = try {
+            let _ = read_file_bounded("/proj/sub", 64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .IsDir,
+        }
+        assert dir_refused
+    }
+}

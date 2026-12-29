@@ -1,0 +1,426 @@
+/// Admission backpressure loop, signal-safe process-group execution, and clean teardown for `bslot`.
+namespace bslot
+
+/// Default maximum wait time in seconds (matches legacy `cargo-slot` `flock -w 3000`).
+pub const DEFAULT_MAX_WAIT_SECS: u64 = 3_000u64
+
+/// Exit code returned when admission wait exceeds `--max-wait-secs` (matches legacy `cargo-slot -E 200`).
+pub const TIMEOUT_EXIT_CODE: u8 = 200u8
+
+/// Configuration for one `bslot run` / drop-in command execution.
+@derive(Eq, Show)
+pub struct RunOptions {
+    pub bucket_opt: Option<bsched.Bucket>,
+    pub ram_mb_opt: Option<u64>,
+    pub jobs_opt: Option<u32>,
+    pub max_wait_secs: u64,
+    pub no_cgroup: bool,
+    pub as_json: bool,
+    pub quiet: bool,
+    pub program: str,
+    pub prog_args: Vec<str>,
+}
+
+/// Summary returned after executing (or timing out waiting for) a slotted command.
+@derive(Eq, Show)
+pub struct RunOutcome {
+    pub exit_code: u8,
+    pub bucket: bsched.Bucket,
+    pub slot_name: str,
+    pub jobs: u32,
+    pub wait_ms: u64,
+    pub duration_ms: u64,
+    pub cgroup_used: bool,
+    pub psi_before: bsched.PsiSample,
+    pub mem_avail_mb_before: u64,
+    pub swap_used_pct_before: u32,
+    pub timed_out_wait: bool,
+    pub wait_reason: str,
+    pub interrupted_sig: Option<i32>,
+}
+
+priv fn exit_to_u8(ex: std.sys.Exit) -> u8 {
+    match ex {
+        .Code { code } => code,
+        .Signal { number } => {
+            let v = 128u32 + number.to_u32()
+            if v > 255u32 { 1u8 } else { v.to_u8() }
+        },
+        .Unknown => 1u8,
+    }
+}
+
+priv fn sig_exit_code(sig: std.sys.Signal) -> u8 {
+    let n = sig.number()
+    let v = 128i32 + n
+    if v < 0i32 || v > 255i32 { 1u8 } else { v.to_u8() }
+}
+
+priv fn release_opt_lock(move lk: Option<HeldLock>) needs { std.sys.Fs } {
+    match move lk {
+        .Some(h) => h.release(),
+        .None => (),
+    }
+}
+
+priv fn close_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv struct AdmittedSlot {
+    pub snap: HostSnapshot,
+    pub slot_name: str,
+    pub jobs: u32,
+}
+
+/// Attempts one non-blocking admission + lock acquire cycle with post-acquire race re-check.
+priv fn try_admit_once(
+    cache_dir: str,
+    bucket: bsched.Bucket,
+    ram_mb: u64,
+    jobs_opt: Option<u32>,
+    prog_name: str,
+    pid: u32,
+    now_ms: i64,
+) -> (Option<HeldLock>, Option<AdmittedSlot>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, bsched.ParseError } {
+    let snap = read_host_snapshot()?
+    let probes = scan_locks(cache_dir, "")
+    let budget = build_budget_state(probes.view_of(), snap.mem)
+    let dec = budget.admit(bucket, ram_mb, snap.psi_mem, snap.mem)
+    match dec {
+        .Wait { reason } => return (.None, .None, reason.as_str()),
+        .Admit => (),
+    }
+
+    let rec_jobs = match jobs_opt {
+        .Some(j) => j,
+        .None => bsched.recommend_jobs_with_cpu(snap.cpus, bucket, snap.psi_mem, snap.psi_cpu, snap.mem),
+    }
+
+    // Micro fast-path: non-blocking when calm (only deferred above in severe emergency).
+    if bucket is .Micro {
+        return (.None, .Some(AdmittedSlot { snap, slot_name: "micro", jobs: rec_jobs }), "")
+    }
+
+    let meta = LockMeta {
+        slot_name: "",
+        pid,
+        bucket,
+        ram_mb,
+        jobs: rec_jobs,
+        started_ms: now_ms,
+        prog: prog_name.clone(),
+    }
+
+    if bucket is .Heavy {
+        let lk_opt = try_acquire_lock(cache_dir, "heavy.lock", meta)?
+        let lk = match move lk_opt {
+            .Some(h) => move h,
+            .None => return (.None, .None, "slot_saturated"),
+        }
+        // Post-acquire re-check excluding our own slot closes admission race window.
+        let snap2 = read_host_snapshot() catch {
+            e => { lk.release(); fail e },
+        }
+        let probes2 = scan_locks(cache_dir, "heavy.lock")
+        let budget2 = build_budget_state(probes2.view_of(), snap2.mem)
+        match budget2.admit(.Heavy, ram_mb, snap2.psi_mem, snap2.mem) {
+            .Admit => return (.Some(move lk), .Some(AdmittedSlot { snap: snap2, slot_name: "heavy.lock", jobs: rec_jobs }), ""),
+            .Wait { reason } => {
+                lk.release()
+                return (.None, .None, reason.as_str())
+            },
+        }
+    }
+
+    // Med bucket: 2 slots when calm & >=10 GiB free (capped to 1 if heavy active), else 1 slot.
+    let med_slots = bsched.med_slot_limit(snap.psi_mem, snap.mem)
+    let eff_slots = if budget.active_heavy > 0u32 && med_slots > 1u32 { 1u32 } else { med_slots }
+    let try_names: Vec<str> = if eff_slots >= 2u32 { ["med-0.lock", "med-1.lock"] } else { ["med-0.lock"] }
+
+    for sname in try_names {
+        let lk_opt = try_acquire_lock(cache_dir, sname, meta)?
+        let lk = match move lk_opt {
+            .Some(h) => move h,
+            .None => continue,
+        }
+        // Post-acquire re-check: yield immediately if Heavy raced in and coexistence is unsafe.
+        let snap2 = read_host_snapshot() catch {
+            e => { lk.release(); fail e },
+        }
+        let probes2 = scan_locks(cache_dir, sname)
+        let budget2 = build_budget_state(probes2.view_of(), snap2.mem)
+        match budget2.admit(.Med, ram_mb, snap2.psi_mem, snap2.mem) {
+            .Admit => return (.Some(move lk), .Some(AdmittedSlot { snap: snap2, slot_name: sname.clone(), jobs: rec_jobs }), ""),
+            .Wait { reason } => {
+                lk.release()
+                return (.None, .None, reason.as_str())
+            },
+        }
+    }
+    (.None, .None, "slot_saturated")
+}
+
+/// Runs `opts` through admission control, cgroup/nice isolation, process-group signal teardown, and history logging.
+pub fn execute_run(
+    opts: RunOptions,
+) -> RunOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, bsched.ParseError } {
+    let full_argv: Vec<str> = Vec.with_capacity(opts.prog_args.len() + 1)
+    full_argv.push(opts.program.clone())
+    for a in opts.prog_args {
+        full_argv.push(a.clone())
+    }
+    let bucket = opts.bucket_opt ?? bsched.classify_command(full_argv.view_of())
+    let ram_mb = opts.ram_mb_opt ?? bsched.default_ram_mb(bucket)
+    let resolved_prog = resolve_executable(opts.program)?
+    let cache_dir = resolve_cache_dir()?
+    let pid = std.sys.Process.pid()
+    let prog_short = prog_basename(opts.program)
+
+    provide { std.sys.Signals.Live } {
+        let sig_w = std.sys.Signals.open([.Int, .Term, .Hup])?
+        defer close_watcher_quiet(move sig_w)
+        let wait_timer = std.time.Timer.start()
+        let max_wait_ms = opts.max_wait_secs * 1_000u64
+        let backoff_ms: u64 = 50u64
+        let jitter_ms: u64 = (pid.to_u64() % 7u64) * 15u64
+        let last_reason = ""
+        let noted_wait = false
+
+        // 1. Admission backpressure loop.
+        let (held_lock, adm): (Option<HeldLock>, AdmittedSlot) = loop {
+            let sig_opt = std.sys.Signals.try_recv(sig_w) catch { std.sys.IoError { .. } => .None }
+            if sig_opt is .Some(sig) {
+                return RunOutcome {
+                    exit_code: sig_exit_code(sig),
+                    bucket,
+                    slot_name: "",
+                    jobs: 1u32,
+                    wait_ms: wait_timer.elapsed_ms(),
+                    duration_ms: 0u64,
+                    cgroup_used: false,
+                    psi_before: bsched.PsiSample.calm(),
+                    mem_avail_mb_before: 0u64,
+                    swap_used_pct_before: 0u32,
+                    timed_out_wait: false,
+                    wait_reason: "interrupted",
+                    interrupted_sig: .Some(sig.number()),
+                }
+            }
+
+            let now_ms = std.time.wall_ns() / 1_000_000i64
+            let (lk, adm_opt, rsn) = try_admit_once(
+                cache_dir, bucket, ram_mb, opts.jobs_opt, prog_short, pid, now_ms,
+            )?
+            if adm_opt is .Some(a) {
+                break (move lk, a)
+            }
+            release_opt_lock(move lk)
+            last_reason = rsn
+
+            let waited = wait_timer.elapsed_ms()
+            if waited >= max_wait_ms {
+                return RunOutcome {
+                    exit_code: TIMEOUT_EXIT_CODE,
+                    bucket,
+                    slot_name: "",
+                    jobs: 1u32,
+                    wait_ms: waited,
+                    duration_ms: 0u64,
+                    cgroup_used: false,
+                    psi_before: bsched.PsiSample.calm(),
+                    mem_avail_mb_before: 0u64,
+                    swap_used_pct_before: 0u32,
+                    timed_out_wait: true,
+                    wait_reason: last_reason,
+                    interrupted_sig: .None,
+                }
+            }
+
+            if !noted_wait && !opts.quiet && !opts.as_json && waited >= 250u64 {
+                std.sys.Stdio.eprintln("bslot: waiting for ${bucket.as_str()} slot (${last_reason})")
+                noted_wait = true
+            }
+
+            let rem_ms = max_wait_ms - waited
+            let step_ms = backoff_ms + jitter_ms
+            let sleep_ms = if step_ms > rem_ms { rem_ms } else { step_ms }
+            let woken = std.sys.Signals.wait(sig_w, .Some(sleep_ms * 1_000_000u64)) catch { std.sys.IoError { .. } => .None }
+            if woken is .Some(sig) {
+                return RunOutcome {
+                    exit_code: sig_exit_code(sig),
+                    bucket,
+                    slot_name: "",
+                    jobs: 1u32,
+                    wait_ms: wait_timer.elapsed_ms(),
+                    duration_ms: 0u64,
+                    cgroup_used: false,
+                    psi_before: bsched.PsiSample.calm(),
+                    mem_avail_mb_before: 0u64,
+                    swap_used_pct_before: 0u32,
+                    timed_out_wait: false,
+                    wait_reason: "interrupted",
+                    interrupted_sig: .Some(sig.number()),
+                }
+            }
+            if backoff_ms < 150u64 {
+                backoff_ms = if backoff_ms * 2u64 > 150u64 { 150u64 } else { backoff_ms * 2u64 }
+            }
+        }
+        defer release_opt_lock(move held_lock)
+        let wait_ms = wait_timer.elapsed_ms()
+
+        // 2. Build child environment and isolated command (verified `systemd-run` scope or `nice`+`ionice`).
+        let cwd = resolve_cwd()
+        let sccache_basedir = resolve_sccache_basedir(cwd)
+        let start_ts = std.sys.Clock.wall()
+        let run_id = "${pid}-${start_ts.ns}"
+        let (env_entries, eff_jobs) = build_child_env(adm.jobs, opts.jobs_opt.is_some(), sccache_basedir, run_id)
+        let use_cgroup = if opts.no_cgroup { false } else { probe_cgroup_usable(pid, start_ts.ns) }
+        let unit_name = if use_cgroup { "bslot-${run_id}.scope" } else { "" }
+        let (cmd, cgroup_used, scope_unit) = build_exec_command(
+            resolved_prog,
+            opts.prog_args.view_of(),
+            bucket,
+            opts.ram_mb_opt,
+            use_cgroup,
+            unit_name,
+            adm.snap,
+            move env_entries,
+            opts.as_json,
+        )
+
+        // Keep interactive controlling-TTY children in the foreground group to avoid SIGTTIN;
+        // use an isolated process group (`own_group: true`) whenever stdin is non-TTY.
+        let use_own_group = !bio.stdin_is_tty()
+        let spawn_opts = std.sys.SpawnOptions {
+            stdin: .Inherit,
+            stdout: if opts.as_json { .Null } else { .Inherit },
+            stderr: .Inherit,
+            own_group: use_own_group,
+            reset_sigpipe: false,
+            detached: false,
+        }
+
+        let run_timer = std.time.Timer.start()
+        let child = std.sys.spawn_io(cmd, spawn_opts)?
+        let child_pid = child.pid()
+        let tracked: Vec<TrackedProc> = []
+
+        // 3. Wait for child; forward SIGINT/SIGTERM/SIGHUP across entire group/tree with bounded grace,
+        // then reap all stragglers before releasing the slot lock.
+        let final_exit: u8 = 0u8
+        let got_sig: Option<i32> = .None
+        loop {
+            let sig_opt = std.sys.Signals.try_recv(sig_w) catch { std.sys.IoError { .. } => .None }
+            if sig_opt is .Some(sig) {
+                let snum = sig.number()
+                final_exit = sig_exit_code(sig)
+                got_sig = .Some(snum)
+                if !cgroup_used {
+                    collect_descendants(child_pid, pid, mut tracked)
+                }
+                let forwarded = if cgroup_used { signal_systemd_scope(scope_unit, snum) } else { false }
+                if !forwarded {
+                    signal_run_tree(child_pid, use_own_group, pid, run_id, tracked.view_of(), snum)
+                }
+                let grace = std.time.Timer.start()
+                let leader_done = false
+                while grace.elapsed_ms() < 1_000u64 {
+                    let second = std.sys.Signals.try_recv(sig_w) catch { std.sys.IoError { .. } => .None }
+                    if second.is_some() {
+                        break
+                    }
+                    if !leader_done {
+                        let gw: Result<Option<std.sys.Exit>, std.sys.IoError> = try { child.wait_within(25_000_000u64)? }
+                        if !(gw is .Ok(.None)) {
+                            leader_done = true
+                        }
+                    } else {
+                        if cgroup_used {
+                            break
+                        }
+                        if !has_live_run_tree(0u32, use_own_group, pid, run_id, tracked.view_of()) {
+                            break
+                        }
+                        let woken = std.sys.Signals.wait(sig_w, .Some(25_000_000u64)) catch { std.sys.IoError { .. } => .None }
+                        if woken.is_some() {
+                            break
+                        }
+                    }
+                }
+                child.abort()
+                if cgroup_used {
+                    kill_scope_stragglers(scope_unit)
+                } else {
+                    signal_run_tree(0u32, use_own_group, pid, run_id, tracked.view_of(), 9i32)
+                }
+                break
+            }
+            let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try { child.wait_within(50_000_000u64)? }
+            match wait_res {
+                .Ok(.Some(ex)) => {
+                    final_exit = exit_to_u8(ex)
+                    // Terminate any lingering group/scope/detached workers before releasing the slot lock.
+                    child.abort()
+                    if cgroup_used {
+                        kill_scope_stragglers(scope_unit)
+                    } else {
+                        signal_run_tree(0u32, use_own_group, pid, run_id, tracked.view_of(), 9i32)
+                    }
+                    break
+                },
+                .Ok(.None) => {
+                    if !cgroup_used {
+                        collect_descendants(child_pid, pid, mut tracked)
+                    }
+                },
+                .Err(_) => {
+                    child.abort()
+                    if cgroup_used {
+                        kill_scope_stragglers(scope_unit)
+                    } else {
+                        signal_run_tree(0u32, use_own_group, pid, run_id, tracked.view_of(), 9i32)
+                    }
+                    final_exit = 1u8
+                    break
+                },
+            }
+        }
+
+        let duration_ms = run_timer.elapsed_ms()
+
+        // 4. Append compact JSONL telemetry record.
+        let hist = HistoryRecord {
+            ts_rfc3339: std.time.format_rfc3339(start_ts),
+            ts_ms: start_ts.ns / 1_000_000i64,
+            bucket,
+            slot_name: adm.slot_name.clone(),
+            jobs: eff_jobs,
+            wait_ms,
+            duration_ms,
+            exit_code: final_exit,
+            psi_before: adm.snap.psi_mem,
+            mem_avail_mb_before: adm.snap.mem.available_mb(),
+            swap_used_pct_before: adm.snap.mem.swap_used_pct,
+            cgroup_used,
+        }
+        let _ = append_history(cache_dir, hist)
+
+        RunOutcome {
+            exit_code: final_exit,
+            bucket,
+            slot_name: adm.slot_name,
+            jobs: eff_jobs,
+            wait_ms,
+            duration_ms,
+            cgroup_used,
+            psi_before: adm.snap.psi_mem,
+            mem_avail_mb_before: adm.snap.mem.available_mb(),
+            swap_used_pct_before: adm.snap.mem.swap_used_pct,
+            timed_out_wait: false,
+            wait_reason: "",
+            interrupted_sig: got_sig,
+        }
+    }
+}

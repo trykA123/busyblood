@@ -1,0 +1,7 @@
+/// bwalk: symlink-safe sorted repo walker, confined path resolver, glob matcher, and language/test classifiers.
+Package {
+    name: "bwalk"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Fs]
+}

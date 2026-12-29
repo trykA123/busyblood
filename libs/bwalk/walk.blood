@@ -1,0 +1,359 @@
+/// Symlink-safe sorted repository walker, confined path resolver, and bounded file reads (`caps: [.Fs]`).
+namespace bwalk
+
+/// Typed error returned by confined path resolution and repository walking.
+@derive(Eq, Show)
+pub enum WalkError {
+    NotFound { path: str, msg: str },
+    PathEscape { path: str, msg: str },
+    NotDir { path: str, msg: str },
+    Io { path: str, msg: str },
+}
+
+/// Returns the human-readable diagnostic message for `WalkError`.
+pub fn WalkError.message(e: WalkError) -> str {
+    match e {
+        .NotFound { msg, .. } => msg.clone(),
+        .PathEscape { msg, .. } => msg.clone(),
+        .NotDir { msg, .. } => msg.clone(),
+        .Io { msg, .. } => msg.clone(),
+    }
+}
+
+/// Configuration for `walk_repo`, `walk_repo_rel`, and `walk_dir_sorted`.
+@derive(Eq, Show)
+pub struct WalkOptions {
+    /// Glob or directory-prefix ignore patterns matched against repo-relative POSIX paths.
+    pub ignore_globs: Vec<str>,
+    /// Additional directory basenames to skip during traversal.
+    pub extra_skip_dirs: Vec<str>,
+    /// When true, skips default VCS/build/cache directories in `SKIP_DIRS`.
+    pub use_default_skip_dirs: bool,
+    /// Optional maximum regular file size in bytes (files strictly larger than this cap are skipped).
+    pub max_file_bytes: Option<u64>,
+}
+
+/// Returns default `WalkOptions` (skip `SKIP_DIRS`, no extra ignore globs, no file size limit).
+pub fn WalkOptions.default() -> WalkOptions {
+    WalkOptions {
+        ignore_globs: [],
+        extra_skip_dirs: [],
+        use_default_skip_dirs: true,
+        max_file_bytes: .None,
+    }
+}
+
+/// Returns true if an entry exists at `path`, returning `false` on any `std.sys.IoError`.
+pub fn path_exists_safe(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn should_skip_dir(name: str, opts: WalkOptions) -> bool {
+    if opts.use_default_skip_dirs && is_default_skip_dir(name) {
+        return true
+    }
+    str_in_slice(name, opts.extra_skip_dirs.view_of())
+}
+
+priv fn check_dangling_link_confined(link_path: str, root_res: str, rel_path: str) needs { std.sys.Fs } fails { WalkError } {
+    let target = std.sys.Fs.read_link(link_path) catch {
+        std.sys.IoError { .. } => fail WalkError.PathEscape {
+            path: rel_path.clone(),
+            msg: "Path escapes repository root: ${rel_path}",
+        },
+    }
+    let joined = if target.starts_with("/") {
+        target
+    } else {
+        let par = std.path.parent(link_path) catch { std.NotFound { .. } => root_res.clone() }
+        std.path.join(par, target)
+    }
+    let norm = std.path.normalize(joined)
+    if !is_under_root(norm, root_res) {
+        fail WalkError.PathEscape {
+            path: rel_path.clone(),
+            msg: "Path escapes repository root: ${rel_path}",
+        }
+    }
+}
+
+/// Resolves `rel_path` strictly inside `root`, rejecting `..` traversal, symlink loops, and symlink escapes
+/// (including missing trailing components and dangling symlinks pointing outside `root`).
+pub fn resolve_confined(root: str, rel_path: str) -> str needs { std.sys.Fs } fails { WalkError } {
+    let root_res = std.sys.Fs.resolve(root) catch {
+        e => {
+            if e.kind is .NotFound {
+                fail WalkError.NotFound { path: root.clone(), msg: "Root path does not exist: ${root}" }
+            }
+            fail WalkError.Io { path: root.clone(), msg: "Cannot resolve root path: ${root}" }
+        },
+    }
+    let joined = if rel_path.is_empty() {
+        root_res.clone()
+    } else if rel_path.starts_with("/") {
+        rel_path.clone()
+    } else {
+        std.path.join(root_res, rel_path)
+    }
+    let norm = std.path.normalize(joined)
+    if !is_under_root(norm, root_res) {
+        fail WalkError.PathEscape {
+            path: rel_path.clone(),
+            msg: "Path escapes repository root: ${rel_path}",
+        }
+    }
+    let cur = norm.clone()
+    let tail: Vec<str> = []
+    loop {
+        let step = try {
+            let r = std.sys.Fs.resolve(cur)?
+            cur = r
+            0u8
+        } catch {
+            e => {
+                if e.kind is .NotFound {
+                    1u8
+                } else {
+                    2u8
+                }
+            },
+        }
+        if step == 0u8 {
+            break
+        }
+        if step == 2u8 {
+            fail WalkError.PathEscape {
+                path: rel_path.clone(),
+                msg: "Path cannot be safely resolved inside repository root: ${rel_path}",
+            }
+        }
+        let is_link = try {
+            std.sys.Fs.lstat(cur)?.kind == .Symlink
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if is_link {
+            check_dangling_link_confined(cur, root_res, rel_path)?
+        }
+        let base = std.path.file_name(cur) catch { std.NotFound { .. } => break }
+        let parent = std.path.parent(cur) catch { std.NotFound { .. } => break }
+        if parent == cur {
+            break
+        }
+        tail.push(move base)
+        cur = parent
+    }
+    let k = tail.len()
+    while k > 0 {
+        k -= 1
+        cur = std.path.join(cur, tail[k])
+    }
+    let resolved = std.path.normalize(cur)
+    if !is_under_root(resolved, root_res) {
+        fail WalkError.PathEscape {
+            path: rel_path.clone(),
+            msg: "Path escapes repository root: ${rel_path}",
+        }
+    }
+    resolved
+}
+
+/// Walks ancestors of `target` until a directory containing any marker in `markers` is found,
+/// falling back to `target` (or its parent directory when `target` is a regular file).
+pub fn infer_root_by_markers(target: str, markers: [str]) -> str needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(target) catch { std.sys.IoError { .. } => target.clone() }
+    let is_file = try {
+        std.sys.Fs.stat(resolved)?.kind == .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let start_dir = if is_file {
+        std.path.parent(resolved) catch { std.NotFound { .. } => resolved.clone() }
+    } else {
+        resolved.clone()
+    }
+    let cur = start_dir.clone()
+    loop {
+        for mk in markers {
+            if path_exists_safe(std.path.join(cur, mk)) {
+                return cur
+            }
+        }
+        let next_parent = std.path.parent(cur) catch { std.NotFound { .. } => return start_dir }
+        if next_parent == cur || next_parent.is_empty() {
+            return start_dir
+        }
+        cur = next_parent
+    }
+}
+
+/// Walks canonical directory `start` in deterministic `os.walk` top-down sorted order.
+/// Never follows symlinks (files or directories), skips configured skip dirs, filters `ignore_globs`
+/// relative to `root_res`, enforces optional `max_file_bytes`, and deduplicates emitted paths via `seen`.
+pub fn walk_dir_sorted(
+    start: str,
+    root_res: str,
+    opts: WalkOptions,
+    mut seen: Set<str>,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let stack: Vec<str> = [start.clone()]
+    while stack.len() > 0 {
+        let dir = stack.pop() catch { std.NotFound { .. } => break }
+        if !is_under_root(dir, root_res) {
+            continue
+        }
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        let file_names: Vec<str> = []
+        let dir_names: Vec<str> = []
+        for ent in entries {
+            if ent.kind == .Symlink {
+                continue
+            }
+            if ent.kind == .Dir {
+                if !should_skip_dir(ent.name, opts) {
+                    dir_names.push(ent.name.clone())
+                }
+            } else if ent.kind == .File {
+                file_names.push(ent.name.clone())
+            }
+        }
+        file_names.sort_by { a, b => std.text.cmp(a, b) }
+        dir_names.sort_by { a, b => std.text.cmp(a, b) }
+        for fnm in file_names {
+            let child = std.path.join(dir, fnm)
+            if !is_under_root(child, root_res) {
+                continue
+            }
+            let lst = std.sys.Fs.lstat(child) catch { std.sys.IoError { .. } => continue }
+            if lst.kind != .File {
+                continue
+            }
+            if opts.max_file_bytes is .Some(cap) {
+                if lst.len > cap {
+                    continue
+                }
+            }
+            if opts.ignore_globs.len() > 0 {
+                let rel = rel_display(child, root_res)
+                if is_ignored_relpath(rel, opts.ignore_globs.view_of()) {
+                    continue
+                }
+            }
+            if seen.insert(child.clone()) {
+                out.push(move child)
+            }
+        }
+        let k = dir_names.len()
+        while k > 0 {
+            k -= 1
+            let sub = std.path.join(dir, dir_names[k])
+            let lst = std.sys.Fs.lstat(sub) catch { std.sys.IoError { .. } => continue }
+            if lst.kind == .Dir && is_under_root(sub, root_res) {
+                stack.push(move sub)
+            }
+        }
+    }
+}
+
+/// Walks repository `root` deterministically, returning canonical absolute paths of regular non-symlink
+/// files strictly inside `root`, sorted lexicographically by repo-relative POSIX path.
+pub fn walk_repo(root: str, opts: WalkOptions) -> Vec<str> needs { std.sys.Fs } fails { WalkError } {
+    let root_res = std.sys.Fs.resolve(root) catch {
+        e => {
+            if e.kind is .NotFound {
+                fail WalkError.NotFound { path: root.clone(), msg: "Target path does not exist: ${root}" }
+            }
+            fail WalkError.Io { path: root.clone(), msg: "Cannot resolve target path: ${root}" }
+        },
+    }
+    let st = std.sys.Fs.stat(root_res) catch {
+        e => {
+            if e.kind is .NotFound {
+                fail WalkError.NotFound { path: root.clone(), msg: "Target path does not exist: ${root}" }
+            }
+            fail WalkError.Io { path: root.clone(), msg: "Cannot stat target path: ${root}" }
+        },
+    }
+    if st.kind != .Dir {
+        fail WalkError.NotDir { path: root.clone(), msg: "Target path is not a directory: ${root}" }
+    }
+    let seen: Set<str> = Set.new()
+    let files: Vec<str> = []
+    walk_dir_sorted(root_res, root_res, opts, mut seen, mut files)
+    files.sort_by { a, b => std.text.cmp(rel_display(a, root_res), rel_display(b, root_res)) }
+    files
+}
+
+/// Walks repository `root` deterministically and returns sorted repo-relative POSIX paths.
+pub fn walk_repo_rel(root: str, opts: WalkOptions) -> Vec<str> needs { std.sys.Fs } fails { WalkError } {
+    let root_res = std.sys.Fs.resolve(root) catch {
+        e => {
+            if e.kind is .NotFound {
+                fail WalkError.NotFound { path: root.clone(), msg: "Target path does not exist: ${root}" }
+            }
+            fail WalkError.Io { path: root.clone(), msg: "Cannot resolve target path: ${root}" }
+        },
+    }
+    let files = walk_repo(root_res, opts)?
+    let rels: Vec<str> = []
+    for p in files {
+        rels.push(rel_display(p, root_res))
+    }
+    rels
+}
+
+/// Resolves CLI path arguments (defaulting to `"."` when empty), infers project root using `root_markers`,
+/// and expands directories in deterministic sorted top-down order while skipping symlinks and `SKIP_DIRS`.
+pub fn expand_cli_paths(raw_paths: [str], root_markers: [str]) -> (str, Vec<str>) needs { std.sys.Fs } fails { WalkError } {
+    let targets: Vec<str> = []
+    if raw_paths.len() == 0 {
+        let r = std.sys.Fs.resolve(".") catch {
+            std.sys.IoError { .. } => fail WalkError.NotFound { path: ".", msg: "Target path does not exist: ." },
+        }
+        targets.push(move r)
+    } else {
+        for raw in raw_paths {
+            let r = std.sys.Fs.resolve(raw) catch {
+                std.sys.IoError { .. } => fail WalkError.NotFound {
+                    path: raw.clone(),
+                    msg: "Target path does not exist: ${raw}",
+                },
+            }
+            if !path_exists_safe(r) {
+                fail WalkError.NotFound {
+                    path: raw.clone(),
+                    msg: "Target path does not exist: ${raw}",
+                }
+            }
+            targets.push(move r)
+        }
+    }
+    let root_res = infer_root_by_markers(targets[0], root_markers)
+    let seen: Set<str> = Set.new()
+    let files: Vec<str> = []
+    let opts = WalkOptions.default()
+    for t in targets {
+        let st = std.sys.Fs.stat(t) catch { std.sys.IoError { .. } => continue }
+        if st.kind == .File {
+            if seen.insert(t.clone()) {
+                files.push(t.clone())
+            }
+        } else if st.kind == .Dir {
+            walk_dir_sorted(t, t, opts, mut seen, mut files)
+        }
+    }
+    (root_res, files)
+}
+
+/// Reads a regular file up to `max_bytes` without following a trailing symlink (`O_NOFOLLOW`),
+/// rejecting directories, non-regular files, symlinks, and files exceeding `max_bytes`.
+pub fn read_file_bounded(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+}
+
+/// Reads a regular file up to `max_bytes` without following a trailing symlink, decoding UTF-8 lossily.
+pub fn read_file_text_bounded_lossy(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    std.text.from_utf8_lossy(raw.view_of())
+}

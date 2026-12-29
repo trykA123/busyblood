@@ -1,0 +1,13 @@
+/// bsched: pure Linux PSI/meminfo parsers, bucket classifier, 2D CPU+RAM budget, and adaptive job scaler.
+Package {
+    name: "bsched"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bcore", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "btest", caps: [] }
+    ]
+}

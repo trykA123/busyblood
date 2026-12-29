@@ -1,0 +1,7 @@
+/// bui_tokens: pure House design-system tokens (sRGB + linear-light RGBA, surfaces, scales) and motion/clock primitives.
+Package {
+    name: "bui_tokens"
+    src: "."
+    caps: []
+    test_caps: []
+}

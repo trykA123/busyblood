@@ -1,0 +1,407 @@
+/// 2D CPU+RAM token bucket admission policy and Vegas/Gradient2 + PSI adaptive concurrency (`caps: []`).
+namespace bsched
+
+/// Tunable thresholds for admission control and concurrency scaling.
+@derive(Eq, Show)
+pub struct PolicyConfig {
+    pub heavy_max_slots: u32,
+    pub med_calm_slots: u32,
+    pub med_pressure_slots: u32,
+    pub med_two_slot_min_avail_kb: u64,
+    pub heavy_min_headroom_kb: u64,
+    pub med_min_headroom_kb: u64,
+    pub med_with_heavy_min_avail_kb: u64,
+    pub micro_min_headroom_kb: u64,
+    pub heavy_max_swap_pct: u32,
+    pub heavy_max_psi_full_bp: u32,
+    pub heavy_max_psi_some_bp: u32,
+    pub med_max_swap_pct: u32,
+    pub med_max_psi_full_bp: u32,
+    pub med_calm_swap_pct: u32,
+    pub med_calm_psi_some_bp: u32,
+    pub med_calm_psi_full_bp: u32,
+    pub micro_emerg_swap_pct: u32,
+    pub micro_emerg_psi_full_bp: u32,
+}
+
+/// Default workstation-safe admission thresholds (tuned for 30-32 GiB hosts, scaling smoothly on any host).
+pub fn PolicyConfig.default() -> PolicyConfig {
+    PolicyConfig {
+        heavy_max_slots: 1u32,
+        med_calm_slots: 2u32,
+        med_pressure_slots: 1u32,
+        med_two_slot_min_avail_kb: 10u64 * 1024u64 * 1024u64,
+        heavy_min_headroom_kb: 4u64 * 1024u64 * 1024u64,
+        med_min_headroom_kb: 2u64 * 1024u64 * 1024u64,
+        med_with_heavy_min_avail_kb: 6u64 * 1024u64 * 1024u64,
+        micro_min_headroom_kb: 512u64 * 1024u64,
+        heavy_max_swap_pct: 75u32,
+        heavy_max_psi_full_bp: 1500u32,
+        heavy_max_psi_some_bp: 3500u32,
+        med_max_swap_pct: 85u32,
+        med_max_psi_full_bp: 2500u32,
+        med_calm_swap_pct: 60u32,
+        med_calm_psi_some_bp: 1000u32,
+        med_calm_psi_full_bp: 300u32,
+        micro_emerg_swap_pct: 95u32,
+        micro_emerg_psi_full_bp: 5000u32,
+    }
+}
+
+/// Specific reason a workload was deferred by `BudgetState.admit`.
+@derive(Copy, Eq, Show)
+pub enum WaitReason {
+    SlotSaturated,
+    RamBudgetFull,
+    LowMemAvailable,
+    HighSwapPressure,
+    HighPsiMemory,
+    HeavyCoexistenceUnsafe,
+}
+
+/// Stable machine-readable label for a `WaitReason`.
+pub fn WaitReason.as_str(r: WaitReason) -> str {
+    match r {
+        .SlotSaturated => "slot_saturated",
+        .RamBudgetFull => "ram_budget_full",
+        .LowMemAvailable => "low_mem_available",
+        .HighSwapPressure => "high_swap_pressure",
+        .HighPsiMemory => "high_psi_memory",
+        .HeavyCoexistenceUnsafe => "heavy_coexistence_unsafe",
+    }
+}
+
+/// Result of an admission check.
+@derive(Copy, Eq, Show)
+pub enum AdmitDecision {
+    Admit,
+    Wait { reason: WaitReason },
+}
+
+/// Returns `true` if `d` admits immediately.
+pub fn AdmitDecision.is_admit(d: AdmitDecision) -> bool {
+    d is .Admit
+}
+
+/// Stable compact string representation (`"admit"` or `"wait:<reason>"`).
+pub fn AdmitDecision.as_str(d: AdmitDecision) -> str {
+    match d {
+        .Admit => "admit",
+        .Wait { reason } => "wait:${reason.as_str()}",
+    }
+}
+
+/// 2D CPU-slot + RAM token bucket state across all active buckets.
+@derive(Copy, Eq, Show)
+pub struct BudgetState {
+    pub used_ram_mb: u64,
+    pub max_ram_mb: u64,
+    pub active_heavy: u32,
+    pub active_med: u32,
+    pub active_micro: u32,
+}
+
+/// Creates an empty `BudgetState` with ceiling `max_ram_mb`.
+pub fn BudgetState.new(max_ram_mb: u64) -> BudgetState {
+    BudgetState {
+        used_ram_mb: 0u64,
+        max_ram_mb,
+        active_heavy: 0u32,
+        active_med: 0u32,
+        active_micro: 0u32,
+    }
+}
+
+/// Computes the default RAM budget ceiling (75% of `MemTotal`, floored at `default_ram_mb(.Heavy)`).
+pub fn default_max_ram_mb(mem: MemSample) -> u64 {
+    let total_mb = mem.total_mb()
+    let cap = (total_mb * 75u64) / 100u64
+    let floor = default_ram_mb(.Heavy)
+    if cap < floor { floor } else { cap }
+}
+
+/// Records an admitted workload in `s` (saturating arithmetic).
+pub fn BudgetState.acquire(mut s: BudgetState, bucket: Bucket, ram_mb: u64) {
+    if ram_mb > std.u64.MAX - s.used_ram_mb {
+        s.used_ram_mb = std.u64.MAX
+    } else {
+        s.used_ram_mb += ram_mb
+    }
+    match bucket {
+        .Micro => { if s.active_micro < std.u32.MAX { s.active_micro += 1u32 } },
+        .Med => { if s.active_med < std.u32.MAX { s.active_med += 1u32 } },
+        .Heavy => { if s.active_heavy < std.u32.MAX { s.active_heavy += 1u32 } },
+    }
+}
+
+/// Releases a previously admitted workload from `s` (saturating arithmetic).
+pub fn BudgetState.release(mut s: BudgetState, bucket: Bucket, ram_mb: u64) {
+    if ram_mb >= s.used_ram_mb {
+        s.used_ram_mb = 0u64
+    } else {
+        s.used_ram_mb -= ram_mb
+    }
+    match bucket {
+        .Micro => { if s.active_micro > 0u32 { s.active_micro -= 1u32 } },
+        .Med => { if s.active_med > 0u32 { s.active_med -= 1u32 } },
+        .Heavy => { if s.active_heavy > 0u32 { s.active_heavy -= 1u32 } },
+    }
+}
+
+/// Returns the allowed concurrent `Med` slots under `cfg` given current host PSI and memory (`2` when calm & >=10 GiB free, `1` under moderate pressure).
+pub fn med_slot_limit_with(cfg: PolicyConfig, psi: PsiSample, mem: MemSample) -> u32 {
+    let calm = mem.available_kb >= cfg.med_two_slot_min_avail_kb
+        && mem.swap_used_pct < cfg.med_calm_swap_pct
+        && psi.some_avg10_bp < cfg.med_calm_psi_some_bp
+        && psi.full_avg10_bp < cfg.med_calm_psi_full_bp
+    if calm { cfg.med_calm_slots } else { cfg.med_pressure_slots }
+}
+
+/// Returns the allowed concurrent `Med` slots under `PolicyConfig.default()`.
+pub fn med_slot_limit(psi: PsiSample, mem: MemSample) -> u32 {
+    med_slot_limit_with(PolicyConfig.default(), psi, mem)
+}
+
+priv fn exceeds_ram_budget(s: BudgetState, ram_mb: u64) -> bool {
+    if s.max_ram_mb == 0u64 {
+        return false
+    }
+    if s.used_ram_mb > s.max_ram_mb {
+        return true
+    }
+    ram_mb > s.max_ram_mb - s.used_ram_mb
+}
+
+/// Evaluates whether a workload of `(bucket, ram_mb)` may enter immediately under `cfg`.
+pub fn BudgetState.admit_with(
+    s: BudgetState,
+    cfg: PolicyConfig,
+    bucket: Bucket,
+    ram_mb: u64,
+    psi: PsiSample,
+    mem: MemSample,
+) -> AdmitDecision {
+    match bucket {
+        .Micro => {
+            if mem.swap_used_pct >= cfg.micro_emerg_swap_pct {
+                return .Wait { reason: .HighSwapPressure }
+            }
+            if psi.full_avg10_bp >= cfg.micro_emerg_psi_full_bp {
+                return .Wait { reason: .HighPsiMemory }
+            }
+            if mem.available_kb < cfg.micro_min_headroom_kb {
+                return .Wait { reason: .LowMemAvailable }
+            }
+            .Admit
+        },
+        .Med => {
+            if mem.swap_used_pct >= cfg.med_max_swap_pct {
+                return .Wait { reason: .HighSwapPressure }
+            }
+            if psi.full_avg10_bp >= cfg.med_max_psi_full_bp {
+                return .Wait { reason: .HighPsiMemory }
+            }
+            if mem.available_kb < cfg.med_min_headroom_kb {
+                return .Wait { reason: .LowMemAvailable }
+            }
+            if s.active_heavy > 0u32 {
+                if mem.available_kb < cfg.med_with_heavy_min_avail_kb
+                    || mem.swap_used_pct >= cfg.med_calm_swap_pct
+                    || psi.full_avg10_bp >= cfg.med_calm_psi_full_bp
+                {
+                    return .Wait { reason: .HeavyCoexistenceUnsafe }
+                }
+            }
+            let base_limit = med_slot_limit_with(cfg, psi, mem)
+            let eff_limit = if s.active_heavy > 0u32 && base_limit > 1u32 { 1u32 } else { base_limit }
+            if s.active_med >= eff_limit {
+                return .Wait { reason: .SlotSaturated }
+            }
+            if exceeds_ram_budget(s, ram_mb) {
+                return .Wait { reason: .RamBudgetFull }
+            }
+            .Admit
+        },
+        .Heavy => {
+            if mem.swap_used_pct >= cfg.heavy_max_swap_pct {
+                return .Wait { reason: .HighSwapPressure }
+            }
+            if psi.full_avg10_bp >= cfg.heavy_max_psi_full_bp
+                || psi.some_avg10_bp >= cfg.heavy_max_psi_some_bp
+            {
+                return .Wait { reason: .HighPsiMemory }
+            }
+            if mem.available_kb < cfg.heavy_min_headroom_kb {
+                return .Wait { reason: .LowMemAvailable }
+            }
+            if s.active_heavy >= cfg.heavy_max_slots {
+                return .Wait { reason: .SlotSaturated }
+            }
+            if s.active_med > 0u32 {
+                if s.active_med > 1u32
+                    || mem.available_kb < cfg.med_with_heavy_min_avail_kb
+                    || mem.swap_used_pct >= cfg.med_calm_swap_pct
+                    || psi.full_avg10_bp >= cfg.med_calm_psi_full_bp
+                {
+                    return .Wait { reason: .HeavyCoexistenceUnsafe }
+                }
+            }
+            if exceeds_ram_budget(s, ram_mb) {
+                return .Wait { reason: .RamBudgetFull }
+            }
+            .Admit
+        },
+    }
+}
+
+/// Evaluates admission using `PolicyConfig.default()`.
+pub fn BudgetState.admit(
+    s: BudgetState,
+    bucket: Bucket,
+    ram_mb: u64,
+    psi: PsiSample,
+    mem: MemSample,
+) -> AdmitDecision {
+    s.admit_with(PolicyConfig.default(), bucket, ram_mb, psi, mem)
+}
+
+priv fn swap_scale_bp(swap_pct: u32) -> u32 {
+    if swap_pct <= 50u32 {
+        10_000u32
+    } else if swap_pct < 70u32 {
+        10_000u32 - (swap_pct - 50u32) * 150u32
+    } else if swap_pct < 85u32 {
+        7_000u32 - (swap_pct - 70u32) * 300u32
+    } else {
+        1_500u32
+    }
+}
+
+priv fn psi_scale_bp(psi: PsiSample) -> u32 {
+    let f10 = psi.full_avg10_bp * 2u32
+    let p10 = if psi.some_avg10_bp > f10 { psi.some_avg10_bp } else { f10 }
+    let f60 = psi.full_avg60_bp * 2u32
+    let p60 = if psi.some_avg60_bp > f60 { psi.some_avg60_bp } else { f60 }
+    let blended = (p10 * 2u32 + p60) / 3u32
+    let eff = if p10 > blended { p10 } else { blended }
+    if eff <= 200u32 {
+        10_000u32
+    } else if eff < 1500u32 {
+        // Linear 10000 -> 5000 across (200..1500)
+        10_000u32 - ((eff - 200u32) * 5_000u32) / 1300u32
+    } else if eff < 3500u32 {
+        // Linear 5000 -> 2000 across (1500..3500)
+        5_000u32 - ((eff - 1500u32) * 3_000u32) / 2000u32
+    } else {
+        1_000u32
+    }
+}
+
+/// Vegas/Gradient2 + PSI adaptive job concurrency calculator (`>= 1`).
+/// Scales down smoothly as `swap_used_pct` approaches 70%+ or PSI stalls rise,
+/// and bounds jobs by available RAM per compiler worker.
+pub fn recommend_jobs(cpus: u32, bucket: Bucket, psi: PsiSample, mem: MemSample) -> u32 {
+    let safe_cpus = if cpus == 0u32 { 1u32 } else { cpus }
+    let raw_base = match bucket {
+        .Heavy => safe_cpus / 2u32,
+        .Med => (safe_cpus * 60u32) / 100u32,
+        .Micro => (safe_cpus * 75u32) / 100u32,
+    }
+    let min_base = if safe_cpus >= 2u32 { 2u32 } else { 1u32 }
+    let base = if raw_base < min_base { min_base } else if raw_base > safe_cpus { safe_cpus } else { raw_base }
+
+    // Memory-capacity cap per worker process.
+    let per_job_mb: u64 = match bucket {
+        .Heavy => 1024u64,
+        .Med => 768u64,
+        .Micro => 256u64,
+    }
+    let avail_mb = mem.available_mb()
+    let usable_mb = if avail_mb > 2048u64 { avail_mb - 2048u64 } else { avail_mb / 2u64 }
+    let mem_cap_u64 = usable_mb / per_job_mb
+    let mem_cap: u32 = if mem_cap_u64 < 1u64 {
+        1u32
+    } else if mem_cap_u64 > safe_cpus.to_u64() {
+        safe_cpus
+    } else {
+        mem_cap_u64.to_u32()
+    }
+    let limit = if base < mem_cap { base } else { mem_cap }
+
+    let s_swap = swap_scale_bp(mem.swap_used_pct)
+    let s_psi = psi_scale_bp(psi)
+    let scale = if s_swap < s_psi { s_swap } else { s_psi }
+    let scaled = (limit * scale + 5_000u32) / 10_000u32
+    let jobs = if scaled < 1u32 { 1u32 } else if scaled > limit { limit } else { scaled }
+
+    if mem.swap_used_pct >= 90u32 || psi.full_avg10_bp >= 3000u32 {
+        return 1u32
+    }
+    if mem.swap_used_pct >= 80u32 || psi.full_avg10_bp >= 1500u32 {
+        return if jobs > 2u32 { 2u32 } else { jobs }
+    }
+    jobs
+}
+
+/// Computes `recommend_jobs` also folding in `/proc/pressure/cpu` contention when CPU stalls are high.
+pub fn recommend_jobs_with_cpu(
+    cpus: u32,
+    bucket: Bucket,
+    mem_psi: PsiSample,
+    cpu_psi: PsiSample,
+    mem: MemSample,
+) -> u32 {
+    let base = recommend_jobs(cpus, bucket, mem_psi, mem)
+    if cpu_psi.some_avg10_bp <= 2000u32 || base <= 1u32 {
+        return base
+    }
+    // High CPU saturation (>20% some stall): trim jobs gently down to 50% floor.
+    let penalty_bp = if cpu_psi.some_avg10_bp >= 7000u32 {
+        5_000u32
+    } else {
+        10_000u32 - ((cpu_psi.some_avg10_bp - 2000u32) * 5_000u32) / 5000u32
+    }
+    let out = (base * penalty_bp + 5_000u32) / 10_000u32
+    if out < 1u32 { 1u32 } else { out }
+}
+
+/// Computes the systemd cgroup v2 `MemoryHigh` limit in MiB for a run.
+pub fn recommend_cgroup_memory_high_mb(
+    bucket: Bucket,
+    ram_mb_override: Option<u64>,
+    mem: MemSample,
+) -> u64 {
+    let total_mb = mem.total_mb()
+    let hard_ceil = {
+        let c = (total_mb * 85u64) / 100u64
+        if c < 512u64 { 512u64 } else { c }
+    }
+    if ram_mb_override is .Some(req) && req > 0u64 {
+        let clamped = if req < 256u64 { 256u64 } else if req > hard_ceil { hard_ceil } else { req }
+        return clamped
+    }
+    let avail_mb = mem.available_mb()
+    match bucket {
+        .Heavy => {
+            let pct_avail = (avail_mb * 70u64) / 100u64
+            let target = if pct_avail < 12_288u64 { pct_avail } else { 12_288u64 }
+            let pct_total = (total_mb * 60u64) / 100u64
+            let cap = if pct_total < 2048u64 { 2048u64 } else { pct_total }
+            let hi = if target > cap { cap } else { target }
+            if hi < 2048u64 { 2048u64 } else { hi }
+        },
+        .Med => {
+            let pct_avail = (avail_mb * 55u64) / 100u64
+            let target = if pct_avail < 6_144u64 { pct_avail } else { 6_144u64 }
+            let pct_total = (total_mb * 40u64) / 100u64
+            let cap = if pct_total < 1024u64 { 1024u64 } else { pct_total }
+            let hi = if target > cap { cap } else { target }
+            if hi < 1024u64 { 1024u64 } else { hi }
+        },
+        .Micro => {
+            let pct_avail = (avail_mb * 40u64) / 100u64
+            let target = if pct_avail < 2_048u64 { pct_avail } else { 2_048u64 }
+            if target < 512u64 { 512u64 } else { target }
+        },
+    }
+}

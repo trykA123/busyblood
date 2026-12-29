@@ -1,4 +1,4 @@
-// Cross-CLI black-box conformance suite for all 21 busyblood / blood-agent-tools binaries.
+// Cross-CLI black-box conformance suite for all 22 busyblood binaries.
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -357,7 +357,7 @@ if (uid !== 0) {
 // 10. --version, -V, --version --json, --quiet (verified trigger + suppression), aliases, & QA tools
 const allTools = [
   "barc", "bbin", "bdeps", "bdiff", "bdoc", "benv", "bgguf", "bgit", "bimg",
-  "bjsonl", "blog", "bmap", "bmermaid", "bparq", "bpdf", "bpty", "bsql",
+  "bjsonl", "blog", "bmap", "bmermaid", "bparq", "bpdf", "bpty", "bslot", "bsql",
   "bwatch", "bxml", "byq", "busyblood",
 ];
 for (const t of allTools) {

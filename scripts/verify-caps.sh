@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 
-# Capability confinement and FFI hygiene verifier for blood-agent-tools (20+1 binaries + 5 libs).
+# Capability confinement and FFI hygiene verifier for busyblood (21+1 binaries + 8 libs).
 # 1. Structurally parses every libs/*/package.blood and tools/*/package.blood:
 #    - verifies top-level Package { ... caps: [...] } is explicitly declared (never fooled by Dep.caps)
 #    - verifies every production Dep declares explicit caps: [...] within its target ceiling
-#    - enforces 0 .Net everywhere; .Process ONLY tools/bpty; .Clock ONLY tools/{bpty,bwatch,bsql}
-#    - enforces exact ceilings on busyblood ([.Env, .Stdio]), bjsonl ([.Env, .Fs, .Stdio, .Random]), bdeps ([.Env, .Fs, .Stdio])
+#    - enforces 0 .Net everywhere; .Process ONLY tools/{bpty,bslot}; .Clock ONLY tools/{bpty,bslot,bwatch,bsql}
+#    - enforces exact ceilings on busyblood ([.Env, .Stdio]), bjsonl ([.Env, .Fs, .Stdio, .Random]), bdeps ([.Env, .Fs, .Stdio]), blex ([]), bwalk ([.Fs])
 #    - enforces FFI hygiene: 0 ffi/allow_ffi in libs/*; at most empty Ffi {} on bpty/bwatch; allow_ffi only on {diff,walk,git,pty,watch}
 # 2. Verifies zero std.sys.Host and zero btest references across ALL production .blood files.
 # 3. Verifies workspace.blood keeps grants: [] clean.
@@ -144,14 +144,16 @@ function blocksOf(inner: string, head: string): string[] {
   return out;
 }
 
-const PROCESS_ALLOWED = new Set(["tools/bpty/package.blood"]);
-const CLOCK_ALLOWED = new Set(["tools/bpty/package.blood", "tools/bwatch/package.blood", "tools/bsql/package.blood"]);
+const PROCESS_ALLOWED = new Set(["tools/bpty/package.blood", "tools/bslot/package.blood"]);
+const CLOCK_ALLOWED = new Set(["tools/bpty/package.blood", "tools/bslot/package.blood", "tools/bwatch/package.blood", "tools/bsql/package.blood"]);
 const EMPTY_FFI_ALLOWED = new Set(["tools/bpty/package.blood", "tools/bwatch/package.blood"]);
 const ALLOW_FFI_DEPS = new Set(["diff", "walk", "git", "pty", "watch"]);
 const EXACT_CEILINGS: Record<string, string[]> = {
   busyblood: ["Env", "Stdio"],
   bjsonl: ["Env", "Fs", "Stdio", "Random"],
   bdeps: ["Env", "Fs", "Stdio"],
+  blex: [],
+  bwalk: ["Fs"],
 };
 
 const errors: string[] = [];
@@ -180,10 +182,10 @@ for (const rel of manifests) {
   const pkgCapSet = capSet(caps[0]);
   if (pkgCapSet.has("Net")) errors.push(`manifest_banned_cap: ${rel} declares banned capability .Net`);
   if (pkgCapSet.has("Process") && !PROCESS_ALLOWED.has(rel)) {
-    errors.push(`manifest_banned_process: ${rel} declares .Process (allowed ONLY on tools/bpty)`);
+    errors.push(`manifest_banned_process: ${rel} declares .Process (allowed ONLY on tools/bpty and tools/bslot)`);
   }
   if (pkgCapSet.has("Clock") && !CLOCK_ALLOWED.has(rel)) {
-    errors.push(`manifest_banned_clock: ${rel} declares .Clock (allowed ONLY on bpty, bwatch, bsql)`);
+    errors.push(`manifest_banned_clock: ${rel} declares .Clock (allowed ONLY on bpty, bslot, bwatch, bsql)`);
   }
   if (pkgName in EXACT_CEILINGS) {
     const allowed = new Set(EXACT_CEILINGS[pkgName]);
@@ -234,7 +236,7 @@ for (const p of pkgs) {
     if (dCapSet.has("Net")) { errors.push(`dep_banned_net: ${p.rel} Dep ${dn} declares .Net`); continue; }
     if (dCapSet.has("Process")) { errors.push(`dep_banned_process: ${p.rel} Dep ${dn} declares .Process`); continue; }
     if (dCapSet.has("Clock") && !CLOCK_ALLOWED.has(p.rel)) {
-      errors.push(`dep_banned_clock: ${p.rel} Dep ${dn} declares .Clock outside bpty/bwatch/bsql`);
+      errors.push(`dep_banned_clock: ${p.rel} Dep ${dn} declares .Clock outside bpty/bslot/bwatch/bsql`);
       continue;
     }
     const allowFfi = findTopLevel(d, "allow_ffi", "bool");

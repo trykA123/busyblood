@@ -161,8 +161,8 @@ function parseOpts(argv: string[]) {
     else if (a === "--out" && i + 1 < argv.length) opts.outJson = argv[++i];
     else if (a === "--md" && i + 1 < argv.length) opts.outMd = argv[++i];
   }
-  if (!opts.outJson) opts.outJson = join(opts.corpusDir, "scorecard-v020.json");
-  if (!opts.outMd) opts.outMd = join(opts.corpusDir, "scorecard-v020.md");
+  if (!opts.outJson) opts.outJson = join(opts.corpusDir, "scorecard-v022.json");
+  if (!opts.outMd) opts.outMd = join(opts.corpusDir, "scorecard-v022.md");
   return opts;
 }
 
@@ -279,7 +279,7 @@ function main(): void {
   writeFileSync(opts.outJson, JSON.stringify(report, null, 2) + "\n");
 
   const md = [
-    "# 4-Axis Head-to-Head Scorecard (busyblood v0.2.0)",
+    "# 4-Axis Head-to-Head Scorecard (busyblood v0.2.2)",
     "",
     `- Workflows: **${rows.length}**, failed: **${failures}**`,
     `- Token estimator: \`approx_bpe_heuristic_o200k_pretoken\` (offline heuristic pre-tokenization approximation; exact raw byte counts also recorded in JSON)`,

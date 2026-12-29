@@ -1,0 +1,203 @@
+/// Shared byte classifiers, Python/Shell scanners, and public lexing entrypoints (`caps: []`).
+namespace blex
+
+/// Returns true if ASCII byte `c` is an identifier character (`[a-zA-Z0-9_]`).
+pub fn is_ident_b(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Converts ASCII uppercase letters in `s` to lowercase while leaving other bytes unchanged.
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn is_ws_b(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 11u8 || c == 12u8
+}
+
+priv fn is_py_pfx(c: u8) -> bool {
+    c == 'r' || c == 'R' || c == 'b' || c == 'B' || c == 'u' || c == 'U' || c == 'f' || c == 'F'
+}
+
+priv fn push_blanked(mut out: std.bytes.Bytes, b: [u8], from: u64, to: u64) {
+    for i in from..to {
+        out.push_byte(if b[i] == '\n' { '\n' } else { ' ' })
+    }
+}
+
+priv fn emit_span(mut out: std.bytes.Bytes, b: [u8], s: u64, bs: u64, be: u64, e: u64, blank: bool) {
+    if blank {
+        if bs > s {
+            out.push_bytes(b[s..bs])
+        }
+        push_blanked(mut out, b, bs, be)
+        if e > be {
+            out.push_bytes(b[be..e])
+        }
+    } else {
+        out.push_bytes(b[s..e])
+    }
+}
+
+priv fn find_nl(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && b[i] != '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_ws(b: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < b.len() && is_ws_b(b[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn scan_python(b: [u8], blank: bool) -> std.bytes.Bytes {
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let ch = b[i]
+        if ch == '#' {
+            let j = find_nl(b, i)
+            push_blanked(mut out, b, i, j)
+            i = j
+            continue
+        }
+        let pe = i
+        if is_py_pfx(ch) && (i == 0 || !is_ident_b(b[i - 1])) {
+            while pe < n && (pe - i) < 2 && is_py_pfx(b[pe]) {
+                pe += 1
+            }
+        }
+        if pe < n && (b[pe] == '\'' || b[pe] == '"') {
+            let is_raw = for k in i..pe {
+                if b[k] == 'r' || b[k] == 'R' {
+                    break true
+                }
+            } else {
+                false
+            }
+            let q = b[pe]
+            let tri = pe + 2 < n && b[pe + 1] == q && b[pe + 2] == q
+            let dlen: u64 = if tri { 3 } else { 1 }
+            let j = pe + dlen
+            while j < n {
+                if !is_raw && b[j] == '\\' {
+                    j = std.num.min(n, j + 2)
+                    continue
+                }
+                if tri {
+                    if j + 2 < n && b[j] == q && b[j + 1] == q && b[j + 2] == q {
+                        break
+                    }
+                } else if b[j] == q {
+                    break
+                }
+                j += 1
+            }
+            let ep = std.num.min(n, j + dlen)
+            emit_span(mut out, b, i, pe + dlen, j, ep, blank)
+            i = ep
+            continue
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    out
+}
+
+priv fn scan_shell(b: [u8], blank: bool) -> std.bytes.Bytes {
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let ch = b[i]
+        let p_ok = i == 0 || {
+            let p = b[i - 1]
+            p == ' ' || p == '\t' || p == '\n' || p == ';' || p == '(' || p == '&' || p == '|'
+        }
+        if ch == '#' && p_ok {
+            let j = find_nl(b, i)
+            push_blanked(mut out, b, i, j)
+            i = j
+            continue
+        }
+        if ch == '\'' {
+            let j = i + 1
+            while j < n && b[j] != '\'' {
+                j += 1
+            }
+            let ep = std.num.min(n, j + 1)
+            emit_span(mut out, b, i, i + 1, j, ep, blank)
+            i = ep
+            continue
+        }
+        if ch == '"' {
+            let j = i + 1
+            while j < n {
+                if b[j] == '\\' {
+                    j = std.num.min(n, j + 2)
+                    continue
+                }
+                if b[j] == '"' {
+                    break
+                }
+                j += 1
+            }
+            let ep = std.num.min(n, j + 1)
+            emit_span(mut out, b, i, i + 1, j, ep, blank)
+            i = ep
+            continue
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    out
+}
+
+/// Scans `source` for language `lang`, replacing comments with spaces (preserving newlines and
+/// exact byte offsets). When `blank_strings` is true, string literal bodies are also blanked
+/// while keeping their delimiters intact.
+pub fn strip_source(source: str, lang: str, blank_strings: bool) -> std.bytes.Bytes {
+    let b: [u8] = source
+    if lang == "python" {
+        return scan_python(b, blank_strings)
+    }
+    if lang == "shell" {
+        return scan_shell(b, blank_strings)
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let _ = scan_c_family(b, 0, lang, blank_strings, false, mut out)
+    out
+}
+
+/// Strips comments while preserving string literals, line numbers, and exact byte offsets.
+pub fn strip_comments_bytes(source: str, lang: str) -> std.bytes.Bytes {
+    strip_source(source, lang, false)
+}
+
+/// Blanks comments and string literal bodies while preserving delimiters, line numbers, and byte offsets.
+pub fn blank_strings_and_comments_bytes(source: str, lang: str) -> std.bytes.Bytes {
+    strip_source(source, lang, true)
+}
+
+/// Strips comments from `source` for `lang`, preserving string literals and exact line numbers.
+pub fn strip_comments(source: str, lang: str) -> str {
+    let buf = strip_source(source, lang, false)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Blanks comments and string literal bodies in `source` for `lang`, preserving exact line numbers.
+pub fn blank_strings_and_comments(source: str, lang: str) -> str {
+    let buf = strip_source(source, lang, true)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Alias for `blank_strings_and_comments`.
+pub fn strip_comments_and_strings(source: str, lang: str) -> str {
+    blank_strings_and_comments(source, lang)
+}

@@ -1,0 +1,384 @@
+/// C-family, Rust, Blood, JS/TS, Go, Java/Kotlin, C/C++, and SQL state-machine lexer (`caps: []`).
+namespace blex
+
+priv const JS_RE_KWS: [str; 16] = [
+    "return", "case", "throw", "in", "instanceof", "typeof", "void", "delete",
+    "new", "yield", "await", "of", "else", "do", "export", "default",
+]
+
+priv fn match_rust_raw(b: [u8], i: u64) -> Option<(u64, u64)> {
+    let n = b.len()
+    if i > 0 && is_ident_b(b[i - 1]) {
+        return .None
+    }
+    let j = if i + 1 < n && (b[i] == 'b' || b[i] == 'c') && b[i + 1] == 'r' {
+        i + 2
+    } else if b[i] == 'r' {
+        i + 1
+    } else {
+        return .None
+    }
+    let hashes: u64 = 0
+    while j < n && b[j] == '#' {
+        hashes += 1
+        j += 1
+    }
+    if j < n && b[j] == '"' {
+        .Some((j, hashes))
+    } else {
+        .None
+    }
+}
+
+priv fn match_rust_char(b: [u8], i: u64) -> Option<u64> {
+    let n = b.len()
+    if i + 2 >= n || b[i] != '\'' {
+        return .None
+    }
+    let c1 = b[i + 1]
+    if c1 == '\\' {
+        let j = i + 2
+        while j < n && (j - i) <= 12 {
+            if b[j] == '\'' {
+                return .Some(j + 1)
+            }
+            if b[j] == '\n' {
+                return .None
+            }
+            j += 1
+        }
+        return .None
+    }
+    if c1 == '\n' || c1 == '\'' {
+        return .None
+    }
+    let char_len: u64 = if c1 < 0x80u8 {
+        1
+    } else if (c1 & 0xe0u8) == 0xc0u8 {
+        2
+    } else if (c1 & 0xf0u8) == 0xe0u8 {
+        3
+    } else if (c1 & 0xf8u8) == 0xf0u8 {
+        4
+    } else {
+        return .None
+    }
+    if i + 1 + char_len < n && b[i + 1 + char_len] == '\'' {
+        return .Some(i + 2 + char_len)
+    }
+    .None
+}
+
+priv fn is_js_re_kw(w: [u8]) -> bool {
+    let s = std.text.from_utf8_slice(w) catch { std.Malformed { .. } => return false }
+    for kw in JS_RE_KWS {
+        if kw == s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_js_regex(b: [u8], i: u64) -> Option<(u64, u64)> {
+    let n = b.len()
+    if i + 1 >= n || b[i] != '/' {
+        return .None
+    }
+    let nx = b[i + 1]
+    if nx == '/' || nx == '*' || nx == '\n' || nx == '\r' {
+        return .None
+    }
+    let j = i + 1
+    let in_cls = false
+    while j < n {
+        let c = b[j]
+        if c == '\n' || c == '\r' {
+            return .None
+        }
+        if c == '\\' {
+            if j + 1 >= n || b[j + 1] == '\n' || b[j + 1] == '\r' {
+                return .None
+            }
+            j += 2
+            continue
+        }
+        if c == '[' {
+            in_cls = true
+        } else if c == ']' {
+            in_cls = false
+        } else if c == '/' && !in_cls {
+            let cl = j
+            j += 1
+            while j < n && ((b[j] >= 'a' && b[j] <= 'z') || (b[j] >= 'A' && b[j] <= 'Z')) {
+                j += 1
+            }
+            return .Some((cl, j))
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn scan_rust_raw_body(b: [u8], qi: u64, hs: u64) -> (u64, u64) {
+    let n = b.len()
+    let j = qi + 1
+    let closed = false
+    while j < n {
+        if b[j] == '"' {
+            let ok = for h in 0..hs {
+                if j + 1 + h >= n || b[j + 1 + h] != '#' {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                closed = true
+                break
+            }
+        }
+        j += 1
+    }
+    let ep = if closed { j + 1 + hs } else { n }
+    (j, ep)
+}
+
+priv fn try_scan_cpp_raw(b: [u8], i: u64, blank: bool, mut out: std.bytes.Bytes) -> Option<u64> {
+    let n = b.len()
+    let p = i + 2
+    while p < n && (p - (i + 2)) <= 16 && b[p] != '(' && b[p] != '\n' {
+        p += 1
+    }
+    if p >= n || b[p] != '(' || (p - (i + 2)) > 16 {
+        return .None
+    }
+    let dlen = p - (i + 2)
+    let j = p + 1
+    let closed = false
+    while j + dlen + 1 < n {
+        if b[j] == ')' && std.bytes.eq(b[(j + 1)..(j + 1 + dlen)], b[(i + 2)..p]) && b[j + 1 + dlen] == '"' {
+            closed = true
+            break
+        }
+        j += 1
+    }
+    let ep = if closed { j + dlen + 2 } else { n }
+    emit_span(mut out, b, i, p + 1, if closed { j } else { n }, ep, blank)
+    .Some(ep)
+}
+
+priv fn scan_js_template(b: [u8], i: u64, blank: bool, mut out: std.bytes.Bytes) -> u64 {
+    let n = b.len()
+    out.push_byte('`')
+    let j = i + 1
+    while j < n {
+        let tc = b[j]
+        if tc == '\\' {
+            let e = std.num.min(n, j + 2)
+            if blank {
+                push_blanked(mut out, b, j, e)
+            } else {
+                out.push_bytes(b[j..e])
+            }
+            j = e
+            continue
+        }
+        if tc == '`' {
+            out.push_byte('`')
+            j += 1
+            break
+        }
+        if tc == '$' && j + 1 < n && b[j + 1] == '{' {
+            out.push_byte('$')
+            out.push_byte('{')
+            j = scan_c_family(b, j + 2, "js_ts", blank, true, mut out)
+            continue
+        }
+        out.push_byte(if blank && tc != '\n' { ' ' } else { tc })
+        j += 1
+    }
+    j
+}
+
+priv fn scan_c_family(b: [u8], start: u64, lang: str, blank: bool, stop_rb: bool, mut out: std.bytes.Bytes) -> u64 {
+    let n = b.len()
+    let i = start
+    let nested = lang == "rust" || lang == "kotlin"
+    let bdepth: u64 = 0
+    let last_tok: u8 = 0u8
+    while i < n {
+        let ch = b[i]
+        let nx = if i + 1 < n { b[i + 1] } else { 0u8 }
+        if stop_rb {
+            if ch == '{' {
+                bdepth += 1
+            } else if ch == '}' {
+                if bdepth == 0 {
+                    out.push_byte('}')
+                    return i + 1
+                }
+                bdepth -= 1
+            }
+        }
+        if (lang == "sql" && ch == '-' && nx == '-') || (lang != "sql" && ch == '/' && nx == '/') {
+            let j = find_nl(b, i)
+            push_blanked(mut out, b, i, j)
+            i = j
+            continue
+        }
+        if lang != "blood" && ch == '/' && nx == '*' {
+            let d: u64 = 1
+            let j = i + 2
+            while j < n && d > 0 {
+                if nested && j + 1 < n && b[j] == '/' && b[j + 1] == '*' {
+                    d += 1
+                    j += 2
+                } else if j + 1 < n && b[j] == '*' && b[j + 1] == '/' {
+                    d -= 1
+                    j += 2
+                } else {
+                    j += 1
+                }
+            }
+            push_blanked(mut out, b, i, j)
+            i = j
+            continue
+        }
+        if lang == "js_ts" && ch == '/' && last_tok == 0u8 {
+            if match_js_regex(b, i) is .Some((cl, ep)) {
+                emit_span(mut out, b, i, i + 1, cl, ep, blank)
+                last_tok = 2u8
+                i = ep
+                continue
+            }
+        }
+        if lang == "blood" && ch == 'r' && nx == '"' && (i == 0 || !is_ident_b(b[i - 1])) {
+            let j = i + 2
+            while j < n && b[j] != '"' {
+                j += 1
+            }
+            let ep = std.num.min(n, j + 1)
+            emit_span(mut out, b, i, i + 2, j, ep, blank)
+            i = ep
+            continue
+        }
+        if lang == "rust" {
+            if match_rust_raw(b, i) is .Some((qi, hs)) {
+                let (j, ep) = scan_rust_raw_body(b, qi, hs)
+                emit_span(mut out, b, i, qi + 1, j, ep, blank)
+                i = ep
+                continue
+            }
+            if ch == '\'' {
+                if match_rust_char(b, i) is .Some(ep) {
+                    emit_span(mut out, b, i, i + 1, ep - 1, ep, blank)
+                    i = ep
+                    continue
+                }
+                out.push_byte(ch)
+                i += 1
+                continue
+            }
+        }
+        if lang == "cpp" && ch == 'R' && nx == '"' && (i == 0 || !is_ident_b(b[i - 1])) {
+            if try_scan_cpp_raw(b, i, blank, mut out) is .Some(ep) {
+                i = ep
+                continue
+            }
+        }
+        if lang == "js_ts" && ch == '`' {
+            i = scan_js_template(b, i, blank, mut out)
+            last_tok = 2u8
+            continue
+        }
+        if lang == "go" && ch == '`' {
+            let j = i + 1
+            while j < n && b[j] != '`' {
+                j += 1
+            }
+            let ep = std.num.min(n, j + 1)
+            emit_span(mut out, b, i, i + 1, j, ep, blank)
+            i = ep
+            continue
+        }
+        if (lang == "kotlin" || lang == "java" || lang == "blood")
+            && ch == '"'
+            && i + 2 < n
+            && b[i + 1] == '"'
+            && b[i + 2] == '"'
+        {
+            let j = i + 3
+            while j + 2 < n && !(b[j] == '"' && b[j + 1] == '"' && b[j + 2] == '"') {
+                j += 1
+            }
+            let cl = j + 2 < n && b[j] == '"' && b[j + 1] == '"' && b[j + 2] == '"'
+            emit_span(mut out, b, i, i + 3, if cl { j } else { n }, if cl { j + 3 } else { n }, blank)
+            i = if cl { j + 3 } else { n }
+            continue
+        }
+        if ch == '"' || ch == '\'' {
+            let j = i + 1
+            while j < n {
+                if lang == "sql" {
+                    if b[j] == ch {
+                        if j + 1 < n && b[j + 1] == ch {
+                            j += 2
+                            continue
+                        }
+                        break
+                    }
+                } else {
+                    if b[j] == '\\' {
+                        j = std.num.min(n, j + 2)
+                        continue
+                    }
+                    if b[j] == ch {
+                        break
+                    }
+                    if b[j] == '\n' && lang != "rust" && lang != "js_ts" {
+                        break
+                    }
+                }
+                j += 1
+            }
+            let cl = j < n && b[j] == ch
+            let ep = if cl { j + 1 } else { j }
+            emit_span(mut out, b, i, i + 1, j, ep, blank)
+            last_tok = 2u8
+            i = ep
+            continue
+        }
+        if lang == "js_ts" && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$') {
+            let j = i + 1
+            while j < n && (is_ident_b(b[j]) || b[j] == '$') {
+                j += 1
+            }
+            out.push_bytes(b[i..j])
+            last_tok = if last_tok != 3u8 && is_js_re_kw(b[i..j]) { 0u8 } else { 1u8 }
+            i = j
+            continue
+        }
+        if lang == "js_ts" && ch >= '0' && ch <= '9' {
+            let j = i + 1
+            while j < n && (is_ident_b(b[j]) || b[j] == '.') {
+                j += 1
+            }
+            out.push_bytes(b[i..j])
+            last_tok = 2u8
+            i = j
+            continue
+        }
+        if lang == "js_ts" && !is_ws_b(ch) {
+            last_tok = if ch == ')' || ch == ']' {
+                2u8
+            } else if ch == '.' {
+                3u8
+            } else {
+                0u8
+            }
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    i
+}

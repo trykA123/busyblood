@@ -260,23 +260,25 @@ export function runAstraR1Regressions(ctx: ConformanceCtx): void {
     check(rBdiffP.rc === 0 && rBdiffP.out.trim().split("\t").length === 5, "bdiff_porcelain", rBdiffP.out);
     check(rBdiffS.rc === 0 && rBdiffS.out.trim().split("\t").length === 5, "bdiff_stat_tsv", rBdiffS.out);
 
-    // busyblood cheatsheet, list, for, and capability inventory sync (21 binaries in v0.2.0)
+    // busyblood cheatsheet, list, for, and capability inventory sync (22 binaries)
     const rBbC = run("busyblood", ["--cheatsheet"]);
     const rBbL = run("busyblood", ["--list", "--json"]);
     const jBbL = jsonOf(rBbL, "bb_list");
     const rBbF = run("busyblood", ["for", ".yml", "--json"]);
     const toolsList: any[] = jBbL?.tools ?? [];
     const byName = (nm: string) => toolsList.find((x: any) => x.name === nm);
-    check(rBbC.rc === 0 && rBbC.out.includes("bjsonl") && rBbC.out.includes("bpty") && rBbC.out.includes("bdeps") && rBbC.out.includes("bwatch")
-      && rBbL.rc === 0 && toolsList.length === 21
+    check(rBbC.rc === 0 && rBbC.out.includes("bjsonl") && rBbC.out.includes("bpty") && rBbC.out.includes("bdeps") && rBbC.out.includes("bwatch") && rBbC.out.includes("bslot")
+      && rBbL.rc === 0 && toolsList.length === 22
       && byName("bsql")?.caps?.includes("Random") && byName("barc")?.caps?.includes("Random")
-      && byName("bpty")?.caps?.includes("Process") && !toolsList.some((x: any) => x.caps?.includes("Net"))
-      && toolsList.filter((x: any) => x.caps?.includes("Process")).length === 1
+      && byName("bpty")?.caps?.includes("Process") && byName("bslot")?.caps?.includes("Process")
+      && !toolsList.some((x: any) => x.caps?.includes("Net"))
+      && toolsList.filter((x: any) => x.caps?.includes("Process")).length === 2
       && rBbF.rc === 0 && jsonOf(rBbF, "bb_for")?.tool === "byq", "busyblood_caps_and_router", rBbL.out);
     check(jsonOf(run("busyblood", ["for", ".jsonl", "--json"]), "bb_for_jsonl")?.tool === "bjsonl", "bb_for_jsonl");
     check(jsonOf(run("busyblood", ["for", "Cargo.lock", "--json"]), "bb_for_deps")?.tool === "bdeps", "bb_for_deps");
     check(jsonOf(run("busyblood", ["for", "pty", "--json"]), "bb_for_pty")?.tool === "bpty", "bb_for_pty");
     check(jsonOf(run("busyblood", ["for", "watch", "--json"]), "bb_for_watch")?.tool === "bwatch", "bb_for_watch");
+    check(jsonOf(run("busyblood", ["for", "slot", "--json"]), "bb_for_slot")?.tool === "bslot", "bb_for_slot");
   }
 
   // F. Phase 1b v0.2.0 expansion conformance: bjsonl, bpty, bdeps (+ bmermaid check), bwatch
@@ -350,5 +352,18 @@ export function runAstraR1Regressions(ctx: ConformanceCtx): void {
     const rWLive = spawnSync("sh", ["-c", `(sleep 0.04; printf ok > "${wDir}/hit.txt") & "${ctx.binDir}/bwatch" --timeout 2000 --debounce 20 --json "${wDir}"; rc=$?; wait; exit $rc`], { encoding: "utf8", timeout: 5000 });
     const jWLive = (() => { try { return JSON.parse(rWLive.stdout); } catch { return null; } })();
     check(rWLive.status === 0 && jWLive?.ok === true && (jWLive?.events ?? []).some((e: any) => e.path?.endsWith("/hit.txt")), "bwatch_live_event", rWLive.stdout + rWLive.stderr);
+
+    // bslot: status --json, drop-in mode, exit propagation, invalid bucket rc=2, missing command rc=127
+    const rSlotSt = run("bslot", ["status", "--json"]);
+    const jSlotSt = jsonOf(rSlotSt, "bslot_status");
+    check(rSlotSt.rc === 0 && jSlotSt?.ok === true && jSlotSt?.cpus >= 1 && jSlotSt?.recommended_jobs?.heavy >= 1, "bslot_status", rSlotSt.out);
+    const rSlotDrop = run("bslot", ["/bin/sh", "-c", "exit 7"]);
+    check(rSlotDrop.rc === 7, "bslot_dropin_exit", `rc=${rSlotDrop.rc}`);
+    const rSlotJson = run("bslot", ["run", "--no-cgroup", "--bucket", "micro", "--json", "--", "/bin/true"]);
+    const jSlotJson = jsonOf(rSlotJson, "bslot_run_json");
+    check(rSlotJson.rc === 0 && jSlotJson?.ok === true && jSlotJson?.bucket === "micro" && jSlotJson?.cgroup_used === false, "bslot_run_json", rSlotJson.out);
+    check(run("bslot", ["run", "--bucket", "bogus", "--json", "--", "/bin/true"]).rc === 2, "bslot_bad_bucket");
+    const rSlotMiss = run("bslot", ["run", "--no-cgroup", "--json", "--", "no_such_bslot_bin_99182"]);
+    check(rSlotMiss.rc === 127 && jsonOf(rSlotMiss, "bslot_missing_bin")?.code === "io_not_found", "bslot_missing_bin", rSlotMiss.out);
   }
 }

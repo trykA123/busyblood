@@ -1,0 +1,177 @@
+/// Unit tests for `bui_tokens`: House Night/Day contrast, sRGB/linear-light conversion,
+/// springs, cubic-bezier tweens, reduced motion, and zero-frames-at-rest `FrameClock`.
+namespace bui_tokens
+
+test "House Night and Day palettes pass WCAG contrast and opaque divider invariants" {
+    let night = Palette.night()
+    let day = Palette.day()
+
+    assert Palette.for_mode(.Night) == night
+    assert Palette.for_mode(.Day) == day
+
+    // Structural dividers must stay fully opaque under linear-light compositing.
+    assert night.link.is_opaque()
+    assert night.rim.is_opaque()
+    assert day.link.is_opaque()
+    assert day.rim.is_opaque()
+    assert !night.shade.is_opaque()
+    assert !day.shade.is_opaque()
+
+    // Night text contrast against page, frame, card, and selected surfaces.
+    assert contrast_ratio(night.ink, night.background) >= 7.0
+    assert contrast_ratio(night.soft, night.background) >= 5.6
+    assert contrast_ratio(night.mute, night.background) >= 4.5
+    assert contrast_ratio(night.mute, night.selected) >= 4.5
+    assert contrast_ratio(night.on_primary, night.primary) >= 4.5
+
+    // Day text contrast against page, frame, hover, and selected surfaces.
+    assert contrast_ratio(day.ink, day.background) >= 7.0
+    assert contrast_ratio(day.soft, day.background) >= 5.6
+    assert contrast_ratio(day.mute, day.background) >= 4.5
+    assert contrast_ratio(day.mute, day.selected) >= 4.5
+    assert contrast_ratio(day.on_primary, day.primary) >= 4.5
+}
+
+test "sRGB to linear-light round-trip, ANSI palettes, and layout scales are exact" {
+    let rgb = hex_to_rgb8(0x8fb0ffu32)
+    assert rgb.r == 0x8fu8 && rgb.g == 0xb0u8 && rgb.b == 0xffu8
+
+    assert srgb_channel_to_linear(0.0) == 0.0
+    assert (srgb_channel_to_linear(1.0) - 1.0).abs() < 0.0001
+    let mid_lin = srgb_channel_to_linear(0.5)
+    assert mid_lin > 0.21 && mid_lin < 0.22
+    assert (linear_channel_to_srgb(mid_lin) - 0.5).abs() < 0.0005
+
+    let lin = TokenColor.opaque(0x101116u32).to_linear()
+    assert lin.a == 1.0
+    assert lin.r >= 0.0 && lin.b > lin.r
+
+    let ansi_n = AnsiPalette.for_mode(.Night)
+    let ansi_d = AnsiPalette.for_mode(.Day)
+    assert ansi_n.c0.hex == 0x212430u32 && ansi_n.c15.hex == 0xf0f0f1u32
+    assert ansi_d.c0.hex == 0x17171au32 && ansi_d.c15.hex == 0x72747bu32
+
+    let sp = SpacingScale.house()
+    assert sp.xs == 4.0 && sp.sm == 8.0 && sp.section == 48.0
+    let rd = RadiusScale.house()
+    assert rd.control == 8.0 && rd.float_radius == 20.0
+    assert nested_radius(16.0, 4.0) == 12.0
+    assert nested_radius(6.0, 10.0) == 0.0
+
+    let ts = TypeScale.dense_tool()
+    assert ts.body.size_px == 13.0 && ts.answer.size_px == 30.0
+    assert ts.answer.size_px >= ts.body.size_px * 2.0
+}
+
+test "critically damped springs converge without overshoot and support interruption" {
+    let lead = SpringSpec.leading()
+    let trail = SpringSpec.trailing()
+    assert (lead.damping() - 2.0 * std.f32.sqrt(620.0)).abs() < 0.01
+    assert lead.stiffness > trail.stiffness
+
+    let s = SpringState.at(0.0)
+    assert s.is_settled()
+    s.set_target(100.0, false)
+    assert !s.is_settled()
+
+    let max_pos: f32 = 0.0
+    let steps: u64 = 0u64
+    let moving = true
+    while moving && steps < 300u64 {
+        moving = s.step(lead, 1.0 / 60.0, false)
+        if s.pos > max_pos {
+            max_pos = s.pos
+        }
+        steps += 1u64
+    }
+    assert !moving
+    assert s.pos == 100.0 && s.vel == 0.0
+    assert max_pos <= 100.05
+
+    // Interrupt mid-flight: velocity is preserved rather than reset to zero.
+    let inter = SpringState.at(0.0)
+    inter.set_target(200.0, false)
+    let _ = inter.step(SpringSpec.panel(), 0.05, false)
+    let mid_vel = inter.vel
+    assert mid_vel > 10.0
+    inter.set_target(50.0, false)
+    assert inter.vel == mid_vel
+
+    // Reduced motion jumps immediately in 1 step with zero velocity.
+    let rm = SpringState.at(0.0)
+    rm.set_target(120.0, true)
+    assert rm.pos == 120.0 && rm.vel == 0.0
+    assert !rm.step(lead, 0.016, true)
+
+    // Liquid spring stays within <= 3% overshoot.
+    let liq = SpringState.at(0.0)
+    liq.set_target(100.0, false)
+    let liq_max: f32 = 0.0
+    let liq_moving = true
+    let liq_steps: u64 = 0u64
+    while liq_moving && liq_steps < 300u64 {
+        liq_moving = liq.step(SpringSpec.liquid(), 1.0 / 60.0, false)
+        if liq.pos > liq_max {
+            liq_max = liq.pos
+        }
+        liq_steps += 1u64
+    }
+    assert !liq_moving
+    assert liq_max <= 103.0
+}
+
+test "cubic-bezier easing curves are monotonic with exact endpoints" {
+    assert ease_house_tween(0.0) == 0.0
+    assert ease_house_tween(1.0) == 1.0
+    assert ease_theme_reveal(0.0) == 0.0
+    assert ease_theme_reveal(1.0) == 1.0
+
+    let prev = ease_house_tween(0.0)
+    for i in 1..=10 {
+        let t = i.to_f32() / 10.0
+        let cur = ease_house_tween(t)
+        assert cur >= prev
+        prev = cur
+    }
+    assert ease_theme_reveal(0.5) > 0.7
+}
+
+test "FrameClock emits zero wakeups at rest and respects reduced motion" {
+    let base: u64 = 1_000_000_000u64
+    let clk = FrameClock.new(base, 60u32, false)
+    assert !clk.is_animating()
+    assert clk.next_wake_ns() == .None
+
+    // Rollback timestamp is ignored monotonically.
+    assert clk.advance(base - 100u64) == 0.0
+    assert clk.now_ns == base
+
+    // Advance before arming a 160 ms finder transition.
+    let dt = clk.advance(base + 16_000_000u64)
+    assert dt > 0.015 && dt < 0.017
+    clk.arm_for_ms(DURATION_FINDER_MS)
+    assert clk.is_animating()
+    assert clk.next_wake_ns() is .Some(_)
+
+    // After 160 ms deadline passes, clock returns to rest (0 idle wakeups).
+    let _ = clk.advance(base + 200_000_000u64)
+    assert !clk.is_animating()
+    assert clk.next_wake_ns() == .None
+
+    // Active spring keeps clock awake until settled, then stops cleanly.
+    clk.set_spring_active(true)
+    assert clk.is_animating()
+    clk.set_spring_active(false)
+    assert !clk.is_animating()
+    assert clk.next_wake_ns() == .None
+
+    // Reduced motion immediately disarms and completes tween progress to 1.0.
+    clk.arm_for_ms(DURATION_PANEL_MS)
+    assert clk.is_animating()
+    clk.set_reduced_motion(true)
+    assert !clk.is_animating()
+    assert clk.next_wake_ns() == .None
+    assert FrameClock.progress(base, base + 10_000_000u64, DURATION_PANEL_MS, true) == 1.0
+    let half = FrameClock.progress(base, base + 80_000_000u64, DURATION_FINDER_MS, false)
+    assert (half - 0.5).abs() < 0.01
+}

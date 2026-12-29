@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Cross-CLI black-box conformance suite for all 17 busyblood / blood-agent-tools binaries.
+# Cross-CLI black-box conformance suite for all 17 busyblood binaries.
 # Covers all 10 categories from SPEC.md plus Astra R1 regression checks.
 # Never uses `exec` so the EXIT trap always cleans up TMP_ROOT.
 # Usage: sh scripts/conformance-check.sh [BIN_DIR]
@@ -22,4 +22,4 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-bun "$SCRIPT_DIR/conformance-suite.ts" "$BIN_DIR" "$TMP_ROOT"
+BSLOT_CACHE_DIR="$TMP_ROOT/bslot-cache" bun "$SCRIPT_DIR/conformance-suite.ts" "$BIN_DIR" "$TMP_ROOT"

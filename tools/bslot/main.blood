@@ -1,0 +1,336 @@
+/// CLI entry point for `bslot`: adaptive build slot scheduler and drop-in `cargo-slot` v2 replacement.
+namespace bslot
+
+@derive(Eq)
+priv enum CliAction {
+    Help,
+    Version { as_json: bool },
+    Status { as_json: bool, budget: bcore.OutputBudget },
+    Run { opts: RunOptions },
+}
+
+@cold
+priv fn help_text() -> str {
+    "bslot - adaptive PSI/RAM-aware bucketed build slot scheduler (cargo-slot v2)\n\n"
+        .concat("USAGE:\n")
+        .concat("  bslot status [--json] [--lines N] [--max-bytes N] [--quiet]\n")
+        .concat("  bslot run [OPTIONS] [--] <CMD> [ARGS...]\n")
+        .concat("  bslot <CMD> [ARGS...]          (drop-in cargo-slot mode)\n")
+        .concat("  bslot -- <CMD> [ARGS...]       (drop-in mode for commands starting with '-')\n\n")
+        .concat("RUN OPTIONS:\n")
+        .concat("  --bucket micro|med|heavy       Override auto-classified resource bucket\n")
+        .concat("  --ram-mb N                     Override estimated RAM footprint / MemoryHigh (MiB)\n")
+        .concat("  --jobs N                       Override CARGO_BUILD_JOBS (>= 1)\n")
+        .concat("  --max-wait-secs N              Max wait for slot admission (default: 3000; exit 200 on timeout)\n")
+        .concat("  --no-cgroup                    Skip systemd-run cgroup v2 scope (use nice/ionice fallback)\n")
+        .concat("  --json                         Emit compact JSON summary/error output\n")
+        .concat("  --quiet                        Suppress non-error wait notices\n")
+        .concat("  -V, --version                  Print version information\n")
+        .concat("  -h, --help                     Show this help message\n")
+}
+
+priv fn make_dropin_run(args: [str], start: u64) -> CliAction fails { bcore.FlagError } {
+    if start >= args.len() {
+        fail bcore.FlagError { msg: "missing command to execute" }
+    }
+    let program = args[start].clone()
+    if program.is_empty() {
+        fail bcore.FlagError { msg: "command program must not be empty" }
+    }
+    let prog_args: Vec<str> = Vec.with_capacity(args.len() - start - 1)
+    for i in (start + 1)..args.len() {
+        prog_args.push(args[i].clone())
+    }
+    .Run {
+        opts: RunOptions {
+            bucket_opt: .None,
+            ram_mb_opt: .None,
+            jobs_opt: .None,
+            max_wait_secs: DEFAULT_MAX_WAIT_SECS,
+            no_cgroup: false,
+            as_json: false,
+            quiet: false,
+            program,
+            prog_args,
+        },
+    }
+}
+
+priv fn parse_status_args(args: Vec<str>, start: u64) -> CliAction fails { bcore.FlagError } {
+    let ver_opt = bcore.scan_version_flag(args.view_of(), start)?
+    if ver_opt is .Some(vjson) {
+        return .Version { as_json: vjson }
+    }
+    let cur = bcore.ArgCursor.from_index(args, start)
+    let as_json = false
+    let budget = bcore.OutputBudget.default()
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "-h" || name == "--help" {
+                    bcore.reject_flag_value(name, inline)?
+                    return .Help
+                } else if name == "--json" {
+                    as_json = bcore.parse_bool_flag("--json", move inline)?
+                } else if budget.parse_flag(mut cur, name, inline.clone())? {
+                    ()
+                } else {
+                    fail bcore.FlagError { msg: "unknown option '$name' for 'status'" }
+                }
+            },
+            .Pos { value, after_dd: _ } => {
+                fail bcore.FlagError { msg: "unexpected argument '$value' for 'status'" }
+            },
+        }
+    }
+    .Status { as_json, budget }
+}
+
+priv fn parse_run_args(args: Vec<str>, start: u64) -> CliAction fails { bcore.FlagError } {
+    let bucket_opt: Option<bsched.Bucket> = .None
+    let ram_mb_opt: Option<u64> = .None
+    let jobs_opt: Option<u32> = .None
+    let max_wait_secs: u64 = DEFAULT_MAX_WAIT_SECS
+    let no_cgroup = false
+    let as_json = false
+    let quiet = false
+    let i: u64 = start
+    let n = args.len()
+
+    // Parse bslot run options ONLY until `--` or the first positional `<CMD>`.
+    while i < n {
+        let raw = args[i]
+        if raw == "--" {
+            i += 1
+            break
+        }
+        if !raw.starts_with("-") || raw == "-" {
+            break
+        }
+        let (name, inline): (str, Option<str>) = match bcore.split_flag_eq(raw) {
+            .Some((k, v)) => (k, .Some(v)),
+            .None => (raw.clone(), .None),
+        }
+        if name == "-h" || name == "--help" {
+            bcore.reject_flag_value(name, inline)?
+            return .Help
+        } else if name == "-V" || name == "--version" {
+            bcore.reject_flag_value(name, inline)?
+            let vjson = as_json || compute_json_error_hint(args.view_of())
+            return .Version { as_json: vjson }
+        } else if name == "--json" {
+            as_json = bcore.parse_bool_flag("--json", move inline)?
+        } else if name == "--no-cgroup" {
+            no_cgroup = bcore.parse_bool_flag("--no-cgroup", move inline)?
+        } else if name == "--quiet" {
+            quiet = bcore.parse_bool_flag("--quiet", move inline)?
+        } else if name == "--bucket" {
+            let val = bcore.take_flag_value(args.view_of(), mut i, "--bucket", move inline)?
+            let .Some(b) = bsched.Bucket.parse(val) else {
+                fail bcore.FlagError { msg: "invalid --bucket '$val': expected micro, med, or heavy" }
+            }
+            bucket_opt = .Some(b)
+        } else if name == "--ram-mb" {
+            let val = bcore.take_flag_value(args.view_of(), mut i, "--ram-mb", move inline)?
+            let v = bcore.parse_u64_flag("--ram-mb", val)?
+            if v == 0u64 || v > 16_777_216u64 {
+                fail bcore.FlagError { msg: "--ram-mb must be between 1 and 16777216" }
+            }
+            ram_mb_opt = .Some(v)
+        } else if name == "--jobs" {
+            let val = bcore.take_flag_value(args.view_of(), mut i, "--jobs", move inline)?
+            let v = bcore.parse_u64_flag("--jobs", val)?
+            if v == 0u64 || v > 1024u64 {
+                fail bcore.FlagError { msg: "--jobs must be between 1 and 1024" }
+            }
+            jobs_opt = .Some(v.to_u32())
+        } else if name == "--max-wait-secs" {
+            let val = bcore.take_flag_value(args.view_of(), mut i, "--max-wait-secs", move inline)?
+            let v = bcore.parse_u64_flag("--max-wait-secs", val)?
+            if v > 86_400u64 {
+                fail bcore.FlagError { msg: "--max-wait-secs must be <= 86400" }
+            }
+            max_wait_secs = v
+        } else {
+            fail bcore.FlagError { msg: "unknown option '$name' for 'run'" }
+        }
+        i += 1
+    }
+
+    if i >= n {
+        fail bcore.FlagError { msg: "missing command after 'run' (pass '<CMD> [ARGS...]' or '-- <CMD> [ARGS...]')" }
+    }
+    let program = args[i].clone()
+    if program.is_empty() {
+        fail bcore.FlagError { msg: "command program must not be empty" }
+    }
+    let prog_args: Vec<str> = Vec.with_capacity(n - i - 1)
+    for k in (i + 1)..n {
+        prog_args.push(args[k].clone())
+    }
+    .Run {
+        opts: RunOptions {
+            bucket_opt,
+            ram_mb_opt,
+            jobs_opt,
+            max_wait_secs,
+            no_cgroup,
+            as_json,
+            quiet,
+            program,
+            prog_args,
+        },
+    }
+}
+
+/// Parses `bslot` CLI arguments supporting `status`, `run`, standard flags, and 100% drop-in `cargo-slot <cmd...>`.
+pub fn parse_cli_args(args: Vec<str>) -> CliAction fails { bcore.FlagError } {
+    if args.is_empty() {
+        fail bcore.FlagError { msg: "missing command or subcommand ('status', 'run', or '<CMD> [ARGS...]')" }
+    }
+    let first = args[0]
+
+    // Subcommands checked first.
+    if first == "status" {
+        return parse_status_args(args, 1)?
+    }
+    if first == "run" {
+        return parse_run_args(args, 1)?
+    }
+    if first == "help" {
+        return .Help
+    }
+    if first == "--" {
+        return make_dropin_run(args.view_of(), 1)?
+    }
+
+    // Drop-in cargo-slot mode: any non-flag first token is executed verbatim with ZERO flag interception!
+    if !first.starts_with("-") || first == "-" {
+        return make_dropin_run(args.view_of(), 0)?
+    }
+
+    // Top-level flags (`--help`, `-h`, `--version`, `-V`, `--json --version`, etc.).
+    let ver_opt = bcore.scan_version_flag(args.view_of(), 0)?
+    if ver_opt is .Some(vjson) {
+        return .Version { as_json: vjson }
+    }
+    if first == "-h" || first == "--help" {
+        return .Help
+    }
+    if first.starts_with("-h=") || first.starts_with("--help=") {
+        fail bcore.FlagError { msg: "--help does not take a value" }
+    }
+    fail bcore.FlagError { msg: "unknown option '$first' (use '--' before commands starting with '-')" }
+}
+
+priv fn compute_json_error_hint(args: [str]) -> bool {
+    if args.is_empty() {
+        return false
+    }
+    let first = args[0]
+    if first == "status" {
+        return bcore.prescan_json(args, 1)
+    }
+    if first == "run" {
+        // Only prescan bslot run flags before the child command starts.
+        let on = false
+        for i in 1..args.len() {
+            let a = args[i]
+            if a == "--" || !a.starts_with("-") || a == "-" {
+                break
+            }
+            if a == "--json" || a == "--json=true" {
+                on = true
+            } else if a == "--json=false" {
+                on = false
+            }
+        }
+        return on
+    }
+    if first.starts_with("-") && first != "--" && first != "-" {
+        return bcore.prescan_json(args, 0)
+    }
+    false
+}
+
+/// Executes `bslot` with explicit arguments (excluding argv[0]).
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let json_hint = compute_json_error_hint(args.view_of())
+    let action = parse_cli_args(args) catch {
+        e => return bio.emit_cli_error("bslot", json_hint, "usage_error", e.msg, .None, 2u8),
+    }
+
+    match action {
+        .Help => bio.write_stdout("bslot", help_text()),
+        .Version { as_json } => {
+            let arch = bcore.cpu_arch_name(std.os.host_arch_raw())
+            bio.write_stdout("bslot", bcore.format_version_output("bslot", bcore.TOOLKIT_VERSION, arch, as_json))
+        },
+        .Status { as_json, budget } => {
+            let snap = read_host_snapshot() catch {
+                bsched.ParseError { field, msg } => {
+                    return bio.emit_cli_error("bslot", as_json, "parse_error", "${field}: ${msg}", .None, 1u8)
+                },
+                ioe => {
+                    return bio.emit_cli_error("bslot", as_json, bcore.io_error_code(ioe.kind), bcore.format_io_error(ioe), .Some(ioe.path), 1u8)
+                },
+            }
+            snap.cgroup_available = probe_cgroup_usable(std.sys.Process.pid(), std.time.wall_ns())
+            let cache_dir = resolve_cache_dir() catch {
+                ioe => return bio.emit_cli_error("bslot", as_json, bcore.io_error_code(ioe.kind), bcore.format_io_error(ioe), .None, 1u8),
+            }
+            let probes = scan_locks(cache_dir, "")
+            let st = build_budget_state(probes.view_of(), snap.mem)
+            if as_json {
+                match format_status_json(snap, probes.view_of(), st, budget) {
+                    .Ok(s) => return bio.write_stdout("bslot", s),
+                    .Err(msg) => return bio.emit_cli_error("bslot", true, "io_limit", msg, .None, 2u8),
+                }
+            }
+            let (bounded, _) = budget.apply_text(format_status_text(snap, probes.view_of(), st))
+            bio.write_stdout("bslot", bounded)
+        },
+        .Run { opts } => {
+            let as_json = opts.as_json
+            let quiet = opts.quiet
+            let target_prog = opts.program.clone()
+            let outcome = execute_run(opts) catch {
+                bsched.ParseError { field, msg } => {
+                    return bio.emit_cli_error("bslot", as_json, "parse_error", "${field}: ${msg}", .None, 1u8)
+                },
+                ioe => {
+                    let code = bcore.io_error_code(ioe.kind)
+                    let rc: u8 = if ioe.kind == .NotFound { 127u8 } else if ioe.kind == .Denied { 126u8 } else { 1u8 }
+                    let p: Option<str> = if ioe.path.is_empty() { .Some(target_prog) } else { .Some(ioe.path.clone()) }
+                    return bio.emit_cli_error("bslot", as_json, code, bcore.format_io_error(ioe), p, rc)
+                },
+            }
+            if outcome.timed_out_wait {
+                if as_json {
+                    return bio.emit_cli_error(
+                        "bslot", true, "slot_timeout",
+                        "timed out waiting for ${outcome.bucket.as_str()} slot (${outcome.wait_reason})",
+                        .None, TIMEOUT_EXIT_CODE,
+                    )
+                }
+                if !quiet {
+                    std.sys.Stdio.eprintln("bslot: timed out waiting for ${outcome.bucket.as_str()} slot (${outcome.wait_reason})")
+                }
+                return TIMEOUT_EXIT_CODE
+            }
+            if as_json {
+                let wr = bio.write_stdout("bslot", format_run_json(outcome))
+                if wr != 0u8 { return wr }
+            }
+            outcome.exit_code
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live } {
+        run_cli(std.os.args())
+    }
+}

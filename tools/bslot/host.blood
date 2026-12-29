@@ -1,0 +1,476 @@
+/// Host telemetry readers, cgroup/nice command builder, sccache basedir resolver, and JSONL history writer.
+namespace bslot
+
+/// Live host snapshot read from `/proc`, `/sys`, and systemd user bus availability.
+@derive(Eq, Show)
+pub struct HostSnapshot {
+    pub cpus: u32,
+    pub psi_mem: bsched.PsiSample,
+    pub psi_cpu: bsched.PsiSample,
+    pub mem: bsched.MemSample,
+    pub cgroup_available: bool,
+}
+
+/// Compact telemetry record appended to `~/.cache/bslot/history.jsonl` (zero secrets/args).
+@derive(Eq, Show)
+pub struct HistoryRecord {
+    pub ts_rfc3339: str,
+    pub ts_ms: i64,
+    pub bucket: bsched.Bucket,
+    pub slot_name: str,
+    pub jobs: u32,
+    pub wait_ms: u64,
+    pub duration_ms: u64,
+    pub exit_code: u8,
+    pub psi_before: bsched.PsiSample,
+    pub mem_avail_mb_before: u64,
+    pub swap_used_pct_before: u32,
+    pub cgroup_used: bool,
+}
+
+priv fn read_cpu_count() -> u32 needs { std.sys.Fs } fails { std.sys.IoError, bsched.ParseError } {
+    let sys_res: Result<str, std.sys.IoError> = try {
+        bio.read_file_text_bounded("/sys/devices/system/cpu/online", 4_096u64) catch {
+            bcore.StreamLimitError { .. } => fail std.sys.io(.Invalid, "/sys/devices/system/cpu/online"),
+            std.Malformed { .. } => fail std.sys.io(.Invalid, "/sys/devices/system/cpu/online"),
+            e => fail e,
+        }
+    }
+    match sys_res {
+        .Ok(txt) => return bsched.parse_cpu_online(txt)?,
+        .Err(_) => (),
+    }
+    let cpuinfo = bio.read_file_text_bounded("/proc/cpuinfo", 262_144u64) catch {
+        bcore.StreamLimitError { .. } => fail std.sys.io(.Invalid, "/proc/cpuinfo"),
+        std.Malformed { .. } => fail std.sys.io(.Invalid, "/proc/cpuinfo"),
+        e => fail e,
+    }
+    bsched.parse_cpuinfo_count(cpuinfo)?
+}
+
+priv fn read_proc_text(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    bio.read_file_text_bounded(path, max_bytes) catch {
+        bcore.StreamLimitError { .. } => fail std.sys.io(.Invalid, path),
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
+        e => fail e,
+    }
+}
+
+/// Fast static check for `systemd-run` binary and user systemd runtime socket presence.
+pub fn detect_cgroup_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which("systemd-run", .BinaryOnly).is_none() {
+        return false
+    }
+    let .Some(rt_dir) = std.sys.Env.var("XDG_RUNTIME_DIR") else {
+        return false
+    }
+    if rt_dir.is_empty() {
+        return false
+    }
+    let priv_sock = std.path.join(std.path.join(rt_dir, "systemd"), "private")
+    let has_priv = std.sys.Fs.exists(priv_sock) catch { std.sys.IoError { .. } => false }
+    if has_priv {
+        return true
+    }
+    let bus_sock = std.path.join(rt_dir, "bus")
+    std.sys.Fs.exists(bus_sock) catch { std.sys.IoError { .. } => false }
+}
+
+/// Live-verifies that `systemd-run --user --scope` can actually start a transient scope in the
+/// current environment/sandbox (failing closed to `false` when the user bus is stale or blocked).
+pub fn probe_cgroup_usable(
+    pid: u32,
+    nonce: i64,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !detect_cgroup_available() {
+        return false
+    }
+    let .Some(sr_bin) = std.sys.which("systemd-run", .BinaryOnly) else {
+        return false
+    }
+    let .Some(true_bin) = std.sys.which("true", .BinaryOnly) else {
+        return false
+    }
+    let unit = "bslot-probe-${pid}-${nonce}.scope"
+    let cmd = std.sys.Command {
+        program: sr_bin,
+        args: ["--quiet", "--user", "--scope", "--unit=${unit}", "--slice=background.slice", "--", true_bin],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 2_000_000_000u64,
+        raw_win_args: .None,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0u8 }
+}
+
+/// Reads live `/proc/pressure/memory`, `/proc/pressure/cpu`, `/proc/meminfo`, and CPU count.
+/// Fails closed if `/proc/pressure/memory` or `/proc/meminfo` is missing or malformed.
+pub fn read_host_snapshot() -> HostSnapshot needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bsched.ParseError } {
+    let mem_txt = read_proc_text("/proc/meminfo", 262_144u64)?
+    let mem = bsched.parse_meminfo(mem_txt)?
+    let psi_mem_txt = read_proc_text("/proc/pressure/memory", 65_536u64)?
+    let psi_mem = bsched.parse_psi_memory(psi_mem_txt)?
+    let psi_cpu_res: Result<str, std.sys.IoError> = try { read_proc_text("/proc/pressure/cpu", 65_536u64)? }
+    let psi_cpu = match psi_cpu_res {
+        .Ok(txt) => bsched.parse_psi_cpu(txt)?,
+        .Err(ioe) => {
+            if ioe.kind == .NotFound {
+                bsched.PsiSample.calm()
+            } else {
+                fail ioe
+            }
+        },
+    }
+    let cpus = read_cpu_count()?
+    let cgroup_available = detect_cgroup_available()
+    HostSnapshot {
+        cpus,
+        psi_mem,
+        psi_cpu,
+        mem,
+        cgroup_available,
+    }
+}
+
+/// Resolves the cgroup v2 directory path for a transient user `background.slice` scope, if available.
+pub fn resolve_scope_cgroup_dir(unit_name: str) -> Option<str> needs { std.sys.Fs } {
+    if unit_name.is_empty() {
+        return .None
+    }
+    let cg_txt = read_proc_text("/proc/self/cgroup", 8_192u64) catch { std.sys.IoError { .. } => return .None }
+    for line in cg_txt.lines() {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("0::") {
+            continue
+        }
+        let rel = trimmed[3..trimmed.len()]
+        let svc_idx: Option<u64> = try { .Some(rel.find(".service")?) } catch { NotFound { .. } => .None }
+        if svc_idx is .Some(idx) {
+            let prefix = rel[0..(idx + 8u64)]
+            return .Some("/sys/fs/cgroup${prefix}/background.slice/${unit_name}")
+        }
+    }
+    .None
+}
+
+/// Signals all processes in a transient user systemd scope; returns `true` if systemctl succeeded.
+pub fn signal_systemd_scope(unit_name: str, sig_num: i32) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if unit_name.is_empty() {
+        return false
+    }
+    let .Some(sc_bin) = std.sys.which("systemctl", .BinaryOnly) else {
+        return false
+    }
+    let cmd = std.sys.Command {
+        program: sc_bin,
+        args: ["--user", "kill", "--kill-whom=all", "--signal=${sig_num}", unit_name.clone()],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 1_500_000_000u64,
+        raw_win_args: .None,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0u8 }
+}
+
+/// Terminates any lingering processes in a transient user systemd scope via `cgroup.kill` (fast path)
+/// or `systemctl --user kill -s KILL` fallback. Zero subprocess overhead when scope is already empty.
+pub fn kill_scope_stragglers(unit_name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if unit_name.is_empty() {
+        return
+    }
+    if resolve_scope_cgroup_dir(unit_name) is .Some(sdir) {
+        let procs_path = std.path.join(sdir, "cgroup.procs")
+        let procs_txt = read_proc_text(procs_path, 65_536u64) catch { std.sys.IoError { .. } => return }
+        if procs_txt.trim().is_empty() {
+            return
+        }
+        let kill_path = std.path.join(sdir, "cgroup.kill")
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(kill_path, .WriteOnlyNoFollow)? }
+        let wrote = match move fd_res {
+            .Ok(fd) => {
+                let one: [u8] = "1\n"
+                let ok = try { std.sys.Fs.write_all(fd, one)?; true } catch { std.sys.IoError { .. } => false }
+                std.sys.Fs.close_quiet(move fd)
+                ok
+            },
+            .Err(_) => false,
+        }
+        if wrote {
+            return
+        }
+        let _ = signal_systemd_scope(unit_name, 9i32)
+        return
+    }
+    let _ = signal_systemd_scope(unit_name, 9i32)
+}
+
+/// Resolves the nearest ancestor directory containing `.git` (directory or worktree file) from `cwd`,
+/// falling back to `cwd` when outside any Git repository.
+pub fn resolve_sccache_basedir(cwd: str) -> str needs { std.sys.Fs } {
+    if cwd.is_empty() {
+        return ""
+    }
+    let cur = cwd.clone()
+    let depth: u32 = 0u32
+    while depth < 128u32 {
+        let dot_git = std.path.join(cur, ".git")
+        let has_git = std.sys.Fs.exists(dot_git) catch { std.sys.IoError { .. } => false }
+        if has_git {
+            return cur
+        }
+        let parent_res: Result<str, NotFound> = try { std.path.parent(cur)? }
+        match parent_res {
+            .Ok(parent) => {
+                if parent.is_empty() || parent == cur {
+                    break
+                }
+                cur = parent
+            },
+            .Err(_) => break,
+        }
+        depth += 1u32
+    }
+    cwd.clone()
+}
+
+/// Resolves the current working directory cleanly via `std.sys.Fs.resolve(".")` (fallback `PWD`).
+pub fn resolve_cwd() -> str needs { std.sys.Env, std.sys.Fs } {
+    let resolved: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(".")? }
+    match resolved {
+        .Ok(p) => p,
+        .Err(_) => std.sys.Env.var("PWD") ?? "",
+    }
+}
+
+/// Builds the child environment array applying default `CARGO_BUILD_JOBS`, `SCCACHE_BASEDIRS`,
+/// `SCCACHE_CACHE_SIZE`, and per-run `BSLOT_RUN_ID` marker without clobbering caller values
+/// (except `CARGO_BUILD_JOBS` when `force_jobs` is true). Returns `(env_entries, effective_jobs)`.
+pub fn build_child_env(
+    recommended_jobs: u32,
+    force_jobs: bool,
+    sccache_basedir: str,
+    run_id: str,
+) -> (Vec<str>, u32) needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(vars.len() + 4)
+    let saw_jobs = false
+    let eff_jobs = recommended_jobs
+    let saw_basedirs = false
+    let saw_cache_size = false
+
+    for pair in vars {
+        let (k, v) = pair
+        if k == "BLOOD_PROFILE_STATS_FD" || k == "BLOOD_PROFILE_ALLOC_SITES" || k == "BLOOD_PROFILE_STATS_PPID" || k == "BSLOT_RUN_ID" {
+            continue
+        }
+        if k == "CARGO_BUILD_JOBS" {
+            if force_jobs || v.is_empty() {
+                continue
+            }
+            saw_jobs = true
+            let parsed = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if parsed >= 1u64 && parsed <= std.u32.MAX.to_u64() {
+                eff_jobs = parsed.to_u32()
+            }
+        } else if k == "SCCACHE_BASEDIRS" {
+            if v.is_empty() {
+                continue
+            }
+            saw_basedirs = true
+        } else if k == "SCCACHE_CACHE_SIZE" {
+            if v.is_empty() {
+                continue
+            }
+            saw_cache_size = true
+        }
+        out.push("${k}=${v}")
+    }
+
+    if !saw_jobs {
+        out.push("CARGO_BUILD_JOBS=${recommended_jobs}")
+        eff_jobs = recommended_jobs
+    }
+    if !saw_basedirs && !sccache_basedir.is_empty() {
+        out.push("SCCACHE_BASEDIRS=${sccache_basedir}")
+    }
+    if !saw_cache_size {
+        out.push("SCCACHE_CACHE_SIZE=20G")
+    }
+    if !run_id.is_empty() {
+        out.push("BSLOT_RUN_ID=${run_id}")
+    }
+    (out, eff_jobs)
+}
+
+/// Validates and locates `prog` before waiting on locks or invoking `systemd-run`.
+pub fn resolve_executable(prog: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if prog.is_empty() {
+        fail std.sys.io(.NotFound, "")
+    }
+    if prog.contains("/") {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(prog)) catch {
+            e => fail bcore.with_fallback_path(e, prog),
+        }
+        if st.kind == .Dir {
+            fail std.sys.io(.IsDir, prog)
+        }
+        match std.sys.which(prog, .BinaryOnly) {
+            .Some(p) => return p,
+            .None => fail std.sys.io(.Denied, prog),
+        }
+    }
+    match std.sys.which(prog, .BinaryOnly) {
+        .Some(p) => p,
+        .None => fail std.sys.io(.NotFound, prog),
+    }
+}
+
+/// Builds the wrapped `std.sys.Command` using `systemd-run --user --scope` when enabled and verified
+/// usable, falling back cleanly to `nice -n 19` + `ionice -c 3`. Returns `(cmd, cgroup_used, unit_name)`.
+priv fn build_exec_command(
+    resolved_prog: str,
+    prog_args: [str],
+    bucket: bsched.Bucket,
+    ram_mb_opt: Option<u64>,
+    use_cgroup: bool,
+    unit_name: str,
+    snap: HostSnapshot,
+    move env_entries: Vec<str>,
+    json_mode: bool,
+) -> (std.sys.Command, bool, str) needs { std.sys.Env, std.sys.Fs } {
+    let stdout_stream = if json_mode { std.sys.Stream.Null } else { std.sys.Stream.Inherit }
+    if use_cgroup {
+        if std.sys.which("systemd-run", .BinaryOnly) is .Some(sr_bin) {
+            let mem_high_mb = bsched.recommend_cgroup_memory_high_mb(bucket, ram_mb_opt, snap.mem)
+            let args: Vec<str> = Vec.with_capacity(prog_args.len() + 16)
+            args.push("--quiet")
+            args.push("--user")
+            args.push("--scope")
+            args.push("--unit=${unit_name}")
+            args.push("--slice=background.slice")
+            args.push("-p")
+            args.push("MemoryHigh=${mem_high_mb}M")
+            args.push("-p")
+            args.push("MemorySwapMax=512M")
+            args.push("-p")
+            args.push("CPUWeight=20")
+            args.push("-p")
+            args.push("IOWeight=20")
+            args.push("--")
+            args.push(resolved_prog.clone())
+            for a in prog_args {
+                args.push(a.clone())
+            }
+            let cmd = std.sys.Command {
+                program: sr_bin,
+                args,
+                cwd: "",
+                env: .Some(move env_entries),
+                stdout: stdout_stream,
+                stderr: .Inherit,
+                timeout_ns: 0u64,
+                raw_win_args: .None,
+            }
+            return (cmd, true, unit_name.clone())
+        }
+    }
+
+    // Clean fallback: `nice -n 19 -- ionice -c 3 -- <prog> <args...>` when available.
+    let nice_opt = std.sys.which("nice", .BinaryOnly)
+    let ionice_opt = std.sys.which("ionice", .BinaryOnly)
+    let launch_prog = resolved_prog.clone()
+    let launch_args: Vec<str> = Vec.with_capacity(prog_args.len() + 8)
+    match nice_opt {
+        .Some(nice_bin) => {
+            launch_prog = nice_bin
+            launch_args.push("-n")
+            launch_args.push("19")
+            launch_args.push("--")
+            if ionice_opt is .Some(io_bin) {
+                launch_args.push(io_bin)
+                launch_args.push("-c")
+                launch_args.push("3")
+                launch_args.push("--")
+            }
+            launch_args.push(resolved_prog.clone())
+        },
+        .None => {
+            if ionice_opt is .Some(io_bin) {
+                launch_prog = io_bin
+                launch_args.push("-c")
+                launch_args.push("3")
+                launch_args.push("--")
+                launch_args.push(resolved_prog.clone())
+            }
+        },
+    }
+    for a in prog_args {
+        launch_args.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: launch_prog,
+        args: launch_args,
+        cwd: "",
+        env: .Some(move env_entries),
+        stdout: stdout_stream,
+        stderr: .Inherit,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    (cmd, false, "")
+}
+
+/// Formats one compact JSONL history telemetry record (zero secrets/env/args).
+pub fn format_history_jsonl(r: HistoryRecord) -> str {
+    let w = bjson.PrettyJson.with_capacity(256, false)
+    w.begin_object()
+    w.key("ts", true); w.str_val(r.ts_rfc3339)
+    w.key("ts_ms", false); w.i64_val(r.ts_ms)
+    w.key("bucket", false); w.str_val(r.bucket.as_str())
+    w.key("slot", false); w.str_val(r.slot_name)
+    w.key("jobs", false); w.u64_val(r.jobs.to_u64())
+    w.key("wait_ms", false); w.u64_val(r.wait_ms)
+    w.key("duration_ms", false); w.u64_val(r.duration_ms)
+    w.key("exit_code", false); w.u64_val(r.exit_code.to_u64())
+    w.key("psi_before", false)
+    w.begin_object()
+    w.key("some_avg10_bp", true); w.u64_val(r.psi_before.some_avg10_bp.to_u64())
+    w.key("full_avg10_bp", false); w.u64_val(r.psi_before.full_avg10_bp.to_u64())
+    w.end_object()
+    w.key("mem_avail_mb_before", false); w.u64_val(r.mem_avail_mb_before)
+    w.key("swap_used_pct_before", false); w.u64_val(r.swap_used_pct_before.to_u64())
+    w.key("cgroup_used", false); w.bool_val(r.cgroup_used)
+    w.end_object()
+    w.newline()
+    w.into_str()
+}
+
+/// Atomically appends one compact JSONL line to `<cache_dir>/history.jsonl` (returns `true` on success).
+pub fn append_history(cache_dir: str, r: HistoryRecord) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(cache_dir) catch { std.sys.IoError { .. } => return false }
+    let path = std.path.join(cache_dir, "history.jsonl")
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(path, .Append)? }
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => return false,
+    }
+    let line = format_history_jsonl(r)
+    let bytes: [u8] = line
+    let wrote = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    wrote
+}

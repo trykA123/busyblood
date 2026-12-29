@@ -1,0 +1,214 @@
+/// Unit and live integration tests for `bslot`.
+namespace bslot
+
+priv fn close_td_quiet(move td: std.r#test.TempDir) needs { std.sys.Fs } {
+    let _ = try std.r#test.TempDir.close(move td)
+}
+
+test "CLI parser preserves drop-in cargo-slot mode without intercepting child flags" {
+    // Drop-in mode: `bslot cargo --version` MUST NOT trigger bslot --version!
+    let a1 = parse_cli_args(["cargo", "--version"])?
+    match a1 {
+        .Run { opts } => {
+            assert opts.program == "cargo"
+            assert opts.prog_args.len() == 1 && opts.prog_args[0] == "--version"
+            assert !opts.as_json
+        },
+        _ => assert false,
+    }
+
+    // `bslot run` stops option parsing at first positional command.
+    let a2 = parse_cli_args(["run", "--bucket", "heavy", "--jobs", "4", "cargo", "build", "--release", "--version"])?
+    match a2 {
+        .Run { opts } => {
+            assert opts.bucket_opt == .Some(.Heavy)
+            assert opts.jobs_opt == .Some(4u32)
+            assert opts.program == "cargo"
+            assert opts.prog_args.len() == 3 && opts.prog_args[2] == "--version"
+        },
+        _ => assert false,
+    }
+
+    // Top-level --version / --json --version / --help.
+    assert parse_cli_args(["--version"])? == .Version { as_json: false }
+    assert parse_cli_args(["--json", "--version"])? == .Version { as_json: true }
+    assert parse_cli_args(["--help"])? == .Help
+    assert parse_cli_args(["status", "--json"])? is .Status { as_json: true, budget: _ }
+
+    // Error cases fail closed.
+    assert (try parse_cli_args([])).is_err()
+    assert (try parse_cli_args(["run", "--bucket", "nope", "true"])).is_err()
+    assert (try parse_cli_args(["run", "--jobs", "0", "true"])).is_err()
+    assert (try parse_cli_args(["run", "--ram-mb", "0", "true"])).is_err()
+    assert (try parse_cli_args(["--version=foo", "--json"])).is_err()
+    assert (try parse_cli_args(["--max-bytes=abc", "--json"])).is_err()
+}
+
+test "resolve_sccache_basedir finds nearest .git dir or linked-worktree .git file and falls back to cwd" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("bslot-sccache-")?
+        defer close_td_quiet(move td)
+        let root = td.path()
+
+        // 1. Standard repo with `.git/` directory and nested subdir.
+        let repo = std.path.join(root, "repo-dir")
+        let repo_sub = std.path.join(std.path.join(repo, "crates"), "core")
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".git"))?
+        std.sys.Fs.make_dir_all(repo_sub)?
+        assert resolve_sccache_basedir(repo_sub) == repo
+        assert resolve_sccache_basedir(repo) == repo
+
+        // 2. Linked worktree with `.git` FILE (not directory) and nested subdir.
+        let wt = std.path.join(root, "wt-linked")
+        let wt_sub = std.path.join(wt, "src")
+        std.sys.Fs.make_dir_all(wt_sub)?
+        std.sys.write_text(std.path.join(wt, ".git"), "gitdir: /tmp/example/.git/worktrees/wt-linked\n")?
+        assert resolve_sccache_basedir(wt_sub) == wt
+        assert resolve_sccache_basedir(wt) == wt
+
+        // 3. Directory with no ancestor `.git` under an isolated prefix falls back cleanly.
+        let plain = std.path.join(root, "no-git-here")
+        std.sys.Fs.make_dir_all(plain)?
+        let got_plain = resolve_sccache_basedir(plain)
+        assert got_plain == plain || std.sys.Fs.exists(std.path.join(got_plain, ".git"))?
+    }
+}
+
+test "build_child_env sets sccache and job defaults without overriding explicit caller env" {
+    let base_map = std.sys.EnvMap.from([
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/tmp/home"),
+    ])?
+    provide { std.sys.Env.Fixed(move base_map) } {
+        let (env1, j1) = build_child_env(6u32, false, "/work/wt-a", "100-1")
+        assert j1 == 6u32
+        assert env1.contains("CARGO_BUILD_JOBS=6")
+        assert env1.contains("SCCACHE_BASEDIRS=/work/wt-a")
+        assert env1.contains("SCCACHE_CACHE_SIZE=20G")
+        assert env1.contains("BSLOT_RUN_ID=100-1")
+    }
+
+    let caller_map = std.sys.EnvMap.from([
+        ("CARGO_BUILD_JOBS", "3"),
+        ("SCCACHE_BASEDIRS", "/custom/dir"),
+        ("SCCACHE_CACHE_SIZE", "50G"),
+    ])?
+    provide { std.sys.Env.Fixed(move caller_map) } {
+        let (env2, j2) = build_child_env(8u32, false, "/work/wt-b", "100-2")
+        assert j2 == 3u32
+        assert env2.contains("CARGO_BUILD_JOBS=3")
+        assert env2.contains("SCCACHE_BASEDIRS=/custom/dir")
+        assert env2.contains("SCCACHE_CACHE_SIZE=50G")
+
+        // Explicit --jobs (`force_jobs = true`) overrides caller CARGO_BUILD_JOBS.
+        let (env3, j3) = build_child_env(2u32, true, "/work/wt-b", "100-3")
+        assert j3 == 2u32
+        assert env3.contains("CARGO_BUILD_JOBS=2")
+        assert !env3.contains("CARGO_BUILD_JOBS=3")
+    }
+}
+
+test "parse_proc_stat and environ_has_exact_entry handle spaces, parens, and exact NUL boundaries" {
+    let line = "42 (my (weird) proc) S 10 42 10 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 12345678 100 10\n"
+    let info = parse_proc_stat(line, 42u32)
+    assert info == .Some(ProcStatInfo { pid: 42u32, ppid: 10u32, pgrp: 42u32, starttime: 12_345_678u64 })
+    assert parse_proc_stat("broken", 1u32).is_none()
+
+    let env_bytes = std.bytes.Bytes.new()
+    env_bytes.push_str("FOO=bar")
+    env_bytes.push_byte(0u8)
+    env_bytes.push_str("BSLOT_RUN_ID=99-123")
+    env_bytes.push_byte(0u8)
+    env_bytes.push_str("Z=1")
+    let needle_ok: [u8] = "BSLOT_RUN_ID=99-123"
+    let needle_prefix: [u8] = "BSLOT_RUN_ID=99-12"
+    let needle_sub: [u8] = "RUN_ID=99-123"
+    assert environ_has_exact_entry(env_bytes.view_of(), needle_ok)
+    assert !environ_has_exact_entry(env_bytes.view_of(), needle_prefix)
+    assert !environ_has_exact_entry(env_bytes.view_of(), needle_sub)
+}
+
+test "lock acquire, contention, metadata roundtrip, stale-PID detection, and live CLI run" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("bslot-lock-")?
+        defer close_td_quiet(move td)
+        let cdir = td.path()
+        let my_pid = std.sys.Process.pid()
+        let meta = LockMeta {
+            slot_name: "heavy.lock",
+            pid: my_pid,
+            bucket: .Heavy,
+            ram_mb: 8192u64,
+            jobs: 4u32,
+            started_ms: 1_700_000_000_000i64,
+            prog: "cargo",
+        }
+        {
+            let lk1_opt = try_acquire_lock(cdir, "heavy.lock", meta)?
+            let lk1 = match move lk1_opt {
+                .Some(h) => move h,
+                .None => { assert false; return },
+            }
+            defer lk1.release()
+
+            // Second non-blocking acquisition on the same slot fails immediately.
+            let lk2_opt = try_acquire_lock(cdir, "heavy.lock", meta)?
+            assert lk2_opt.is_none()
+            release_opt_lock(move lk2_opt)
+
+            // Probe sees active lock with exact holder metadata.
+            let probes = scan_locks(cdir, "")
+            assert probes.len() == 1
+            assert probes[0].active && !probes[0].stale
+            assert probes[0].meta is .Some(m) && m.pid == my_pid && m.bucket == .Heavy
+        }
+
+        // Write a stale metadata file with dead PID (no flock held) and verify stale detection.
+        let stale_meta = LockMeta {
+            slot_name: "med-0.lock",
+            pid: 999_999u32,
+            bucket: .Med,
+            ram_mb: 4096u64,
+            jobs: 4u32,
+            started_ms: 1_700_000_000_000i64,
+            prog: "rustc",
+        }
+        std.sys.write_text(std.path.join(cdir, "med-0.lock"), format_lock_meta(stale_meta))?
+        let probes2 = scan_locks(cdir, "")
+        let saw_stale = false
+        for p in probes2 {
+            if p.slot_name == "med-0.lock" {
+                assert !p.active && p.stale
+                saw_stale = true
+            }
+        }
+        assert saw_stale
+
+        // Live CLI test with isolated BSLOT_CACHE_DIR.
+        let patch = std.sys.EnvPatch.new().set("BSLOT_CACHE_DIR", cdir)?
+        provide { std.sys.Env.Overlay(move patch), std.sys.Stdio.Capture } {
+            assert run_cli(["status", "--json"]) == 0u8
+            let st_out = std.sys.Stdio.Capture.stdout_text()?
+            let scur = std.json.Cursor.new(st_out)
+            assert scur.field("ok")?.as_bool()?
+            assert scur.field("cpus")?.as_u64()? >= 1u64
+            assert scur.field("recommended_jobs")?.field("heavy")?.as_u64()? >= 1u64
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli(["run", "--no-cgroup", "--json", "--", "/bin/true"]) == 0u8
+            let run_out = std.sys.Stdio.Capture.stdout_text()?
+            let rcur = std.json.Cursor.new(run_out)
+            assert rcur.field("ok")?.as_bool()?
+            assert rcur.field("bucket")?.as_str()? == "micro"
+            assert rcur.field("exit_code")?.as_u64()? == 0u64
+            assert !rcur.field("cgroup_used")?.as_bool()?
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // Verify history.jsonl got 1 valid JSONL line.
+            let hist_txt = std.sys.Fs.read_text(std.path.join(cdir, "history.jsonl"))?
+            let hcur = std.json.Cursor.new(hist_txt.trim())
+            assert hcur.field("bucket")?.as_str()? == "micro"
+            assert hcur.field("exit_code")?.as_u64()? == 0u64
+        }
+    }
+}

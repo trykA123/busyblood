@@ -1,0 +1,103 @@
+/// Default skip/test path constants and polyglot language/test file classifiers.
+namespace bwalk
+
+/// Standard VCS, build, cache, and dependency directory basenames skipped by default during repo walks.
+pub const SKIP_DIRS: [str; 16] = [
+    ".git", ".hg", ".svn", "node_modules", "target", "dist", "build", ".venv",
+    "venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".next", ".turbo", "vendor",
+]
+
+/// Lowercase directory segment names whose descendants are classified as non-production test/example files.
+pub const TEST_DIRS: [str; 6] = [
+    "tests", "test", "__tests__", "benches", "benchmarks", "examples",
+]
+
+/// Lowercase filename suffixes classified as test files across supported languages.
+pub const TEST_SUFFIXES: [str; 15] = [
+    "_test.py", "_test.go", "_test.rs", "_tests.blood", "_spec.blood",
+    ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts",
+    ".spec.tsx", ".spec.js", ".spec.jsx", "test.java", "test.kt",
+]
+
+/// Returns true if `needle` matches any element of `items`.
+pub fn str_in_slice(needle: str, items: [str]) -> bool {
+    for it in items {
+        if it == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Converts ASCII uppercase letters in `s` to lowercase while preserving all other bytes.
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+/// Returns true if directory basename `name` is in `SKIP_DIRS`.
+pub fn is_default_skip_dir(name: str) -> bool {
+    str_in_slice(name, SKIP_DIRS)
+}
+
+/// Returns the canonical lexer language identifier for `path`, or `.None` if unsupported.
+/// Pass `include_blood: true` to classify `.blood` files as `"blood"`.
+pub fn language_for_path(path: str, include_blood: bool) -> Option<str> {
+    let ext = ascii_lower(std.path.extension(path) catch { std.NotFound { .. } => return .None })
+    if ext == "py" || ext == "pyi" {
+        return .Some("python")
+    }
+    if ext == "rs" {
+        return .Some("rust")
+    }
+    if include_blood && ext == "blood" {
+        return .Some("blood")
+    }
+    if ext == "js" || ext == "mjs" || ext == "cjs" || ext == "jsx" || ext == "ts" || ext == "tsx" {
+        return .Some("js_ts")
+    }
+    if ext == "go" {
+        return .Some("go")
+    }
+    if ext == "kt" || ext == "kts" {
+        return .Some("kotlin")
+    }
+    if ext == "java" {
+        return .Some("java")
+    }
+    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hpp" || ext == "hh" {
+        return .Some("cpp")
+    }
+    if ext == "sh" || ext == "bash" || ext == "zsh" {
+        return .Some("shell")
+    }
+    if ext == "sql" {
+        return .Some("sql")
+    }
+    .None
+}
+
+/// Returns true if repo-relative POSIX path `rel_posix` belongs to tests, benches, or examples.
+pub fn is_test_path(rel_posix: str) -> bool {
+    let parts = rel_posix.split("/")
+    let n = parts.len()
+    if n == 0 {
+        return false
+    }
+    if n > 1 {
+        for i in 0..(n - 1) {
+            if str_in_slice(ascii_lower(parts[i]), TEST_DIRS) {
+                return true
+            }
+        }
+    }
+    let name = ascii_lower(parts[n - 1])
+    if name.starts_with("test_") || name == "tests.blood" {
+        return true
+    }
+    for suf in TEST_SUFFIXES {
+        if name.ends_with(suf) {
+            return true
+        }
+    }
+    false
+}

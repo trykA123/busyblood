@@ -42,7 +42,7 @@ All goals and thresholds below are anchored to the audited `main` baseline commi
 | `scan_completeness_honesty_rate` (%) | `higher_is_better` | `bmap --max-files 0 --json` omits truncation state; `bsql info` masks WAL stat errors as `0` | `100%`: `bmap --json` emits `complete`, `truncated`, `searched_files`, `skipped_files` (keeping existing keys); `bsql info` distinguishes `NotFound` (`wal_bytes: 0`) from stat errors (`wal_stat_error` / `complete: false` or fail closed) | Adversarial fixtures (`--max-files 0`, unreadable WAL / dir-at-wal-path) in unit tests | Any truncated or errored scan indistinguishable from valid empty result |
 | `lossy_json_byte_encoder_parity` (%) | `higher_is_better` | Duplicate 1,267-char encoders in `bdiff` and `bsql` | `100%` valid JSON and identical escaping across all 256 1-byte, all 65,536 2-byte, and seeded multi-byte/invalid UTF-8 inputs via `bjson.quote_bytes_lossy` | Exhaustive 1-byte + 2-byte + seeded fuzz tests parsed with `std.json.Cursor` | Any invalid JSON output or silent escaping divergence |
 | `existing_workload_latency_delta_pct` (%) | `lower_is_better` | Iter 0 & Iter 4 25-workload baselines | `>= 1.0x` geomean vs `iter0`, `<= +10%` single-workload mean regression gate in `rsi-gate.sh`, exact `p95_ms` recorded per workload in `run-bench.sh` | Interleaved `hyperfine 2.0.0` runs on canonical corpus (`corpus-hash.sh`) with SHA-bound receipts (`git_head`, `blood_version`, `corpus_sha256`, 16x `binary_sha256`) | Confirmed `> +10%` single-workload mean regression or geomean `< 1.0x` |
-| `binary_size_ratchet_pass_rate` (%) | `higher_is_better` | `25 / 25` ratchet checks PASS at `2c2b80f` | `100%` PASS on `sh scripts/bench/ratchet-check.sh bin` | Checked in CI (`gantry.toml` `ratchet` step) against frozen ceilings | Any binary exceeds its ratchet ceiling or crashes on empty/garbage input |
+| `binary_size_ratchet_pass_rate` (%) | `higher_is_better` | `25 / 25` ratchet checks PASS at `2c2b80f` | `100%` PASS on `sh scripts/bench/ratchet-check.sh bin` | Checked in CI (CI `ratchet` step) against frozen ceilings | Any binary exceeds its ratchet ceiling or crashes on empty/garbage input |
 | `bxml_pure_blood_performance` | `higher_is_better` | `47.77 ms` (`bxml_stats_large` at `iter0`) | Pure-Blood `bxml` (`--opt 3 --lto off`) `<= 10 ms` stats (`>= 5x` vs `iter0`, beating `libxml2`) with `caps: [.Env, .Fs, .Stdio, .Random]` | Verified via `run-bench.sh` against independent oracle binary SHA-256 | Regression above `10 ms` or capability widening |
 
 ## Subsystem 3: Agent Workflow Efficiency & New Tooling Gates
@@ -60,7 +60,7 @@ All goals and thresholds below are anchored to the audited `main` baseline commi
 Every release candidate must pass all local mechanical gates cleanly before merge:
 
 1. **Hygiene & Static Analysis:**
-   - `gantry ci hygiene --no-em-dash` (zero em/en dashes, zero hardcoded user/mount paths)
+   - Zero em/en dashes and zero hardcoded user/mount paths across tracked files
    - `blood check` and `blood lint` across all workspace members (`libs/*`, `tools/*`)
 2. **Unit, Contract, and Capability Gates:**
    - `blood test` (all unit, property, differential, and `FailingRandom` fail-closed tests)
@@ -69,7 +69,7 @@ Every release candidate must pass all local mechanical gates cleanly before merg
    - `sh scripts/build-all.sh`
    - `sh scripts/bench/ratchet-check.sh bin`
 4. **Falsifiable Invariants & Receipt Integrity:**
-   - `evalkit run . --release --json` (defined in `eval.toml`) requiring verdict `GO` with `100%` `sabotage_verified == true`.
+   - Release invariant and sabotage-proof verification gate passing with `100%` verified checks.
    - `scripts/bench/rsi-gate.sh` enforces fail-closed SHA-256 binding (`git_head`, `corpus_sha256`, and all 16 `binary_sha256` hashes) against `results-iter0.json` and rejects missing/stale/tampered receipts with `exit 1`.
 
 ## Verified Achievement Summary (100% Pure Blood, Code Commit `18b61a22`, Receipt `results-iter7.json`)
@@ -83,4 +83,4 @@ Every release candidate must pass all local mechanical gates cleanly before merg
 | Binary size caps (`16` Pure-Blood binaries) | `<= 18,225,800 B` combined (`bxml <= 460 KB`, `bsql <= 4.75 MB`) | `bxml` `411,704 B`, `bbin` `532,304 B`, `benv` `760,904 B`, `bdoc` `656,832 B` (`--opt s`), `barc` `747,744 B`, `bsql` `4,346,584 B` (`--opt s`, `-22.6%` vs `5.62 MB`); total 16 bins `16,517,544 B <= 18,225,800 B` (`-9.4%`) | PASS |
 | Zero secret canary leaks (`benv` & `byq services`) | `0` hits across all modes | `0` canary leaks across non-reflecting CLI/IO/TOML `benv` tests, ratchet checks, and 21-workflow scorecard | PASS |
 | 4-Axis Head-to-Head Scorecard (`scripts/bench/scorecard.ts`) | `>= 25%` aggregate vs strong (`>= 75%` vs raw), `0` dropped facts | **99.63%** aggregate approx-BPE reduction vs raw (**59.98%** aggregate vs strong, **97.38%** paired median vs raw, **99.94%** heavy-payload median vs raw), **53.90x** speedup vs raw (**33.37x** vs strong), **100%** recall, **100%** precision across **21/21** workflows | PASS |
-| Permanent ratchet, `iter7` benchmarks, & `evalkit --release` | `100%` PASS, verdict `GO`, `sabotage_verified == true` | `150/150` ratchet PASS (`156 ms`), `37/37` `iter7` PASS (`1.855x` geomean vs `iter0`, `bxml_stats_large` `6.84 ms` = `11x` faster than `libxml2`), `204/204` Blood tests PASS, `evalkit --release` **GO** (`6/6` checks, `8/8` sabotage pairs) | PASS |
+| Permanent ratchet, `iter7` benchmarks, & release invariant gate | `100%` PASS, verdict `GO`, `sabotage_verified == true` | `150/150` ratchet PASS (`156 ms`), `37/37` `iter7` PASS (`1.855x` geomean vs `iter0`, `bxml_stats_large` `6.84 ms` = `11x` faster than `libxml2`), `204/204` Blood tests PASS, release gate **GO** (`6/6` checks, `8/8` sabotage pairs) | PASS |

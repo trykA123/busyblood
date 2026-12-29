@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# End-to-end regression test proving all 5 busyblood libraries (bcore, bjson, bseed, bio, btest)
+# End-to-end regression test proving all 8 busyblood libraries (bcore, bjson, bsched, bseed, bio, blex, bwalk, btest)
 # lock, type-check, lint (0 findings), and pass tests when imported as external `.Git` dependencies.
 #
 # Usage:
@@ -63,7 +63,7 @@ CONSUMER="$TMP_WORK/consumer"
 mkdir -p "$CONSUMER"
 
 cat > "$CONSUMER/package.blood" <<EOF
-/// Standalone external .Git consumer regression package for all 5 busyblood libraries.
+/// Standalone external .Git consumer regression package for all 8 busyblood libraries.
 Package {
     name: "consumer"
     src: "."
@@ -73,8 +73,11 @@ Package {
     deps: [
         Dep { name: "bcore", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bcore" }, caps: [] }
         Dep { name: "bjson", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bjson" }, caps: [] }
+        Dep { name: "bsched", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bsched" }, caps: [] }
         Dep { name: "bseed", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bseed" }, caps: [.Random] }
         Dep { name: "bio", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bio" }, caps: [.Fs, .Stdio] }
+        Dep { name: "blex", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/blex" }, caps: [] }
+        Dep { name: "bwalk", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bwalk" }, caps: [.Fs] }
     ]
     test_deps: [
         Dep { name: "btest", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/btest" }, caps: [] }
@@ -83,22 +86,26 @@ Package {
 EOF
 
 cat > "$CONSUMER/main.blood" <<'EOF'
-/// External consumer exercising bcore, bjson, bseed, and bio via .Git dependencies.
+/// External consumer exercising bcore, bjson, bsched, bseed, bio, blex, and bwalk via .Git dependencies.
 namespace consumer
 
-/// Verifies version formatting, JSON error encoding, OS SipKey seeding, and stdout writing.
+/// Verifies version formatting, JSON error encoding, bsched, bseed, blex, bwalk, and stdout writing.
 pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live } {
         let arch = bcore.cpu_arch_name(std.os.host_arch_raw())
         let ver = bcore.format_version_json("consumer", bcore.TOOLKIT_VERSION, arch)
         let err_line = bjson.encode_error("sample")
+        let cmd_argv: Vec<str> = ["cargo", "build", "--release"]
+        let bkt = bsched.classify_command(cmd_argv.view_of())
+        let nbnc = blex.count_rust_prod_nbnc("fn a() {}\n#[cfg(test)]\nmod t { fn b() {} }\n")
+        let lang_ok = bwalk.language_for_path("src/lib.rs", true) == .Some("rust")
         let key_ok = try {
             let _ = bseed.random_sip_key()?
             true
         } catch {
             std.os.Errno { .. } => false,
         }
-        if !key_ok || err_line.is_empty() {
+        if !key_ok || err_line.is_empty() || !(bkt is .Heavy) || nbnc != 1 || !lang_ok {
             return 1u8
         }
         bio.write_stdout("consumer", ver)
@@ -107,13 +114,36 @@ pub fn main() -> u8 {
 EOF
 
 cat > "$CONSUMER/consumer_tests.blood" <<'EOF'
-/// Integration tests exercising all 5 .Git-imported libraries (bcore, bjson, bseed, bio, btest).
+/// Integration tests exercising all 8 .Git-imported libraries (bcore, bjson, bsched, bseed, bio, blex, bwalk, btest).
 namespace consumer
 
-test "external .Git imports work across bcore, bjson, bseed, bio, and btest" {
+test "external .Git imports work across bcore, bjson, bsched, bseed, bio, blex, bwalk, and btest" {
     assert bcore.cpu_arch_name(.Some(.X86_64)) == "x86_64"
     assert bcore.cpu_arch_name(.Some(.Aarch64)) == "aarch64"
     assert bcore.cpu_arch_name(.None) == "unknown"
+
+    let psi = bsched.parse_psi_memory("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")?
+    let mem = bsched.parse_meminfo("MemTotal: 32000000 kB\nMemAvailable: 16000000 kB\nSwapTotal: 16000000 kB\nSwapFree: 12000000 kB\n")?
+    assert bsched.recommend_jobs(14u32, .Heavy, psi, mem) == 7u32
+    let st = bsched.BudgetState.new(bsched.default_max_ram_mb(mem))
+    assert st.admit(.Heavy, bsched.default_ram_mb(.Heavy), psi, mem).is_admit()
+
+    assert blex.is_ident_b('z')
+    assert blex.ascii_lower("AbC") == "abc"
+    assert blex.count_rust_prod_nbnc("fn a() {}\n#[cfg(test)]\nmod tests { fn t() {} }\n") == 1
+    assert !blex.blank_strings_and_comments("x = \"secret\" # c\n", "python").contains("secret")
+
+    assert bwalk.language_for_path("main.blood", true) == .Some("blood")
+    assert bwalk.is_test_path("tests/unit.rs")
+    assert bwalk.glob_match("src/app.rs", "src/*.rs")
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/src")?
+        std.sys.write_text("/r/src/a.rs", "fn a() {}\n")?
+        let rels = bwalk.walk_repo_rel("/r", bwalk.WalkOptions.default())?
+        assert rels.len() == 1 && rels[0] == "src/a.rs"
+        assert bwalk.resolve_confined("/r", "src/a.rs")? == "/r/src/a.rs"
+    }
 
     let arch = bcore.cpu_arch_name(std.os.host_arch_raw())
     let vj = bcore.format_version_json("consumer", bcore.TOOLKIT_VERSION, arch)
@@ -148,7 +178,7 @@ echo "test-git-libs: repo=$REPO rev=$REV"
 (
     cd "$CONSUMER"
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/consumer" blood pkg lock
-    for dep in bcore bjson bseed bio btest; do
+    for dep in bcore bjson bsched bseed bio blex bwalk btest; do
         if ! grep -Fq "name: \"$dep\"" package.lock; then
             echo "FAIL [test-git-libs]: package.lock missing locked dep '$dep'" >&2
             exit 1
@@ -222,4 +252,4 @@ EOF
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bio-only" blood check
 )
 
-echo "test-git-libs: PASS (5/5 .Git deps + standalone bio transitive lock, check, lint=0, and test)"
+echo "test-git-libs: PASS (8/8 .Git deps + standalone bio transitive lock, check, lint=0, and test)"

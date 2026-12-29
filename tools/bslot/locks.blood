@@ -1,0 +1,286 @@
+/// Bucketed flock slot management, holder metadata, and stale-PID detection for `bslot`.
+namespace bslot
+
+/// Holder metadata stored inside an active lock file (zero secrets or full argv).
+@derive(Eq, Show)
+pub struct LockMeta {
+    pub slot_name: str,
+    pub pid: u32,
+    pub bucket: bsched.Bucket,
+    pub ram_mb: u64,
+    pub jobs: u32,
+    pub started_ms: i64,
+    pub prog: str,
+}
+
+/// Result of non-blocking lock inspection for one `.lock` file.
+@derive(Eq, Show)
+pub struct LockProbe {
+    pub slot_name: str,
+    pub active: bool,
+    pub stale: bool,
+    pub meta: Option<LockMeta>,
+}
+
+/// Owned exclusive slot lock; linear so every exit path must call `HeldLock.release`.
+pub linear struct HeldLock {
+    priv fd: std.os.Fd,
+    pub slot_name: str,
+    pub path: str,
+}
+
+/// Truncates holder metadata, releases the advisory flock, and closes the descriptor.
+pub fn HeldLock.release(move h: HeldLock) needs { std.sys.Fs } {
+    let HeldLock { fd, slot_name: _, path: _ } = move h
+    let _ = try { std.sys.Fs.truncate(fd, 0u64)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.lock(fd, .Unlock)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Extracts the basename of `prog` for safe lock metadata (never leaks full paths or flags).
+pub fn prog_basename(prog: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..prog.len() {
+        let b = prog.byte(i)
+        if b == '/' || b == '\\' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => {
+            if idx + 1 < prog.len() {
+                prog[idx + 1..prog.len()].clone()
+            } else {
+                "cmd"
+            }
+        },
+        .None => if prog.is_empty() { "cmd" } else { prog.clone() },
+    }
+}
+
+/// Resolves the `bslot` cache directory (`BSLOT_CACHE_DIR`, `XDG_CACHE_HOME/bslot`, or `HOME/.cache/bslot`).
+pub fn resolve_cache_dir() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    if std.sys.Env.var("BSLOT_CACHE_DIR") is .Some(v) && !v.is_empty() {
+        return v
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(v) && !v.is_empty() {
+        return std.path.join(v, "bslot")
+    }
+    if std.sys.Env.var("HOME") is .Some(v) && !v.is_empty() {
+        return std.path.join(std.path.join(v, ".cache"), "bslot")
+    }
+    fail std.sys.io(.NotFound, "HOME")
+}
+
+/// Encodes `LockMeta` as one compact JSON line (zero secrets or arguments).
+pub fn format_lock_meta(m: LockMeta) -> str {
+    let w = bjson.PrettyJson.with_capacity(192, false)
+    w.begin_object()
+    w.key("pid", true); w.u64_val(m.pid.to_u64())
+    w.key("bucket", false); w.str_val(m.bucket.as_str())
+    w.key("ram_mb", false); w.u64_val(m.ram_mb)
+    w.key("jobs", false); w.u64_val(m.jobs.to_u64())
+    w.key("started_ms", false); w.i64_val(m.started_ms)
+    w.key("prog", false); w.str_val(m.prog)
+    w.end_object()
+    w.newline()
+    w.into_str()
+}
+
+/// Parses lock metadata JSON from a lock file; returns `.None` if empty or malformed.
+pub fn parse_lock_meta(raw: str, slot_name: str) -> Option<LockMeta> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Result<LockMeta, std.json.Bad> = try {
+        let cur = std.json.Cursor.new(trimmed)
+        let pid_u64 = cur.field("pid")?.as_u64()?
+        let bucket_str = cur.field("bucket")?.as_str()?
+        let ram_mb = cur.field("ram_mb")?.as_u64()?
+        let jobs_u64 = cur.field("jobs")?.as_u64()?
+        let started_ms = cur.field("started_ms")?.as_i64()?
+        let prog = cur.field("prog")?.as_str()?
+        let bucket = bsched.Bucket.parse(bucket_str) ?? .Heavy
+        let pid = if pid_u64 > std.u32.MAX.to_u64() { 0u32 } else { pid_u64.to_u32() }
+        let jobs = if jobs_u64 > std.u32.MAX.to_u64() { 1u32 } else { jobs_u64.to_u32() }
+        LockMeta {
+            slot_name: slot_name.clone(),
+            pid,
+            bucket,
+            ram_mb,
+            jobs,
+            started_ms,
+            prog,
+        }
+    }
+    match parsed {
+        .Ok(m) => .Some(m),
+        .Err(_) => .None,
+    }
+}
+
+/// Checks whether `pid` currently refers to a live OS process (`kill(pid, 0)`).
+pub fn pid_is_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0i32)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EPERM,
+    }
+}
+
+/// Infers bucket from a standard pool lock filename (`heavy.lock`, `med-*.lock`).
+pub fn slot_bucket(slot_name: str) -> bsched.Bucket {
+    if slot_name.starts_with("heavy") {
+        .Heavy
+    } else if slot_name.starts_with("med") {
+        .Med
+    } else {
+        .Micro
+    }
+}
+
+priv fn probe_lock_file(path: str, slot_name: str) -> Option<LockProbe> needs { std.sys.Fs, std.sys.Process } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? }
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.stat_fd(fd)? }
+    let is_reg = match st_res {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+    if !is_reg {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+
+    // Probe kernel flock with SharedNonBlocking; if free, read metadata under the shared lock before unlocking.
+    let raw_buf = std.bytes.Bytes.with_capacity(512)
+    let active = try {
+        std.sys.Fs.lock(fd, .SharedNonBlocking)?
+        let _ = std.sys.Fs.read_at(fd, 0u64, 4096u64, mut raw_buf) catch { std.sys.IoError { .. } => 0u64 }
+        let _ = try { std.sys.Fs.lock(fd, .Unlock)?; true } catch { std.sys.IoError { .. } => false }
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock {
+                let _ = std.sys.Fs.read_at(fd, 0u64, 4096u64, mut raw_buf) catch { std.sys.IoError { .. } => 0u64 }
+                true
+            } else {
+                false
+            }
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+
+    let text = raw_buf.into_str_lossy()
+    let meta = parse_lock_meta(text, slot_name)
+    let stale = if active {
+        false
+    } else {
+        match meta {
+            .Some(m) => m.pid == 0u32 || !pid_is_alive(m.pid),
+            .None => !text.trim().is_empty(),
+        }
+    }
+    .Some(LockProbe {
+        slot_name: slot_name.clone(),
+        active,
+        stale,
+        meta,
+    })
+}
+
+/// Scans `cache_dir` for `*.lock` files and probes kernel lock status and stale PIDs.
+/// Skips `exclude_slot` (non-empty when re-validating locks while holding our own slot).
+pub fn scan_locks(
+    cache_dir: str,
+    exclude_slot: str,
+) -> Vec<LockProbe> needs { std.sys.Fs, std.sys.Process } {
+    let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(cache_dir)? }
+    let entries = match entries_res {
+        .Ok(es) => es,
+        .Err(_) => return [],
+    }
+    let out: Vec<LockProbe> = []
+    for ent in entries {
+        if !ent.name.ends_with(".lock") {
+            continue
+        }
+        if !exclude_slot.is_empty() && ent.name == exclude_slot {
+            continue
+        }
+        let full = std.path.join(cache_dir, ent.name)
+        if probe_lock_file(full, ent.name) is .Some(probe) {
+            out.push(move probe)
+        }
+    }
+    out
+}
+
+/// Builds a live `bsched.BudgetState` from probed lock files and current host memory.
+pub fn build_budget_state(probes: [LockProbe], mem: bsched.MemSample) -> bsched.BudgetState {
+    let st = bsched.BudgetState.new(bsched.default_max_ram_mb(mem))
+    for p in probes {
+        if !p.active {
+            continue
+        }
+        match p.meta {
+            .Some(m) => st.acquire(m.bucket, m.ram_mb),
+            .None => {
+                let b = slot_bucket(p.slot_name)
+                st.acquire(b, bsched.default_ram_mb(b))
+            },
+        }
+    }
+    st
+}
+
+/// Attempts non-blocking exclusive flock acquisition of `cache_dir/slot_name` and writes holder metadata.
+/// Never unlinks pool lock files (prevents flock inode races).
+pub fn try_acquire_lock(
+    cache_dir: str,
+    slot_name: str,
+    meta: LockMeta,
+) -> Option<HeldLock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let path = std.path.join(cache_dir, slot_name)
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    let locked = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: ep, .. } => {
+            if kind == .WouldBlock {
+                false
+            } else {
+                std.sys.Fs.close_quiet(move fd)
+                fail bcore.with_fallback_path(std.sys.io(kind, ep), path)
+            }
+        },
+    }
+    if !locked {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let body = format_lock_meta(meta)
+    let bytes: [u8] = body
+    let _ = try {
+        std.sys.Fs.truncate(fd, 0u64)?
+        let _ = std.sys.Fs.write_at(fd, 0u64, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    .Some(HeldLock {
+        fd: move fd,
+        slot_name: slot_name.clone(),
+        path,
+    })
+}

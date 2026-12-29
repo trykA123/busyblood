@@ -58,25 +58,25 @@ Baseline revision for all decisions below: `2c2b80f6ea6373ea45962874a88d0e53239e
 - **Revisit Trigger:** If any split package exceeds `8 KiB` per-binary overhead or `> 5%` clean/incremental compile regression, collapse the offending split.
 
 ### ADR-04: Develop Libraries Inside `libs/*` Before Standalone `blood-libs`
-- **Decision:** Author, harden, and dogfood all shared libraries inside `blood-agent-tools/libs/*` first. Defer publishing a standalone Git-tagged `blood-libs@v0.1.0` repository until at least two external `v0.0.26` consumers (such as `gantry-blood` and `agy-blood`) pass frozen Git-tag integration tests.
+- **Decision:** Author, harden, and dogfood all shared libraries inside `busyblood/libs/*` first. Defer publishing a standalone Git-tagged `blood-libs@v0.1.0` repository until at least two external `v0.0.26` consumers (standalone CLI and UI consumers) pass frozen Git-tag integration tests.
 - **Rejected Alternatives:** Immediately splitting a separate Git repo before stabilizing interfaces and upgrading sibling repos from `v0.0.20`/`v0.0.25` to `v0.0.26`.
 - **Trade-offs Accepted:** Temporary single-repo home in exchange for atomic refactors, unified `package.lock`, and zero premature cross-repo version churn.
 - **Revisit Trigger:** Two external `v0.0.26` consumers validate frozen subfolder imports without vendoring or capability expansion.
 
 #### Phase 5 (`blood-libs@v0.1.0`) Readiness Findings (Empirical Scratch Consumer Probe)
 
-Isolated scratch copies of `gantry-blood` (`v1.2.0`) and `agy-blood` (`v0.1.0`) plus a minimal standalone consumer were probed under Blood `v0.0.26` (`#9278c48e`, zero edits to real sibling repositories):
+Isolated scratch copies of external CLI and GUI consumers plus a minimal standalone consumer were probed under Blood `v0.0.26` (`#9278c48e`, zero edits to real sibling repositories):
 
 1. **Shared-Workspace `.Path` Imports (PASS):**
-   - Wiring `libs/{bcore,bjson,bfile,bstdio}` via `.Path { path: "..." }` passes `blood check` cleanly (`rc=0`) for both a standalone narrow-capability consumer (`caps: [.Env, .Fs, .Stdio]`) and scratch `gantry-blood` (`v1.2.0` + `v0.0.26` `bsqlite` lock entry) with zero source modifications to `gantry-blood`.
+   - Wiring `libs/{bcore,bjson,bfile,bstdio}` via `.Path { path: "..." }` passes `blood check` cleanly (`rc=0`) for both a standalone narrow-capability consumer (`caps: [.Env, .Fs, .Stdio]`) and an external SQLite CLI consumer (`v0.0.26` `bsqlite` lock entry) with zero source modifications.
    - Constraint: Blood `v0.0.26` requires `.Path` dependencies to belong to a common-ancestor `workspace.blood` (including `libs/btest` in `members` so `libs/bcore`'s `test_deps` edge resolves).
 2. **Standalone Cross-Repo `.Git { url, rev, path }` Imports (PARTIAL -> Blocker Identified):**
    - **Leaf packages (`bcore`, `bjson`, `bseed`) PASS:** `blood pkg lock` (`2 verified dependencies`) + `blood check` (`rc=0`) succeed cleanly via `.Git { url, rev, path: "libs/bcore" }` and `.Git { url, rev, path: "libs/bjson" }` because neither package carries runtime `.Path` dependencies.
    - **Layered adapter packages (`bfile`, `bstdio`, `binput`) BLOCKED for `.Git` extraction as-is:** `blood pkg lock` fails with `external package dependencies must use locked names, not paths: bcore in bfile` because `libs/{bfile,bstdio,binput}/package.blood` reference `bcore` via `.Path { path: "../bcore" }`.
    - **Action for Phase 5:** When extracting standalone `blood-libs@v0.1.0`, either convert inter-package edges in `bfile`/`bstdio`/`binput` to locked Git/registry dependency names or wait for Blood toolchain support for intra-repo relative paths inside `.Git` packages.
 3. **Sibling Repo Migration Deltas:**
-   - **`gantry-blood` (`v1.2.0`):** Ready for `v0.0.26` once its `package.lock` refreshes `bsqlite` to `refs/tags/v0.0.26`; zero `std.text.*` compile errors occurred when checked alongside `libs/{bcore,bjson,bfile,bstdio}` (`ok: check`).
-   - **`agy-blood` (`v0.1.0`):** Currently pinned in `package.lock` to pre-`v0.0.26` commit `427981f` (`ui`, `ui.app`, `md`) and uses `provide { std.sys.Host }` at `main.blood:408`. Requires `blood pkg update` to `v0.0.26` plus explicit `caps` / narrow layers. Note semantic difference before replacing `agy_blood.truncate_utf8(s, max_bytes)` (`data.blood:89`): it appends `"..."` after `floor_char_boundary(max_bytes)` (allowing up to `max_bytes + 3` bytes), whereas `bcore.cap_utf8(s, max_bytes)` strictly bounds output to `<= max_bytes` bytes.
+   - **External SQLite CLI consumer:** Ready for `v0.0.26` once its `package.lock` refreshes `bsqlite` to `refs/tags/v0.0.26`; zero `std.text.*` compile errors occurred when checked alongside `libs/{bcore,bjson,bfile,bstdio}` (`ok: check`).
+   - **External GUI consumer:** Currently pinned in `package.lock` to pre-`v0.0.26` commit `427981f` (`ui`, `ui.app`, `md`) and uses `provide { std.sys.Host }` at `main.blood:408`. Requires `blood pkg update` to `v0.0.26` plus explicit `caps` / narrow layers. Note semantic difference before replacing legacy `truncate_utf8(s, max_bytes)`: it appends `"..."` after `floor_char_boundary(max_bytes)` (allowing up to `max_bytes + 3` bytes), whereas `bcore.cap_utf8(s, max_bytes)` strictly bounds output to `<= max_bytes` bytes.
 
 ### ADR-05: 100% Pure-Blood `bxml` (`--opt 3 --lto off`) Over C23 FFI
 - **Decision:** Ship 100% pure-Blood `tools/bxml` compiled with `--opt 3 --lto off` (`411 KiB`), removing the C23 `native/bxml` alternative so all 16 binaries are memory-safe, zero-FFI, cross-platform (`blood build` without `clang`), and compile-time capability-confined (`caps: [.Env, .Fs, .Stdio, .Random]`).
@@ -92,7 +92,7 @@ Isolated scratch copies of `gantry-blood` (`v1.2.0`) and `agy-blood` (`v0.1.0`) 
 - **Revisit Trigger:** Verified multi-million-line workloads where stateless latency exceeds 200 ms p95 and amortized daemon gains outweigh lifecycle risk.
 
 ### ADR-07: Ban Production Cryptography, TLS, and Network Access
-- **Decision:** Prohibit `.Net`, `pkg/tls`, `pkg/http`, `pkg/jwt`, and production cryptographic CLIs across `blood-agent-tools`. Use `std.crypto.SipKey` exclusively for non-cryptographic HashDoS defense in `std.SecureMap`.
+- **Decision:** Prohibit `.Net`, `pkg/tls`, `pkg/http`, `pkg/jwt`, and production cryptographic CLIs across `busyblood`. Use `std.crypto.SipKey` exclusively for non-cryptographic HashDoS defense in `std.SecureMap`.
 - **Rejected Alternatives:** Building Blood HTTP/TLS/JWT inspection utilities on pre-alpha libraries.
 - **Trade-offs Accepted:** Network and web workflows stay delegated to dedicated audited host tooling.
 - **Revisit Trigger:** Upstream Blood completes independent cryptographic and TLS audits post-1.0.

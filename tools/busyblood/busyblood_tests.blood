@@ -8,9 +8,9 @@ priv fn matched_tool(q: str) -> str {
     }
 }
 
-test "tool_catalog covers all 20 tools plus busyblood and resolve_for_query maps extensions and topics" {
+test "tool_catalog covers all 21 tools plus busyblood and resolve_for_query maps extensions and topics" {
     let cat = tool_catalog()
-    assert cat.len() == 21
+    assert cat.len() == 22
 
     assert matched_tool(".yml") == "byq"
     assert matched_tool("YAML") == "byq"
@@ -24,6 +24,9 @@ test "tool_catalog covers all 20 tools plus busyblood and resolve_for_query maps
     assert matched_tool("vt") == "bpty"
     assert matched_tool("watch") == "bwatch"
     assert matched_tool("inotify") == "bwatch"
+    assert matched_tool("slot") == "bslot"
+    assert matched_tool("cargo-slot") == "bslot"
+    assert matched_tool("psi") == "bslot"
     assert matched_tool(".sqlite") == "bsql"
     assert matched_tool(".db") == "bsql"
     assert matched_tool(".env") == "benv"
@@ -44,21 +47,22 @@ test "tool_catalog covers all 20 tools plus busyblood and resolve_for_query maps
     assert matched_tool("code") == "bmap"
     assert resolve_for_query("unknown_xyz").is_none()
 
-    // Capability inventory matches package.blood manifests: 0 .Net, .Process ONLY bpty, .Clock ONLY bsql/bpty/bwatch
+    // Capability inventory matches package.blood manifests: 0 .Net, .Process ONLY bpty/bslot, .Clock ONLY bsql/bpty/bwatch/bslot
     let saw_bsql = false
     let saw_barc = false
     let saw_bb = false
     let saw_bpty = false
+    let saw_bslot = false
     let saw_bwatch = false
     let saw_bjsonl = false
     let saw_bdeps = false
     for t in cat {
         assert !t.caps.contains("Net")
         if t.caps.contains("Process") {
-            assert t.name == "bpty"
+            assert t.name == "bpty" || t.name == "bslot"
         }
         if t.caps.contains("Clock") {
-            assert t.name == "bsql" || t.name == "bpty" || t.name == "bwatch"
+            assert t.name == "bsql" || t.name == "bpty" || t.name == "bwatch" || t.name == "bslot"
         }
         if t.name == "bsql" {
             saw_bsql = true
@@ -75,6 +79,9 @@ test "tool_catalog covers all 20 tools plus busyblood and resolve_for_query maps
         } else if t.name == "bpty" {
             saw_bpty = true
             assert t.caps.contains("Process") && t.caps.contains("Clock")
+        } else if t.name == "bslot" {
+            saw_bslot = true
+            assert t.caps.contains("Process") && t.caps.contains("Clock")
         } else if t.name == "bwatch" {
             saw_bwatch = true
             assert t.caps.contains("Clock") && !t.caps.contains("Process")
@@ -83,7 +90,7 @@ test "tool_catalog covers all 20 tools plus busyblood and resolve_for_query maps
             assert t.caps.len() == 2 && t.caps.contains("Env") && t.caps.contains("Stdio")
         }
     }
-    assert saw_bsql && saw_barc && saw_bb && saw_bpty && saw_bwatch && saw_bjsonl && saw_bdeps
+    assert saw_bsql && saw_barc && saw_bb && saw_bpty && saw_bslot && saw_bwatch && saw_bjsonl && saw_bdeps
 }
 
 test "busyblood CLI cheatsheet, list, for, version, help, budget, and error JSON" {
@@ -108,8 +115,8 @@ test "busyblood CLI cheatsheet, list, for, version, help, budget, and error JSON
         assert run_cli(["--list", "--json"]) == 0
         let cur = std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?)
         assert cur.field("version")?.as_str()? == bcore.TOOLKIT_VERSION
-        assert cur.field("total")?.as_u64()? == 21
-        assert cur.field("shown")?.as_u64()? == 21
+        assert cur.field("total")?.as_u64()? == 22
+        assert cur.field("shown")?.as_u64()? == 22
         assert cur.field("tools")?.index(0)?.field("name")?.as_str()? == "blog"
         std.sys.Stdio.Capture.clear_stdout()
 

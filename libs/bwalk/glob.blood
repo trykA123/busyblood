@@ -1,0 +1,162 @@
+/// Linear-time fnmatch glob matching and pure POSIX path helpers.
+namespace bwalk
+
+/// Linear-time fnmatch glob matcher supporting `*`, `?`, and `[...]` character classes (`!`/`^` negation, ranges).
+pub fn fnmatch_bytes(text: [u8], pat: [u8]) -> bool {
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if pi < pat.len() && (pat[pi] == '?' || pat[pi] == text[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len() && pat[pi] == '[' {
+            let j = pi + 1
+            let neg = j < pat.len() && (pat[j] == '!' || pat[j] == '^')
+            if neg {
+                j += 1
+            }
+            if j < pat.len() && pat[j] == ']' {
+                j += 1
+            }
+            while j < pat.len() && pat[j] != ']' {
+                j += 1
+            }
+            if j < pat.len() {
+                let c = text[ti]
+                let k = pi + (if neg { 2u64 } else { 1u64 })
+                let hit = false
+                while k < j {
+                    if k + 2 < j && pat[k + 1] == '-' {
+                        if c >= pat[k] && c <= pat[k + 2] {
+                            hit = true
+                        }
+                        k += 3
+                    } else {
+                        if c == pat[k] {
+                            hit = true
+                        }
+                        k += 1
+                    }
+                }
+                if (if neg { !hit } else { hit }) {
+                    pi = j + 1
+                    ti += 1
+                } else if star_pi is .Some(sp) {
+                    star_ti += 1
+                    ti = star_ti
+                    pi = sp + 1
+                } else {
+                    return false
+                }
+            } else if text[ti] == '[' {
+                pi += 1
+                ti += 1
+            } else if star_pi is .Some(sp) {
+                star_ti += 1
+                ti = star_ti
+                pi = sp + 1
+            } else {
+                return false
+            }
+        } else if star_pi is .Some(sp) {
+            star_ti += 1
+            ti = star_ti
+            pi = sp + 1
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+/// Matches `text` against fnmatch glob `pat` (`*`, `?`, `[...]`).
+pub fn glob_match(text: str, pat: str) -> bool {
+    fnmatch_bytes(text, pat)
+}
+
+/// Returns true if repo-relative POSIX path `rel_posix` matches any glob or prefix pattern in `patterns`.
+pub fn is_ignored_relpath(rel_posix: str, patterns: [str]) -> bool {
+    let base = std.path.file_name(rel_posix) catch { std.NotFound { .. } => rel_posix.clone() }
+    for raw in patterns {
+        let norm = raw.trim()
+        while norm.starts_with("./") {
+            norm = norm[2..norm.len()].clone()
+        }
+        while norm.starts_with("/") {
+            norm = norm[1..norm.len()].clone()
+        }
+        if norm.is_empty() {
+            continue
+        }
+        if fnmatch_bytes(rel_posix, norm) || fnmatch_bytes(base, norm) {
+            return true
+        }
+        if norm.ends_with("/") && rel_posix.starts_with(norm) {
+            return true
+        }
+        if rel_posix == norm || rel_posix.starts_with("${norm}/") {
+            return true
+        }
+    }
+    false
+}
+
+/// Alias for `is_ignored_relpath`: returns true if `rel_posix` matches any pattern in `patterns`.
+pub fn matches_any_glob(rel_posix: str, patterns: [str]) -> bool {
+    is_ignored_relpath(rel_posix, patterns)
+}
+
+/// Lexically normalizes POSIX path `path` (collapsing `//`, `.`, trailing slashes, and `..`).
+pub fn normalize_posix(path: str) -> str {
+    std.path.normalize(path)
+}
+
+/// Returns `abs_path` relative to canonical `root_res`, falling back to its basename when outside `root_res`.
+pub fn rel_display(abs_path: str, root_res: str) -> str {
+    let prefix = if root_res.ends_with("/") { root_res.clone() } else { "${root_res}/" }
+    if abs_path.starts_with(prefix) && abs_path.len() > prefix.len() {
+        return abs_path[prefix.len()..abs_path.len()].clone()
+    }
+    std.path.file_name(abs_path) catch { std.NotFound { .. } => abs_path.clone() }
+}
+
+/// Returns true iff `abs_path` equals `root_res` or lies strictly beneath directory `root_res`.
+pub fn is_under_root(abs_path: str, root_res: str) -> bool {
+    if abs_path == root_res {
+        return true
+    }
+    let prefix = if root_res.ends_with("/") { root_res.clone() } else { "${root_res}/" }
+    abs_path.starts_with(prefix)
+}
+
+/// Computes `Path(os.path.commonpath(paths)).parent` for absolute POSIX paths.
+pub fn commonpath_parent(paths: [str]) -> str {
+    if paths.len() == 0 {
+        return "/"
+    }
+    let common = paths[0].split("/")
+    for i in 1..paths.len() {
+        let parts = paths[i].split("/")
+        let lim = std.num.min(common.len(), parts.len())
+        let keep: u64 = 0
+        while keep < lim && common[keep] == parts[keep] {
+            keep += 1
+        }
+        let next: Vec<str> = []
+        for j in 0..keep {
+            next.push(common[j].clone())
+        }
+        common = next
+    }
+    let cp = if common.len() <= 1 { "/" } else { std.text.join(common, "/") }
+    std.path.parent(cp) catch { std.NotFound { .. } => "/" }
+}

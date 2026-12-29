@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Permanent binary-size ratchet and fast adversarial smoke gate (<5s) for all 21 busyblood binaries.
+# Permanent binary-size ratchet and fast adversarial smoke gate (<5s) for all 22 busyblood binaries.
 # Portable POSIX sh; self-contained temp fixtures via mktemp -d.
 # Usage: sh scripts/bench/ratchet-check.sh [BIN_DIR]
 
@@ -14,9 +14,10 @@ if [ ! -d "$BIN_DIR_ARG" ]; then
 fi
 BIN_DIR=$(CDPATH='' cd -- "$BIN_DIR_ARG" && pwd)
 
-ALL_TOOLS="blog bmap byq bgit bpdf bgguf bxml bparq bmermaid bimg bdiff bsql bbin benv bdoc barc bjsonl bpty bdeps bwatch busyblood"
+ALL_TOOLS="blog bmap byq bgit bpdf bgguf bxml bparq bmermaid bimg bdiff bsql bbin benv bdoc barc bjsonl bpty bdeps bwatch bslot busyblood"
 
 TMP_ROOT=$(mktemp -d)
+export BSLOT_CACHE_DIR="$TMP_ROOT/bslot-cache"
 trap 'rm -rf "$TMP_ROOT"' EXIT INT TERM
 
 PASS=0
@@ -103,6 +104,7 @@ check_bin_size bjsonl    640000
 check_bin_size bpty      1700000
 check_bin_size bdeps     1200000
 check_bin_size bwatch    780000
+check_bin_size bslot     1100000
 check_bin_size busyblood 350000
 
 if [ "$FAIL" -ne 0 ]; then
@@ -327,6 +329,7 @@ for tool in $ALL_TOOLS; do
             [ "$bw_jt" -eq 124 ] && ok || fail "bwatch_json_true" "expected rc=124, got $bw_jt"
             [ "$bw_jx" -eq 2 ] && ok || fail "bwatch_json_xyz" "expected rc=2, got $bw_jx"
             ;;
+        bslot)     check_json_contract "$tool" "$BIN_DIR/bslot" status ;;
         busyblood) check_json_contract "$tool" "$BIN_DIR/busyblood" --list ;;
     esac
 
@@ -357,6 +360,7 @@ for tool in $ALL_TOOLS; do
                 if [ "$bw_rc" -eq 124 ] || [ "$bw_rc" -eq 0 ] || [ "$bw_rc" -eq 1 ] || [ "$bw_rc" -eq 2 ]; then ok
                 else fail "${tool}_${kind}" "unexpected rc=$bw_rc"; fi
                 ;;
+            bslot)     check_no_crash "${tool}_${kind}" "$BIN_DIR/bslot" run --no-cgroup -- "$fpath" ;;
             busyblood) check_no_crash "${tool}_${kind}" "$BIN_DIR/busyblood" for "$fpath" ;;
         esac
     done
@@ -365,7 +369,7 @@ if bun -e 'const fs=require("fs"); for (const ln of fs.readFileSync(process.argv
 
 ELAPSED_MS=$(( $(now_ms) - T_START ))
 if [ "$FAIL" -eq 0 ]; then
-    echo "Ratchet gate summary: PASS=$PASS FAIL=0 elapsed=${ELAPSED_MS}ms (21 bins, byq_mergebomb=${mb_ms}ms)"
+    echo "Ratchet gate summary: PASS=$PASS FAIL=0 elapsed=${ELAPSED_MS}ms (22 bins, byq_mergebomb=${mb_ms}ms)"
     exit 0
 else
     echo "Ratchet gate summary: FAIL ($FAIL failure(s), elapsed=${ELAPSED_MS}ms)" >&2

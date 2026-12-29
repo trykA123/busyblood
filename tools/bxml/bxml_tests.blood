@@ -1,4 +1,4 @@
-/// Unit and CLI tests for `bxml`: AndroidManifest, MediaCore `.nfo`, entities, queries, text, stats.
+/// Unit and CLI tests for `bxml`: AndroidManifest, media `.nfo`, entities, queries, text, stats.
 namespace bxml
 
 priv fn stream_stats(raw: [u8]) -> XmlStats fails { ToolError } {

@@ -1,0 +1,7 @@
+/// blex: pure polyglot comment/string state-machine lexer, Rust #[cfg(test)] stripper, and NBNC line counter.
+Package {
+    name: "blex"
+    src: "."
+    caps: []
+    test_caps: []
+}

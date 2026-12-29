@@ -1,0 +1,316 @@
+/// Pure-Blood Linux `/proc` process-group and descendant signal/reaper helpers (`caps: [.Fs, .Process]`).
+namespace bslot
+
+/// Subset of `/proc/<pid>/stat` fields needed for safe process-group and tree matching.
+@derive(Copy, Eq, Show)
+pub struct ProcStatInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgrp: u32,
+    pub starttime: u64,
+}
+
+/// PID plus kernel boot-relative `starttime` to prevent killing recycled PIDs.
+@derive(Copy, Eq, Show)
+pub struct TrackedProc {
+    pub pid: u32,
+    pub starttime: u64,
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Parses `ppid`, `pgrp`, and `starttime` from `/proc/<pid>/stat` safely even when `comm` contains spaces or `)`.
+pub fn parse_proc_stat(text: str, pid: u32) -> Option<ProcStatInfo> {
+    let close_idx: Option<u64> = .None
+    let n = text.len()
+    for i in 0..n {
+        if text.byte(i) == ')' {
+            close_idx = .Some(i)
+        }
+    }
+    let .Some(rparen) = close_idx else { return .None }
+    let pos = rparen + 1u64
+    let field_idx: u32 = 0u32
+    let ppid: u32 = 0u32
+    let pgrp: u32 = 0u32
+    let starttime: u64 = 0u64
+    let got_ppid = false
+    let got_pgrp = false
+    let got_start = false
+
+    while pos < n {
+        while pos < n && is_ws_byte(text.byte(pos)) {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let start = pos
+        while pos < n && !is_ws_byte(text.byte(pos)) {
+            pos += 1u64
+        }
+        let tok = text[start..pos]
+        if field_idx == 1u32 {
+            let v = std.num.parse_u64(tok) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            if v > std.u32.MAX.to_u64() { return .None }
+            ppid = v.to_u32()
+            got_ppid = true
+        } else if field_idx == 2u32 {
+            let v = std.num.parse_u64(tok) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            if v > std.u32.MAX.to_u64() { return .None }
+            pgrp = v.to_u32()
+            got_pgrp = true
+        } else if field_idx == 19u32 {
+            let v = std.num.parse_u64(tok) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            starttime = v
+            got_start = true
+            break
+        }
+        field_idx += 1u32
+    }
+    if !got_ppid || !got_pgrp || !got_start {
+        return .None
+    }
+    .Some(ProcStatInfo { pid, ppid, pgrp, starttime })
+}
+
+/// Checks whether NUL-delimited `/proc/<pid>/environ` bytes contain an exact `entry` match (e.g. `BSLOT_RUN_ID=...`).
+pub fn environ_has_exact_entry(raw: [u8], entry: [u8]) -> bool {
+    let n = raw.len()
+    let m = entry.len()
+    if m == 0u64 || n < m {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let start = i
+        while i < n && raw[i] != 0u8 {
+            i += 1u64
+        }
+        if i - start == m {
+            let matched = for k in 0..m {
+                if raw[start + k] != entry[k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn read_proc_stat_entry(pid: u32) -> Option<ProcStatInfo> needs { std.sys.Fs } {
+    let path = "/proc/${pid}/stat"
+    let txt = bio.read_file_text_bounded(path, 8_192u64) catch {
+        bcore.StreamLimitError { .. } => return .None,
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    parse_proc_stat(txt, pid)
+}
+
+priv fn read_all_proc_stats() -> Vec<ProcStatInfo> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<ProcStatInfo> = Vec.with_capacity(256)
+    for ent in entries {
+        if !is_ascii_digits(ent.name) {
+            continue
+        }
+        let pid_u64 = std.num.parse_u64(ent.name) catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        if pid_u64 == 0u64 || pid_u64 > std.u32.MAX.to_u64() {
+            continue
+        }
+        if read_proc_stat_entry(pid_u64.to_u32()) is .Some(info) {
+            out.push(info)
+        }
+    }
+    out
+}
+
+priv fn proc_has_run_id(pid: u32, needle: [u8]) -> bool needs { std.sys.Fs } {
+    if needle.is_empty() {
+        return false
+    }
+    let path = "/proc/${pid}/environ"
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? }
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => return false,
+    }
+    let raw_res: Result<std.bytes.Bytes, bcore.StreamLimitError> = try {
+        bio.read_fd_bounded(fd, path, 262_144u64) catch {
+            std.sys.IoError { .. } => std.bytes.Bytes.new(),
+            e => fail e,
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match raw_res {
+        .Ok(buf) => environ_has_exact_entry(buf.view_of(), needle),
+        .Err(_) => false,
+    }
+}
+
+priv fn push_unique_pid(mut dst: Vec<u32>, pid: u32, my_pid: u32) {
+    if pid == 0u32 || pid == my_pid || dst.contains(pid) {
+        return
+    }
+    dst.push(pid)
+}
+
+priv fn push_unique_tracked(mut tracked: Vec<TrackedProc>, pid: u32, starttime: u64, my_pid: u32) {
+    if pid == 0u32 || pid == my_pid {
+        return
+    }
+    for t in tracked {
+        if t.pid == pid && t.starttime == starttime {
+            return
+        }
+    }
+    tracked.push(TrackedProc { pid, starttime })
+}
+
+/// Snapshots current `/proc` descendants of `root_pid` into `tracked` (with `starttime` guard).
+pub fn collect_descendants(
+    root_pid: u32,
+    my_pid: u32,
+    mut tracked: Vec<TrackedProc>,
+) needs { std.sys.Fs } {
+    if root_pid == 0u32 {
+        return
+    }
+    let stats = read_all_proc_stats()
+    let tree: Vec<u32> = [root_pid]
+    let hop: u32 = 0u32
+    while hop < 16u32 {
+        let grew = false
+        for st in stats {
+            if st.pid != my_pid && tree.contains(st.ppid) && !tree.contains(st.pid) {
+                tree.push(st.pid)
+                push_unique_tracked(mut tracked, st.pid, st.starttime, my_pid)
+                grew = true
+            }
+        }
+        if !grew {
+            break
+        }
+        hop += 1u32
+    }
+}
+
+priv fn find_run_tree_targets(
+    child_pid: u32,
+    use_own_group: bool,
+    my_pid: u32,
+    run_id: str,
+    tracked: [TrackedProc],
+) -> Vec<u32> needs { std.sys.Fs } {
+    let stats = read_all_proc_stats()
+    let targets: Vec<u32> = []
+    if child_pid > 0u32 && child_pid != my_pid {
+        push_unique_pid(mut targets, child_pid, my_pid)
+    }
+
+    // 1. Collect all processes in child's own process group (for fallback -pgid forwarding).
+    if use_own_group && child_pid > 0u32 {
+        for st in stats {
+            if st.pgrp == child_pid {
+                push_unique_pid(mut targets, st.pid, my_pid)
+            }
+        }
+    }
+
+    // 2. Collect all live descendants chained via PPid from child_pid or already-matched targets.
+    let hop: u32 = 0u32
+    while hop < 16u32 {
+        let grew = false
+        for st in stats {
+            if st.pid != my_pid && targets.contains(st.ppid) && !targets.contains(st.pid) {
+                targets.push(st.pid)
+                grew = true
+            }
+        }
+        if !grew {
+            break
+        }
+        hop += 1u32
+    }
+
+    // 3. Re-verify previously tracked descendants by matching kernel starttime (PID-reuse safe).
+    for tr in tracked {
+        for st in stats {
+            if st.pid == tr.pid && st.starttime == tr.starttime {
+                push_unique_pid(mut targets, st.pid, my_pid)
+            }
+        }
+    }
+
+    // 4. Match surviving reparented workers (including nohup/setsid) carrying our exact BSLOT_RUN_ID env marker.
+    if !run_id.is_empty() {
+        let tag = "BSLOT_RUN_ID=${run_id}"
+        let needle: [u8] = tag
+        for st in stats {
+            if st.pid == my_pid || targets.contains(st.pid) {
+                continue
+            }
+            if proc_has_run_id(st.pid, needle) {
+                push_unique_pid(mut targets, st.pid, my_pid)
+            }
+        }
+    }
+    targets
+}
+
+/// Returns `true` if any tracked/grouped/run-id worker in the fallback tree is still alive.
+pub fn has_live_run_tree(
+    child_pid: u32,
+    use_own_group: bool,
+    my_pid: u32,
+    run_id: str,
+    tracked: [TrackedProc],
+) -> bool needs { std.sys.Fs } {
+    !find_run_tree_targets(child_pid, use_own_group, my_pid, run_id, tracked).is_empty()
+}
+
+/// Delivers `sig_num` to the entire child process group (when `use_own_group`), live PPid descendants,
+/// starttime-verified tracked descendants, and any surviving processes carrying `BSLOT_RUN_ID=<run_id>`.
+pub fn signal_run_tree(
+    child_pid: u32,
+    use_own_group: bool,
+    my_pid: u32,
+    run_id: str,
+    tracked: [TrackedProc],
+    sig_num: i32,
+) needs { std.sys.Fs, std.sys.Process } {
+    let targets = find_run_tree_targets(child_pid, use_own_group, my_pid, run_id, tracked)
+    for target_pid in targets {
+        let _ = try {
+            std.sys.Process.kill(target_pid.to_u64(), sig_num)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+}

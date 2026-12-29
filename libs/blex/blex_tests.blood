@@ -1,0 +1,182 @@
+/// Unit tests for `libs/blex` (`caps: []`).
+namespace blex
+
+test "is_ident_b and ascii_lower cover ASCII boundaries" {
+    assert is_ident_b('a')
+    assert is_ident_b('z')
+    assert is_ident_b('A')
+    assert is_ident_b('Z')
+    assert is_ident_b('0')
+    assert is_ident_b('9')
+    assert is_ident_b('_')
+    assert !is_ident_b('-')
+    assert !is_ident_b(' ')
+    assert !is_ident_b('/')
+    assert !is_ident_b('$')
+
+    assert ascii_lower("Hello_World.RS") == "hello_world.rs"
+    assert ascii_lower("") == ""
+    assert ascii_lower("abc123") == "abc123"
+}
+
+test "python raw, prefixed, triple-quoted, escaped, and unclosed strings preserve lines" {
+    let src = "# SELECT * FROM users LIMIT 5\nHELP = r\"\"\"except Exception: pass\nif not firewall.exists(): continue\"\"\"\nx = f'hello \\'world\\''\ny = rb\"raw \\n not escaped\"\nz = 1\n"
+    let code = blank_strings_and_comments(src, "python")
+    assert !code.contains("SELECT")
+    assert !code.contains("except")
+    assert !code.contains("firewall")
+    assert code.contains("HELP = r\"\"\"")
+    assert code.contains("z = 1")
+    assert code.len() == src.len()
+    assert count_nbnc(src, "python") == 5
+
+    let stripped = strip_comments(src, "python")
+    assert !stripped.contains("SELECT")
+    assert stripped.contains("except Exception: pass")
+    assert stripped.len() == src.len()
+
+    let unclosed = "a = \"unterminated\nstill string"
+    let u_code = strip_comments_and_strings(unclosed, "python")
+    assert u_code.len() == unclosed.len()
+    assert u_code.contains("a = \"")
+    assert !u_code.contains("still")
+}
+
+test "rust nested comments, raw strings, char literals vs lifetimes, and scoped cfg(test)" {
+    let src = "/* outer /* nested */ still comment */\nfn parse<'a>(c: char) -> &'a str {\n    if c == '\"' || c == '\\\\' || c == '\\u{1F600}' {\n        let _b = br##\"raw bytes \"# still\"##;\n        let _c = cr##\"c raw \"#\"##;\n        return r#\"SELECT * FROM items LIMIT 5\"#;\n    }\n    \"ok\"\n}\n#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(1, 1); }\n}\n#[ cfg ( test ) ]\nmod ext_tests;\nfn after() {}\n"
+    let code = blank_strings_and_comments(src, "rust")
+    assert !code.contains("still comment")
+    assert !code.contains("SELECT")
+    assert !code.contains("raw bytes")
+    assert !code.contains("c raw")
+    assert code.contains("fn parse<'a>")
+    assert code.contains("-> &'a str")
+    assert code.contains("fn after() {}")
+    assert code.len() == src.len()
+
+    // Production NBNC excludes both braced mod tests and semicolon mod ext_tests;
+    assert count_rust_prod_nbnc(src) == 9
+    assert count_nbnc_lines(src, "rust", true) == 9
+    assert count_nbnc_lines(src, "rust", false) == 17
+
+    let no_cfg = strip_rust_cfg_test(src)
+    assert !no_cfg.contains("assert_eq!")
+    assert !no_cfg.contains("ext_tests")
+    assert no_cfg.contains("fn after() {}")
+    assert no_cfg.len() == src.len()
+
+    // Spoofed #[cfg(test)] inside raw string or comment must NOT strip production code
+    let spoof = "fn a() -> &'static str {\n    // #[cfg(test)]\n    r#\"\n#[cfg(test)]\nmod fake {}\n\"#\n}\nfn b() {}\n"
+    assert count_rust_prod_nbnc(spoof) == 7
+}
+
+test "rust multi-byte utf8 char literal does not break string lexing" {
+    let src = "fn f(c: char) -> bool {\n    c == 'é' || c == '\"'\n}\n"
+    let code = blank_strings_and_comments(src, "rust")
+    assert code.contains("fn f(c: char) -> bool")
+    assert code.contains("|| c ==")
+    assert count_rust_prod_nbnc(src) == 3
+}
+
+test "blood line comments, raw strings, triple-quoted strings, and no block comments" {
+    let src = "/// doc comment\n// line comment\npub fn demo() -> str {\n    let a = r\"// not a comment\"\n    let b = \"\"\"line1\nline2\"\"\"\n    a\n}\n"
+    let code = blank_strings_and_comments(src, "blood")
+    assert !code.contains("doc comment")
+    assert !code.contains("line comment")
+    assert !code.contains("not a comment")
+    assert !code.contains("line1")
+    assert code.contains("pub fn demo() -> str")
+    assert code.len() == src.len()
+    assert count_nbnc(src, "blood") == 6
+}
+
+test "js_ts regex literals vs division, dot keyword property, and nested template expressions" {
+    let src = "// head\nexport function f(obj, a, b) {\n    const r1 = /setTimeout\\(x\\)\\/[a-z]/gi;\n    const d1 = a / b / 2;\n    const d2 = obj.return / 2;\n    const r2 = return /foo\\/bar/;\n    const tpl = `prefix $${ { k: setTimeout(cb, 10) }.k /* inner */ } suffix`;\n    return r1;\n}\n"
+    let code = blank_strings_and_comments(src, "js_ts")
+    assert !code.contains("head")
+    assert !code.contains("setTimeout(x)")
+    assert !code.contains("foo\\/bar")
+    assert !code.contains("prefix")
+    assert !code.contains("suffix")
+    assert !code.contains("inner")
+    assert code.contains("const d1 = a / b / 2;")
+    assert code.contains("const d2 = obj.return / 2;")
+    assert code.contains("setTimeout(cb, 10)")
+    assert code.len() == src.len()
+    assert count_nbnc(src, "js_ts") == 8
+}
+
+test "go, cpp, java, kotlin, shell, and sql lexing and nbnc parity" {
+    let go_src = "/* block */\nconst q = `SELECT id\nFROM t`\nvar ok = true // trailing\n"
+    let go_code = blank_strings_and_comments(go_src, "go")
+    assert !go_code.contains("block")
+    assert !go_code.contains("SELECT")
+    assert !go_code.contains("trailing")
+    assert go_code.contains("var ok = true")
+    assert count_nbnc(go_src, "go") == 3
+
+    let cpp_src = "const char* a = R\"delim(\n// not comment\n)delim\";\nconst char* b = R\"0123456789abcdef(ok)0123456789abcdef\";\nchar c = '\"';\nint x = 1; /* c */\n"
+    let cpp_code = blank_strings_and_comments(cpp_src, "cpp")
+    assert !cpp_code.contains("not comment")
+    assert !cpp_code.contains("ok")
+    assert cpp_code.contains("int x = 1;")
+    assert count_nbnc(cpp_src, "cpp") == 6
+
+    // Overlong C++ raw delimiter (>16 chars) is NOT a valid raw string literal
+    let cpp_over = "int R = 0;\nconst char* x = R\"0123456789abcdefg(a)0123456789abcdefg\";\n"
+    let cpp_over_code = blank_strings_and_comments(cpp_over, "cpp")
+    assert cpp_over_code.len() == cpp_over.len()
+
+    let kt_src = "/* a /* b */ c */\nval s = \"\"\"hello\nworld\"\"\"\n"
+    let kt_code = blank_strings_and_comments(kt_src, "kotlin")
+    assert !kt_code.contains("c")
+    assert !kt_code.contains("hello")
+    assert kt_code.contains("val s = \"\"\"")
+    assert count_nbnc(kt_src, "kotlin") == 2
+
+    let java_src = "// comment\nString s = \"\"\"hi\"\"\";\n"
+    let java_code = blank_strings_and_comments(java_src, "java")
+    assert !java_code.contains("hi")
+    assert count_nbnc(java_src, "java") == 1
+
+    let sh_src = "#!/bin/sh\n# comment\necho foo#bar \"# inside \\\"dq\\\"\" '# inside sq'\nx=1\n"
+    let sh_code = blank_strings_and_comments(sh_src, "shell")
+    assert !sh_code.contains("comment")
+    assert !sh_code.contains("inside")
+    assert sh_code.contains("foo#bar")
+    assert sh_code.contains("x=1")
+    assert count_nbnc(sh_src, "shell") == 2
+
+    let sql_src = "-- SELECT * FROM ignore LIMIT 1\n/* block\n   comment */\nSELECT 'it''s -- fine' FROM t ORDER BY 1 LIMIT 1;\n"
+    let sql_code = blank_strings_and_comments(sql_src, "sql")
+    assert !sql_code.contains("ignore")
+    assert !sql_code.contains("block")
+    assert !sql_code.contains("fine")
+    assert sql_code.contains("ORDER BY 1 LIMIT 1;")
+    assert count_nbnc(sql_src, "sql") == 1
+}
+
+test "bytes helpers, empty/comment-only inputs, rust fn cfg(test), inner attr, and js close division" {
+    assert count_nbnc("", "rust") == 0
+    assert count_nbnc("   \n\t\r\n// only comment\n", "rust") == 0
+    assert count_nbnc("let x = 1;", "rust") == 1
+
+    let rs = "#![cfg(test)]\nfn keep() {}\n#[cfg(test)]\nfn drop_me() {\n    let x = { 1 + 2 };\n}\nfn also_keep() {}\n"
+    assert count_rust_prod_nbnc(rs) == 3
+
+    let raw_c = strip_comments_bytes("a // c\n", "rust")
+    assert raw_c.len() == 7
+    let raw_b = blank_strings_and_comments_bytes("let s = \"hi\";\n", "rust")
+    assert raw_b.len() == 14
+    assert std.text.from_utf8_slice(raw_b.view_of())? == "let s = \"  \";\n"
+
+    let js = "const x = (a + b) / c / d;\nconst y = arr[0] / 2;\n"
+    assert blank_strings_and_comments(js, "js_ts") == js
+
+    let sh = "echo ok; # trailing comment\n(cmd) # another\n"
+    let sh_c = strip_comments(sh, "shell")
+    assert !sh_c.contains("trailing")
+    assert !sh_c.contains("another")
+    assert sh_c.contains("echo ok;")
+    assert sh_c.contains("(cmd)")
+}

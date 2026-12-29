@@ -1,0 +1,419 @@
+/// Pure fail-closed parsers for Linux `/proc/pressure/*`, `/proc/meminfo`, and CPU online lists (`caps: []`).
+namespace bsched
+
+/// Error raised when `/proc` or `/sys` kernel telemetry is missing, truncated, or malformed.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub field: str,
+    pub msg: str,
+}
+
+/// Linux PSI sample in integer basis points (`0..=10000` where `10000` = `100.00%`).
+@derive(Copy, Eq, Show)
+pub struct PsiSample {
+    pub some_avg10_bp: u32,
+    pub some_avg60_bp: u32,
+    pub some_avg300_bp: u32,
+    pub full_avg10_bp: u32,
+    pub full_avg60_bp: u32,
+    pub full_avg300_bp: u32,
+    pub has_full: bool,
+}
+
+/// Returns an all-zero calm `PsiSample`.
+pub fn PsiSample.calm() -> PsiSample {
+    PsiSample {
+        some_avg10_bp: 0u32,
+        some_avg60_bp: 0u32,
+        some_avg300_bp: 0u32,
+        full_avg10_bp: 0u32,
+        full_avg60_bp: 0u32,
+        full_avg300_bp: 0u32,
+        has_full: true,
+    }
+}
+
+/// Linux `/proc/meminfo` snapshot in KiB plus integer `swap_used_pct` (`0..=100`).
+@derive(Copy, Eq, Show)
+pub struct MemSample {
+    pub total_kb: u64,
+    pub available_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_free_kb: u64,
+    pub swap_used_pct: u32,
+}
+
+/// Available memory in MiB (truncated down).
+pub fn MemSample.available_mb(m: MemSample) -> u64 {
+    m.available_kb / 1024u64
+}
+
+/// Total memory in MiB (truncated down).
+pub fn MemSample.total_mb(m: MemSample) -> u64 {
+    m.total_kb / 1024u64
+}
+
+/// Used swap in KiB.
+pub fn MemSample.swap_used_kb(m: MemSample) -> u64 {
+    if m.swap_free_kb >= m.swap_total_kb {
+        0u64
+    } else {
+        m.swap_total_kb - m.swap_free_kb
+    }
+}
+
+/// Formats a basis-point percentage (`0..=10000`) as `"DD.DD"` (for example `221` -> `"2.21"`).
+pub fn fmt_bp_pct(bp: u32) -> str {
+    let whole = bp / 100u32
+    let frac = bp % 100u32
+    if frac < 10u32 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn split_ascii_fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(line.byte(i)) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !is_ascii_ws(line.byte(i)) {
+            i += 1
+        }
+        out.push(line[start..i].clone())
+    }
+    out
+}
+
+/// Parses a non-negative percentage string (e.g. `"0.00"`, `"12.34"`, `"100.00"`) into basis points (`0..=10000`).
+pub fn parse_bp_percent(raw: str, field: str) -> u32 fails { ParseError } {
+    if raw.is_empty() {
+        fail ParseError { field: field.clone(), msg: "empty percentage value for $field" }
+    }
+    let n = raw.len()
+    let dot_idx: Option<u64> = .None
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b == '.' {
+            if dot_idx.is_some() {
+                fail ParseError { field: field.clone(), msg: "multiple decimal points in '$raw'" }
+            }
+            dot_idx = .Some(i)
+        } else if b < '0' || b > '9' {
+            fail ParseError { field: field.clone(), msg: "invalid digit in '$raw'" }
+        }
+    }
+    let int_part: u64 = 0
+    let frac_bp: u64 = 0
+    match dot_idx {
+        .None => {
+            if n > 3 {
+                fail ParseError { field: field.clone(), msg: "percentage out of range: '$raw'" }
+            }
+            int_part = std.num.parse_u64(raw) catch {
+                _ => fail ParseError { field: field.clone(), msg: "malformed integer '$raw'" },
+            }
+        },
+        .Some(d) => {
+            if d == 0 || d + 1 >= n {
+                fail ParseError { field: field.clone(), msg: "malformed decimal '$raw'" }
+            }
+            let frac_len = n - d - 1
+            if d > 3 || frac_len > 2 {
+                fail ParseError { field: field.clone(), msg: "unsupported decimal precision in '$raw'" }
+            }
+            int_part = std.num.parse_u64(raw[0..d]) catch {
+                _ => fail ParseError { field: field.clone(), msg: "malformed integer part in '$raw'" },
+            }
+            let d1 = (raw.byte(d + 1) - '0').to_u64()
+            if frac_len == 1 {
+                frac_bp = d1 * 10u64
+            } else {
+                let d2 = (raw.byte(d + 2) - '0').to_u64()
+                frac_bp = d1 * 10u64 + d2
+            }
+        },
+    }
+    let total = int_part * 100u64 + frac_bp
+    if total > 10_000u64 {
+        fail ParseError { field: field.clone(), msg: "percentage exceeds 100.00%: '$raw'" }
+    }
+    total.to_u32()
+}
+
+@derive(Copy, Eq)
+priv struct PsiRow {
+    priv avg10_bp: u32,
+    priv avg60_bp: u32,
+    priv avg300_bp: u32,
+}
+
+priv fn parse_psi_row(fields: [str], kind: str) -> PsiRow fails { ParseError } {
+    if fields.len() < 5 {
+        fail ParseError { field: kind.clone(), msg: "truncated PSI '$kind' line" }
+    }
+    let avg10: Option<u32> = .None
+    let avg60: Option<u32> = .None
+    let avg300: Option<u32> = .None
+    let saw_total = false
+    for i in 1..fields.len() {
+        let tok = fields[i]
+        let .Some((k, v)) = bcore.split_flag_eq(tok) else {
+            fail ParseError { field: kind.clone(), msg: "malformed PSI token '$tok'" }
+        }
+        if k == "avg10" {
+            if avg10.is_some() { fail ParseError { field: k, msg: "duplicate avg10" } }
+            avg10 = .Some(parse_bp_percent(v, "avg10")?)
+        } else if k == "avg60" {
+            if avg60.is_some() { fail ParseError { field: k, msg: "duplicate avg60" } }
+            avg60 = .Some(parse_bp_percent(v, "avg60")?)
+        } else if k == "avg300" {
+            if avg300.is_some() { fail ParseError { field: k, msg: "duplicate avg300" } }
+            avg300 = .Some(parse_bp_percent(v, "avg300")?)
+        } else if k == "total" {
+            if saw_total { fail ParseError { field: k, msg: "duplicate total" } }
+            let _ = std.num.parse_u64(v) catch {
+                _ => fail ParseError { field: "total", msg: "malformed PSI total '$v'" },
+            }
+            saw_total = true
+        } else {
+            fail ParseError { field: kind.clone(), msg: "unexpected PSI key '$k'" }
+        }
+    }
+    let .Some(a10) = avg10 else { fail ParseError { field: "avg10", msg: "missing avg10 in PSI '$kind'" } }
+    let .Some(a60) = avg60 else { fail ParseError { field: "avg60", msg: "missing avg60 in PSI '$kind'" } }
+    let .Some(a300) = avg300 else { fail ParseError { field: "avg300", msg: "missing avg300 in PSI '$kind'" } }
+    if !saw_total {
+        fail ParseError { field: "total", msg: "missing total in PSI '$kind'" }
+    }
+    PsiRow { avg10_bp: a10, avg60_bp: a60, avg300_bp: a300 }
+}
+
+priv fn parse_psi_inner(text: str, require_full: bool) -> PsiSample fails { ParseError } {
+    if text.trim().is_empty() {
+        fail ParseError { field: "psi", msg: "empty PSI input" }
+    }
+    let some_row: Option<PsiRow> = .None
+    let full_row: Option<PsiRow> = .None
+    let lines = text.lines()
+    for line in lines {
+        let fields = split_ascii_fields(line)
+        if fields.is_empty() {
+            continue
+        }
+        let head = fields[0]
+        if head == "some" {
+            if some_row.is_some() {
+                fail ParseError { field: "some", msg: "duplicate 'some' line in PSI input" }
+            }
+            some_row = .Some(parse_psi_row(fields.view_of(), "some")?)
+        } else if head == "full" {
+            if full_row.is_some() {
+                fail ParseError { field: "full", msg: "duplicate 'full' line in PSI input" }
+            }
+            full_row = .Some(parse_psi_row(fields.view_of(), "full")?)
+        } else {
+            fail ParseError { field: "psi", msg: "unexpected PSI line prefix '$head'" }
+        }
+    }
+    let .Some(sr) = some_row else {
+        fail ParseError { field: "some", msg: "missing 'some' line in PSI input" }
+    }
+    match full_row {
+        .Some(fr) => PsiSample {
+            some_avg10_bp: sr.avg10_bp,
+            some_avg60_bp: sr.avg60_bp,
+            some_avg300_bp: sr.avg300_bp,
+            full_avg10_bp: fr.avg10_bp,
+            full_avg60_bp: fr.avg60_bp,
+            full_avg300_bp: fr.avg300_bp,
+            has_full: true,
+        },
+        .None => {
+            if require_full {
+                fail ParseError { field: "full", msg: "missing 'full' line in memory PSI input" }
+            }
+            PsiSample {
+                some_avg10_bp: sr.avg10_bp,
+                some_avg60_bp: sr.avg60_bp,
+                some_avg300_bp: sr.avg300_bp,
+                full_avg10_bp: 0u32,
+                full_avg60_bp: 0u32,
+                full_avg300_bp: 0u32,
+                has_full: false,
+            }
+        },
+    }
+}
+
+/// Parses Linux `/proc/pressure/memory` (requires both `some` and `full` lines).
+pub fn parse_psi_memory(text: str) -> PsiSample fails { ParseError } {
+    parse_psi_inner(text, true)?
+}
+
+/// Parses Linux `/proc/pressure/cpu` (requires `some`; validates `full` if present).
+pub fn parse_psi_cpu(text: str) -> PsiSample fails { ParseError } {
+    parse_psi_inner(text, false)?
+}
+
+priv fn parse_meminfo_kb_val(key: str, rest: str) -> u64 fails { ParseError } {
+    let fields = split_ascii_fields(rest)
+    if fields.is_empty() || fields.len() > 2 {
+        fail ParseError { field: key.clone(), msg: "malformed meminfo value for $key" }
+    }
+    if fields.len() == 2 && fields[1] != "kB" {
+        fail ParseError { field: key.clone(), msg: "unexpected meminfo unit '${fields[1]}' for $key" }
+    }
+    std.num.parse_u64(fields[0]) catch {
+        _ => fail ParseError { field: key.clone(), msg: "malformed meminfo integer '${fields[0]}' for $key" },
+    }
+}
+
+priv fn compute_swap_used_pct(swap_total_kb: u64, swap_free_kb: u64) -> u32 {
+    if swap_total_kb == 0u64 || swap_free_kb >= swap_total_kb {
+        return 0u32
+    }
+    let used = swap_total_kb - swap_free_kb
+    let pct = if used <= std.u64.MAX / 100u64 {
+        (used * 100u64) / swap_total_kb
+    } else {
+        let denom = swap_total_kb / 100u64
+        if denom == 0u64 { 100u64 } else { used / denom }
+    }
+    if pct > 100u64 { 100u32 } else { pct.to_u32() }
+}
+
+/// Parses Linux `/proc/meminfo` (fail-closed if any required key is missing, duplicated, or corrupt).
+pub fn parse_meminfo(text: str) -> MemSample fails { ParseError } {
+    if text.trim().is_empty() {
+        fail ParseError { field: "meminfo", msg: "empty meminfo input" }
+    }
+    let total_kb: Option<u64> = .None
+    let available_kb: Option<u64> = .None
+    let swap_total_kb: Option<u64> = .None
+    let swap_free_kb: Option<u64> = .None
+    let lines = text.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let colon = trimmed.find(":") catch {
+            NotFound { .. } => fail ParseError { field: "meminfo", msg: "missing ':' in meminfo line" },
+        }
+        let key = trimmed[0..colon].trim()
+        let rest = trimmed[colon + 1..trimmed.len()]
+        if key == "MemTotal" {
+            if total_kb.is_some() { fail ParseError { field: key, msg: "duplicate MemTotal" } }
+            total_kb = .Some(parse_meminfo_kb_val("MemTotal", rest)?)
+        } else if key == "MemAvailable" {
+            if available_kb.is_some() { fail ParseError { field: key, msg: "duplicate MemAvailable" } }
+            available_kb = .Some(parse_meminfo_kb_val("MemAvailable", rest)?)
+        } else if key == "SwapTotal" {
+            if swap_total_kb.is_some() { fail ParseError { field: key, msg: "duplicate SwapTotal" } }
+            swap_total_kb = .Some(parse_meminfo_kb_val("SwapTotal", rest)?)
+        } else if key == "SwapFree" {
+            if swap_free_kb.is_some() { fail ParseError { field: key, msg: "duplicate SwapFree" } }
+            swap_free_kb = .Some(parse_meminfo_kb_val("SwapFree", rest)?)
+        }
+    }
+    let .Some(tot) = total_kb else { fail ParseError { field: "MemTotal", msg: "missing MemTotal" } }
+    let .Some(avail) = available_kb else { fail ParseError { field: "MemAvailable", msg: "missing MemAvailable" } }
+    let .Some(st) = swap_total_kb else { fail ParseError { field: "SwapTotal", msg: "missing SwapTotal" } }
+    let .Some(sf) = swap_free_kb else { fail ParseError { field: "SwapFree", msg: "missing SwapFree" } }
+    if tot == 0u64 {
+        fail ParseError { field: "MemTotal", msg: "MemTotal must be > 0" }
+    }
+    if avail > tot {
+        fail ParseError { field: "MemAvailable", msg: "MemAvailable exceeds MemTotal" }
+    }
+    if sf > st {
+        fail ParseError { field: "SwapFree", msg: "SwapFree exceeds SwapTotal" }
+    }
+    MemSample {
+        total_kb: tot,
+        available_kb: avail,
+        swap_total_kb: st,
+        swap_free_kb: sf,
+        swap_used_pct: compute_swap_used_pct(st, sf),
+    }
+}
+
+/// Parses Linux `/sys/devices/system/cpu/online` (for example `"0-13\n"` -> `14`, `"0-3,8-11"` -> `8`).
+pub fn parse_cpu_online(text: str) -> u32 fails { ParseError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail ParseError { field: "cpu_online", msg: "empty cpu online list" }
+    }
+    let total: u64 = 0
+    let parts = trimmed.split(",")
+    for part in parts {
+        let p = part.trim()
+        if p.is_empty() {
+            fail ParseError { field: "cpu_online", msg: "empty range in cpu online list" }
+        }
+        let dash: Option<u64> = try { .Some(p.find("-")?) } catch { NotFound { .. } => .None }
+        match dash {
+            .None => {
+                let _ = std.num.parse_u64(p) catch {
+                    _ => fail ParseError { field: "cpu_online", msg: "malformed cpu index '$p'" },
+                }
+                total += 1u64
+            },
+            .Some(idx) => {
+                let lo_s = p[0..idx]
+                let hi_s = p[idx + 1..p.len()]
+                let lo = std.num.parse_u64(lo_s) catch {
+                    _ => fail ParseError { field: "cpu_online", msg: "malformed cpu range start '$lo_s'" },
+                }
+                let hi = std.num.parse_u64(hi_s) catch {
+                    _ => fail ParseError { field: "cpu_online", msg: "malformed cpu range end '$hi_s'" },
+                }
+                if hi < lo || (hi - lo) > 65_536u64 {
+                    fail ParseError { field: "cpu_online", msg: "invalid cpu range '$p'" }
+                }
+                total += (hi - lo) + 1u64
+            },
+        }
+        if total > 65_536u64 {
+            fail ParseError { field: "cpu_online", msg: "cpu count exceeds 65536" }
+        }
+    }
+    if total == 0u64 {
+        fail ParseError { field: "cpu_online", msg: "cpu online list resolved to 0 CPUs" }
+    }
+    total.to_u32()
+}
+
+/// Counts `processor : N` entries from `/proc/cpuinfo` as a pure fallback if sysfs online is absent.
+pub fn parse_cpuinfo_count(text: str) -> u32 fails { ParseError } {
+    let count: u64 = 0
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("processor") {
+            let colon: Option<u64> = try { .Some(trimmed.find(":")?) } catch { NotFound { .. } => .None }
+            if colon is .Some(c) && trimmed[0..c].trim() == "processor" {
+                let _ = std.num.parse_u64(trimmed[c + 1..trimmed.len()].trim()) catch {
+                    _ => fail ParseError { field: "cpuinfo", msg: "malformed processor id in cpuinfo" },
+                }
+                count += 1u64
+            }
+        }
+    }
+    if count == 0u64 || count > 65_536u64 {
+        fail ParseError { field: "cpuinfo", msg: "no valid processor entries in cpuinfo" }
+    }
+    count.to_u32()
+}

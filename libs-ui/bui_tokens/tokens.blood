@@ -1,0 +1,415 @@
+/// House design-system tokens: Night/Day sRGB and IEC 61966-2-1 linear-light colors,
+/// WCAG contrast math, surface elevation, ANSI terminal colors, and spacing/radius/type scales.
+namespace bui_tokens
+
+/// Compact 8-bit sRGB color triplet (3 bytes).
+@derive(Eq, Show, Copy)
+pub struct Rgb8 {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Linear-light premultipliable RGBA channels in `[0.0, 1.0]` for GPU (`wgpu` / `pkg/ui`) compositing (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct RgbaLinear {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+/// Portable toolkit-independent color token: packed 24-bit sRGB hex (`0xRRGGBB`) plus alpha `[0.0, 1.0]` (8 bytes).
+/// Structural dividers should stay opaque (`alpha == 1.0`) because linear-light compositing brightens low-alpha hairlines.
+@derive(Eq, Show, Copy)
+pub struct TokenColor {
+    pub hex: u32
+    pub alpha: f32
+}
+
+/// Active theme polarity. Day is designed independently, never an algorithmic inversion of Night.
+@derive(Eq, Show, Copy)
+pub enum ThemeMode {
+    Night
+    Day
+}
+
+/// Typography role specification (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct TypeStyle {
+    pub size_px: f32
+    pub weight: u16
+    pub line_height_px: f32
+    pub letter_spacing_em: f32
+}
+
+/// House dense-tool five-step type scale (`> 64` bytes; borrows by default without `@derive(Copy)`).
+@derive(Eq, Show)
+pub struct TypeScale {
+    pub small: TypeStyle
+    pub body: TypeStyle
+    pub code: TypeStyle
+    pub title: TypeStyle
+    pub answer: TypeStyle
+}
+
+/// House seven-step spacing scale in logical pixels (28 bytes).
+@derive(Eq, Show, Copy)
+pub struct SpacingScale {
+    pub xs: f32
+    pub sm: f32
+    pub md: f32
+    pub lg: f32
+    pub xl: f32
+    pub xxl: f32
+    pub section: f32
+}
+
+/// House five-step corner radius scale in logical pixels (20 bytes).
+@derive(Eq, Show, Copy)
+pub struct RadiusScale {
+    pub small: f32
+    pub control: f32
+    pub surface: f32
+    pub card: f32
+    pub float_radius: f32
+}
+
+/// Complete House color palette covering surfaces, accent, text hierarchy, state, kind, and opaque dividers.
+/// Intentionally omits `@derive(Copy)` because the struct exceeds 64 bytes (`large_copy_struct`).
+@derive(Eq, Show)
+pub struct Palette {
+    pub background: TokenColor
+    pub frame: TokenColor
+    pub card: TokenColor
+    pub float_surface: TokenColor
+    pub well: TokenColor
+    pub hover: TokenColor
+    pub selected: TokenColor
+    pub primary: TokenColor
+    pub on_primary: TokenColor
+    pub ink: TokenColor
+    pub soft: TokenColor
+    pub mute: TokenColor
+    pub run: TokenColor
+    pub ok: TokenColor
+    pub warn: TokenColor
+    pub bad: TokenColor
+    pub ok_tint: TokenColor
+    pub bad_tint: TokenColor
+    pub kind_violet: TokenColor
+    pub kind_green: TokenColor
+    pub kind_orange: TokenColor
+    pub kind_teal: TokenColor
+    pub kind_blue: TokenColor
+    pub kind_rose: TokenColor
+    pub link: TokenColor
+    pub rim: TokenColor
+    pub shade: TokenColor
+}
+
+/// 16-color ANSI palette for `pkg/terminal` applications, paired with Night and Day themes.
+@derive(Eq, Show)
+pub struct AnsiPalette {
+    pub c0: TokenColor
+    pub c1: TokenColor
+    pub c2: TokenColor
+    pub c3: TokenColor
+    pub c4: TokenColor
+    pub c5: TokenColor
+    pub c6: TokenColor
+    pub c7: TokenColor
+    pub c8: TokenColor
+    pub c9: TokenColor
+    pub c10: TokenColor
+    pub c11: TokenColor
+    pub c12: TokenColor
+    pub c13: TokenColor
+    pub c14: TokenColor
+    pub c15: TokenColor
+}
+
+/// Standard row heights and fill inset from House layout rules.
+pub const DENSE_ROW_HEIGHT_PX: f32 = 28.0
+pub const NORMAL_ROW_HEIGHT_PX: f32 = 36.0
+pub const TOUCH_ROW_HEIGHT_PX: f32 = 44.0
+pub const ROW_FILL_INSET_Y_PX: f32 = 2.0
+pub const FOCUS_RING_WIDTH_PX: f32 = 2.0
+
+/// Constructs an opaque `TokenColor` (`alpha = 1.0`) from packed `0xRRGGBB`.
+pub fn TokenColor.opaque(hex: u32) -> TokenColor {
+    TokenColor { hex: hex & 0x00ff_ffffu32, alpha: 1.0 }
+}
+
+/// Constructs a `TokenColor` from packed `0xRRGGBB` and alpha clamped to `[0.0, 1.0]`.
+pub fn TokenColor.with_alpha(hex: u32, alpha: f32) -> TokenColor {
+    let clamped = if alpha.is_nan() || alpha <= 0.0 {
+        0.0
+    } else if alpha >= 1.0 {
+        1.0
+    } else {
+        alpha
+    }
+    TokenColor { hex: hex & 0x00ff_ffffu32, alpha: clamped }
+}
+
+/// Returns true iff `c` is fully opaque (`alpha >= 1.0`).
+pub fn TokenColor.is_opaque(c: TokenColor) -> bool {
+    c.alpha >= 1.0
+}
+
+/// Unpacks 24-bit `0xRRGGBB` into 8-bit sRGB channels.
+pub fn hex_to_rgb8(hex: u32) -> Rgb8 {
+    Rgb8 {
+        r: ((hex >> 16) & 0xffu32).to_u8()
+        g: ((hex >> 8) & 0xffu32).to_u8()
+        b: (hex & 0xffu32).to_u8()
+    }
+}
+
+/// Returns 8-bit sRGB components of `c`.
+pub fn TokenColor.rgb8(c: TokenColor) -> Rgb8 {
+    hex_to_rgb8(c.hex)
+}
+
+// blood-polyfill(0.0.26): pure zero-GPU IEC 61966-2-1 sRGB-to-linear conversion -> retire when std or zero-GPU pkg/color exports pure sRGB transfer helpers
+/// Converts a single normalized sRGB channel (`[0.0, 1.0]`) to linear light (IEC 61966-2-1).
+pub fn srgb_channel_to_linear(c: f32) -> f32 {
+    let x = if c.is_nan() || c <= 0.0 {
+        0.0
+    } else if c >= 1.0 {
+        1.0
+    } else {
+        c
+    }
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        std.f32.pow((x + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Converts a single linear-light channel (`[0.0, 1.0]`) back to normalized sRGB (IEC 61966-2-1).
+pub fn linear_channel_to_srgb(c: f32) -> f32 {
+    let x = if c.is_nan() || c <= 0.0 {
+        0.0
+    } else if c >= 1.0 {
+        1.0
+    } else {
+        c
+    }
+    if x <= 0.0031308 {
+        12.92 * x
+    } else {
+        1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055
+    }
+}
+
+/// Converts packed 24-bit sRGB `hex` (`0xRRGGBB`) and `alpha` into linear-light `RgbaLinear`.
+pub fn srgb_hex_to_linear(hex: u32, alpha: f32) -> RgbaLinear {
+    let rgb = hex_to_rgb8(hex)
+    let a = if alpha.is_nan() || alpha <= 0.0 {
+        0.0
+    } else if alpha >= 1.0 {
+        1.0
+    } else {
+        alpha
+    }
+    RgbaLinear {
+        r: srgb_channel_to_linear(rgb.r.to_f32() / 255.0)
+        g: srgb_channel_to_linear(rgb.g.to_f32() / 255.0)
+        b: srgb_channel_to_linear(rgb.b.to_f32() / 255.0)
+        a
+    }
+}
+
+/// Converts `c` into linear-light `RgbaLinear` for GPU (`wgpu` / `pkg/ui`) compositing.
+pub fn TokenColor.to_linear(c: TokenColor) -> RgbaLinear {
+    srgb_hex_to_linear(c.hex, c.alpha)
+}
+
+/// Computes WCAG 2.x relative luminance (`[0.0, 1.0]`) of `c`'s opaque RGB channels.
+pub fn TokenColor.relative_luminance(c: TokenColor) -> f32 {
+    let lin = c.to_linear()
+    0.2126 * lin.r + 0.7152 * lin.g + 0.0722 * lin.b
+}
+
+/// Computes WCAG 2.x contrast ratio (`[1.0, 21.0]`) between two opaque color tokens.
+pub fn contrast_ratio(a: TokenColor, b: TokenColor) -> f32 {
+    let la = a.relative_luminance()
+    let lb = b.relative_luminance()
+    let hi = std.f32.max(la, lb)
+    let lo = std.f32.min(la, lb)
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Computes nested inner corner radius `max(0.0, outer - inset)` (never negative).
+pub fn nested_radius(outer: f32, inset: f32) -> f32 {
+    let raw = outer - inset
+    if raw.is_nan() || raw <= 0.0 {
+        0.0
+    } else {
+        raw
+    }
+}
+
+/// Default House spacing scale (`4, 8, 12, 16, 24, 32, 48` px).
+pub fn SpacingScale.house() -> SpacingScale {
+    SpacingScale {
+        xs: 4.0
+        sm: 8.0
+        md: 12.0
+        lg: 16.0
+        xl: 24.0
+        xxl: 32.0
+        section: 48.0
+    }
+}
+
+/// Default House radius scale (`6, 8, 12, 16, 20` px).
+pub fn RadiusScale.house() -> RadiusScale {
+    RadiusScale {
+        small: 6.0
+        control: 8.0
+        surface: 12.0
+        card: 16.0
+        float_radius: 20.0
+    }
+}
+
+/// Default House dense-tool five-step typography scale.
+pub fn TypeScale.dense_tool() -> TypeScale {
+    TypeScale {
+        small: TypeStyle { size_px: 12.0, weight: 400u16, line_height_px: 16.0, letter_spacing_em: 0.0 }
+        body: TypeStyle { size_px: 13.0, weight: 400u16, line_height_px: 18.0, letter_spacing_em: 0.0 }
+        code: TypeStyle { size_px: 14.0, weight: 400u16, line_height_px: 22.0, letter_spacing_em: 0.0 }
+        title: TypeStyle { size_px: 14.0, weight: 500u16, line_height_px: 20.0, letter_spacing_em: 0.0 }
+        answer: TypeStyle { size_px: 30.0, weight: 600u16, line_height_px: 36.0, letter_spacing_em: -0.02 }
+    }
+}
+
+/// House Night palette (matches canonical `tokens.css`).
+pub fn Palette.night() -> Palette {
+    Palette {
+        background: TokenColor.opaque(0x101116u32)
+        frame: TokenColor.opaque(0x181a21u32)
+        card: TokenColor.opaque(0x212430u32)
+        float_surface: TokenColor.opaque(0x242732u32)
+        well: TokenColor.opaque(0x0c0d11u32)
+        hover: TokenColor.opaque(0x232631u32)
+        selected: TokenColor.opaque(0x2c3658u32)
+        primary: TokenColor.opaque(0x8fb0ffu32)
+        on_primary: TokenColor.opaque(0x0d1220u32)
+        ink: TokenColor.opaque(0xf0f0f1u32)
+        soft: TokenColor.opaque(0xc9c9cfu32)
+        mute: TokenColor.opaque(0xa3a6b5u32)
+        run: TokenColor.opaque(0x8aabffu32)
+        ok: TokenColor.opaque(0x7fdc8du32)
+        warn: TokenColor.opaque(0xe9b44cu32)
+        bad: TokenColor.opaque(0xff8a78u32)
+        ok_tint: TokenColor.opaque(0x1b2a1eu32)
+        bad_tint: TokenColor.opaque(0x2e201fu32)
+        kind_violet: TokenColor.opaque(0xd3aeffu32)
+        kind_green: TokenColor.opaque(0xaad89fu32)
+        kind_orange: TokenColor.opaque(0xebb780u32)
+        kind_teal: TokenColor.opaque(0x8bd5d0u32)
+        kind_blue: TokenColor.opaque(0x9bb9ffu32)
+        kind_rose: TokenColor.opaque(0xf58fb4u32)
+        link: TokenColor.opaque(0x5a5a66u32)
+        rim: TokenColor.opaque(0x34343au32)
+        shade: TokenColor.with_alpha(0x000000u32, 0.54)
+    }
+}
+
+/// House Day palette (matches canonical `tokens.css`).
+pub fn Palette.day() -> Palette {
+    Palette {
+        background: TokenColor.opaque(0xffffffu32)
+        frame: TokenColor.opaque(0xeceef4u32)
+        card: TokenColor.opaque(0xeef1f8u32)
+        float_surface: TokenColor.opaque(0xffffffu32)
+        well: TokenColor.opaque(0xf3f5fau32)
+        hover: TokenColor.opaque(0xdfe3edu32)
+        selected: TokenColor.opaque(0xccd9f8u32)
+        primary: TokenColor.opaque(0x2049a3u32)
+        on_primary: TokenColor.opaque(0xffffffu32)
+        ink: TokenColor.opaque(0x17171au32)
+        soft: TokenColor.opaque(0x35353bu32)
+        mute: TokenColor.opaque(0x4c4f5cu32)
+        run: TokenColor.opaque(0x2049a3u32)
+        ok: TokenColor.opaque(0x1a5e27u32)
+        warn: TokenColor.opaque(0x724500u32)
+        bad: TokenColor.opaque(0xa82b19u32)
+        ok_tint: TokenColor.opaque(0xe2f1e4u32)
+        bad_tint: TokenColor.opaque(0xf6e6e3u32)
+        kind_violet: TokenColor.opaque(0x68338bu32)
+        kind_green: TokenColor.opaque(0x2c5d34u32)
+        kind_orange: TokenColor.opaque(0x814214u32)
+        kind_teal: TokenColor.opaque(0x135e60u32)
+        kind_blue: TokenColor.opaque(0x2049a3u32)
+        kind_rose: TokenColor.opaque(0x9c2354u32)
+        link: TokenColor.opaque(0x85858fu32)
+        rim: TokenColor.opaque(0xc6c6cfu32)
+        shade: TokenColor.with_alpha(0x000000u32, 0.19)
+    }
+}
+
+/// Returns the House palette for `mode`.
+pub fn Palette.for_mode(mode: ThemeMode) -> Palette {
+    match mode {
+        .Night => Palette.night()
+        .Day => Palette.day()
+    }
+}
+
+/// House 16-color ANSI palette for Night terminals.
+pub fn AnsiPalette.night() -> AnsiPalette {
+    AnsiPalette {
+        c0: TokenColor.opaque(0x212430u32)
+        c1: TokenColor.opaque(0xff887eu32)
+        c2: TokenColor.opaque(0x70c778u32)
+        c3: TokenColor.opaque(0xd0aa46u32)
+        c4: TokenColor.opaque(0x87aeffu32)
+        c5: TokenColor.opaque(0xd694d9u32)
+        c6: TokenColor.opaque(0x55c3c6u32)
+        c7: TokenColor.opaque(0xc9c9cfu32)
+        c8: TokenColor.opaque(0xa3a6b5u32)
+        c9: TokenColor.opaque(0xfebab3u32)
+        c10: TokenColor.opaque(0x9de2a2u32)
+        c11: TokenColor.opaque(0xe9ca80u32)
+        c12: TokenColor.opaque(0xb6cefeu32)
+        c13: TokenColor.opaque(0xeeb8f1u32)
+        c14: TokenColor.opaque(0x8cdee1u32)
+        c15: TokenColor.opaque(0xf0f0f1u32)
+    }
+}
+
+/// House 16-color ANSI palette for Day terminals.
+pub fn AnsiPalette.day() -> AnsiPalette {
+    AnsiPalette {
+        c0: TokenColor.opaque(0x17171au32)
+        c1: TokenColor.opaque(0x861116u32)
+        c2: TokenColor.opaque(0x005818u32)
+        c3: TokenColor.opaque(0x5a4401u32)
+        c4: TokenColor.opaque(0x24428au32)
+        c5: TokenColor.opaque(0x662c6bu32)
+        c6: TokenColor.opaque(0x005355u32)
+        c7: TokenColor.opaque(0x656972u32)
+        c8: TokenColor.opaque(0x4c4f5cu32)
+        c9: TokenColor.opaque(0xa61c20u32)
+        c10: TokenColor.opaque(0x006d1fu32)
+        c11: TokenColor.opaque(0x715701u32)
+        c12: TokenColor.opaque(0x3055aau32)
+        c13: TokenColor.opaque(0x803a85u32)
+        c14: TokenColor.opaque(0x04686bu32)
+        c15: TokenColor.opaque(0x72747bu32)
+    }
+}
+
+/// Returns the 16-color ANSI palette for `mode`.
+pub fn AnsiPalette.for_mode(mode: ThemeMode) -> AnsiPalette {
+    match mode {
+        .Night => AnsiPalette.night()
+        .Day => AnsiPalette.day()
+    }
+}

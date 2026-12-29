@@ -1,0 +1,213 @@
+/// Text and JSON formatters for `bslot status` and `bslot run --json`.
+namespace bslot
+
+priv fn write_psi_json(mut w: bjson.PrettyJson, psi: bsched.PsiSample) {
+    w.begin_object()
+    w.key("some_avg10_bp", true); w.u64_val(psi.some_avg10_bp.to_u64())
+    w.key("some_avg60_bp", false); w.u64_val(psi.some_avg60_bp.to_u64())
+    w.key("some_avg300_bp", false); w.u64_val(psi.some_avg300_bp.to_u64())
+    w.key("full_avg10_bp", false); w.u64_val(psi.full_avg10_bp.to_u64())
+    w.key("full_avg60_bp", false); w.u64_val(psi.full_avg60_bp.to_u64())
+    w.key("full_avg300_bp", false); w.u64_val(psi.full_avg300_bp.to_u64())
+    w.end_object()
+}
+
+priv fn write_lock_probe_json(mut w: bjson.PrettyJson, p: LockProbe) {
+    w.begin_object()
+    w.key("slot", true); w.str_val(p.slot_name)
+    w.key("active", false); w.bool_val(p.active)
+    w.key("stale", false); w.bool_val(p.stale)
+    match p.meta {
+        .Some(m) => {
+            w.key("pid", false); w.u64_val(m.pid.to_u64())
+            w.key("bucket", false); w.str_val(m.bucket.as_str())
+            w.key("ram_mb", false); w.u64_val(m.ram_mb)
+            w.key("jobs", false); w.u64_val(m.jobs.to_u64())
+            w.key("started_ms", false); w.i64_val(m.started_ms)
+            w.key("prog", false); w.str_val(m.prog)
+        },
+        .None => {
+            w.key("pid", false); w.null_val()
+        },
+    }
+    w.end_object()
+}
+
+/// Formats `bslot status` as concise human-readable text.
+pub fn format_status_text(
+    snap: HostSnapshot,
+    probes: [LockProbe],
+    budget: bsched.BudgetState,
+) -> str {
+    let j_micro = bsched.recommend_jobs_with_cpu(snap.cpus, .Micro, snap.psi_mem, snap.psi_cpu, snap.mem)
+    let j_med = bsched.recommend_jobs_with_cpu(snap.cpus, .Med, snap.psi_mem, snap.psi_cpu, snap.mem)
+    let j_heavy = bsched.recommend_jobs_with_cpu(snap.cpus, .Heavy, snap.psi_mem, snap.psi_cpu, snap.mem)
+    let med_slots = bsched.med_slot_limit(snap.psi_mem, snap.mem)
+    let adm_micro = budget.admit(.Micro, bsched.default_ram_mb(.Micro), snap.psi_mem, snap.mem).as_str()
+    let adm_med = budget.admit(.Med, bsched.default_ram_mb(.Med), snap.psi_mem, snap.mem).as_str()
+    let adm_heavy = budget.admit(.Heavy, bsched.default_ram_mb(.Heavy), snap.psi_mem, snap.mem).as_str()
+    let cg_str = if snap.cgroup_available { "yes" } else { "no" }
+    let swap_used_mb = snap.mem.swap_used_kb() / 1024u64
+    let swap_tot_mb = snap.mem.swap_total_kb / 1024u64
+
+    let active_cnt: u64 = 0
+    let stale_cnt: u64 = 0
+    for p in probes {
+        if p.active { active_cnt += 1 }
+        if p.stale { stale_cnt += 1 }
+    }
+
+    let out = std.text.with_capacity(512)
+    out.push("bslot status (cpus=${snap.cpus} cgroup=${cg_str})\n")
+    out.push("memory: avail=${snap.mem.available_mb()} MiB / ${snap.mem.total_mb()} MiB | swap=${snap.mem.swap_used_pct}% (${swap_used_mb} / ${swap_tot_mb} MiB)\n")
+    out.push("psi mem: some10=${bsched.fmt_bp_pct(snap.psi_mem.some_avg10_bp)}% some60=${bsched.fmt_bp_pct(snap.psi_mem.some_avg60_bp)}% full10=${bsched.fmt_bp_pct(snap.psi_mem.full_avg10_bp)}% full60=${bsched.fmt_bp_pct(snap.psi_mem.full_avg60_bp)}%\n")
+    out.push("psi cpu: some10=${bsched.fmt_bp_pct(snap.psi_cpu.some_avg10_bp)}% some60=${bsched.fmt_bp_pct(snap.psi_cpu.some_avg60_bp)}%\n")
+    out.push("jobs: micro=${j_micro} med=${j_med} heavy=${j_heavy} | med_slots=${med_slots}\n")
+    out.push("admit: micro=${adm_micro} med=${adm_med} heavy=${adm_heavy}\n")
+    out.push("locks: active=${active_cnt} stale=${stale_cnt} ram_used=${budget.used_ram_mb}/${budget.max_ram_mb} MiB\n")
+    for p in probes {
+        if !p.active && !p.stale {
+            continue
+        }
+        let tag = if p.active { "active" } else { "stale" }
+        match p.meta {
+            .Some(m) => out.push("  [${tag}] ${p.slot_name} pid=${m.pid} bucket=${m.bucket.as_str()} jobs=${m.jobs} ram=${m.ram_mb}MiB prog=${m.prog}\n"),
+            .None => out.push("  [${tag}] ${p.slot_name}\n"),
+        }
+    }
+    out
+}
+
+/// Formats `bslot status --json`, honoring `OutputBudget` (`--lines`, `--max-bytes`).
+pub fn format_status_json(
+    snap: HostSnapshot,
+    probes: [LockProbe],
+    budget: bsched.BudgetState,
+    out_budget: bcore.OutputBudget,
+) -> Result<str, str> {
+    let active_list: Vec<LockProbe> = []
+    let stale_list: Vec<LockProbe> = []
+    for p in probes {
+        if p.active { active_list.push(p.clone()) }
+        else if p.stale { stale_list.push(p.clone()) }
+    }
+    let j_micro = bsched.recommend_jobs_with_cpu(snap.cpus, .Micro, snap.psi_mem, snap.psi_cpu, snap.mem)
+    let j_med = bsched.recommend_jobs_with_cpu(snap.cpus, .Med, snap.psi_mem, snap.psi_cpu, snap.mem)
+    let j_heavy = bsched.recommend_jobs_with_cpu(snap.cpus, .Heavy, snap.psi_mem, snap.psi_cpu, snap.mem)
+    let med_slots = bsched.med_slot_limit(snap.psi_mem, snap.mem)
+    let adm_micro = budget.admit(.Micro, bsched.default_ram_mb(.Micro), snap.psi_mem, snap.mem).as_str()
+    let adm_med = budget.admit(.Med, bsched.default_ram_mb(.Med), snap.psi_mem, snap.mem).as_str()
+    let adm_heavy = budget.admit(.Heavy, bsched.default_ram_mb(.Heavy), snap.psi_mem, snap.mem).as_str()
+
+    let max_active = if out_budget.lines > 0 && out_budget.lines < active_list.len() { out_budget.lines } else { active_list.len() }
+    let max_stale = if out_budget.lines > 0 && out_budget.lines < stale_list.len() { out_budget.lines } else { stale_list.len() }
+    let show_active = max_active
+    let show_stale = max_stale
+
+    loop {
+        let w = bjson.PrettyJson.with_capacity(640, false)
+        w.begin_object()
+        w.key("ok", true); w.bool_val(true)
+        w.key("cpus", false); w.u64_val(snap.cpus.to_u64())
+        w.key("cgroup_available", false); w.bool_val(snap.cgroup_available)
+        w.key("mem", false)
+        w.begin_object()
+        w.key("total_kb", true); w.u64_val(snap.mem.total_kb)
+        w.key("available_kb", false); w.u64_val(snap.mem.available_kb)
+        w.key("available_mb", false); w.u64_val(snap.mem.available_mb())
+        w.key("swap_total_kb", false); w.u64_val(snap.mem.swap_total_kb)
+        w.key("swap_free_kb", false); w.u64_val(snap.mem.swap_free_kb)
+        w.key("swap_used_pct", false); w.u64_val(snap.mem.swap_used_pct.to_u64())
+        w.end_object()
+        w.key("psi_memory", false); write_psi_json(mut w, snap.psi_mem)
+        w.key("psi_cpu", false); write_psi_json(mut w, snap.psi_cpu)
+        w.key("recommended_jobs", false)
+        w.begin_object()
+        w.key("micro", true); w.u64_val(j_micro.to_u64())
+        w.key("med", false); w.u64_val(j_med.to_u64())
+        w.key("heavy", false); w.u64_val(j_heavy.to_u64())
+        w.end_object()
+        w.key("med_slots_allowed", false); w.u64_val(med_slots.to_u64())
+        w.key("admission", false)
+        w.begin_object()
+        w.key("micro", true); w.str_val(adm_micro)
+        w.key("med", false); w.str_val(adm_med)
+        w.key("heavy", false); w.str_val(adm_heavy)
+        w.end_object()
+        w.key("budget", false)
+        w.begin_object()
+        w.key("used_ram_mb", true); w.u64_val(budget.used_ram_mb)
+        w.key("max_ram_mb", false); w.u64_val(budget.max_ram_mb)
+        w.key("active_heavy", false); w.u64_val(budget.active_heavy.to_u64())
+        w.key("active_med", false); w.u64_val(budget.active_med.to_u64())
+        w.key("active_micro", false); w.u64_val(budget.active_micro.to_u64())
+        w.end_object()
+        w.key("active_locks", false)
+        if show_active == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..show_active {
+                w.sep(i == 0)
+                write_lock_probe_json(mut w, active_list[i])
+            }
+            w.end_array()
+        }
+        w.key("stale_locks", false)
+        if show_stale == 0 {
+            w.empty_array()
+        } else {
+            w.begin_array()
+            for i in 0..show_stale {
+                w.sep(i == 0)
+                write_lock_probe_json(mut w, stale_list[i])
+            }
+            w.end_array()
+        }
+        let truncated = show_active < active_list.len() || show_stale < stale_list.len()
+        if out_budget.lines > 0 || out_budget.max_bytes > 0 || truncated {
+            w.key("truncated", false); w.bool_val(truncated)
+        }
+        w.end_object()
+        w.newline()
+        let rendered = w.into_str()
+        if out_budget.max_bytes == 0 || rendered.len() <= out_budget.max_bytes {
+            return .Ok(move rendered)
+        }
+        if show_stale > 0 {
+            show_stale -= 1
+        } else if show_active > 0 {
+            show_active -= 1
+        } else {
+            return .Err("JSON output exceeds --max-bytes (${out_budget.max_bytes} bytes)")
+        }
+    }
+}
+
+/// Formats `bslot run --json` summary as one compact JSON line.
+pub fn format_run_json(o: RunOutcome) -> str {
+    let w = bjson.PrettyJson.with_capacity(256, false)
+    w.begin_object()
+    w.key("ok", true); w.bool_val(o.exit_code == 0u8)
+    w.key("bucket", false); w.str_val(o.bucket.as_str())
+    w.key("slot", false); w.str_val(o.slot_name)
+    w.key("jobs", false); w.u64_val(o.jobs.to_u64())
+    w.key("wait_ms", false); w.u64_val(o.wait_ms)
+    w.key("duration_ms", false); w.u64_val(o.duration_ms)
+    w.key("exit_code", false); w.u64_val(o.exit_code.to_u64())
+    w.key("cgroup_used", false); w.bool_val(o.cgroup_used)
+    w.key("mem_avail_mb_before", false); w.u64_val(o.mem_avail_mb_before)
+    w.key("swap_used_pct_before", false); w.u64_val(o.swap_used_pct_before.to_u64())
+    w.key("psi_before", false)
+    w.begin_object()
+    w.key("some_avg10_bp", true); w.u64_val(o.psi_before.some_avg10_bp.to_u64())
+    w.key("full_avg10_bp", false); w.u64_val(o.psi_before.full_avg10_bp.to_u64())
+    w.end_object()
+    match o.interrupted_sig {
+        .Some(s) => { w.key("signal", false); w.i64_val(s.to_i64()) },
+        .None => (),
+    }
+    w.end_object()
+    w.newline()
+    w.into_str()
+}

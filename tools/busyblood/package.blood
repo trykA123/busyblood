@@ -1,4 +1,4 @@
-/// busyblood: self-contained discovery and cheatsheet meta-binary for the blood-agent-tools suite.
+/// busyblood: self-contained discovery and cheatsheet meta-binary for the busyblood suite.
 Package {
     name: "busyblood"
     src: "."
