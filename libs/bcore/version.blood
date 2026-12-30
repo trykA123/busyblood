@@ -1,12 +1,13 @@
 /// Shared toolkit/toolchain version constants and `@cold` `--version` formatters (`caps: []`).
 namespace bcore
 
-/// Release version of the `busyblood` toolkit.
+/// Default toolkit release version constant.
 pub const TOOLKIT_VERSION: str = "0.3.0"
 
 /// Pinned Blood toolchain version used to build this workspace.
 pub const BLOOD_TOOLCHAIN_VERSION: str = "0.0.26"
 
+// blood-polyfill(0.0.26): git_dep_ambient_host_arch -> retire when compile-time target arch works in .Git deps
 /// Maps an optional `std.os.CpuArch` value to a stable architecture string (`caps: []`, pure).
 /// Callers pass `std.os.host_arch_raw()` from their root binary so `bcore` stays `.Git`-importable.
 @cold

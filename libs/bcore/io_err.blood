@@ -1,4 +1,4 @@
-/// Shared pure I/O error formatting helpers for `busyblood`.
+/// Shared pure I/O error formatting helpers (`caps: []`).
 namespace bcore
 
 /// Maps a `std.sys.IoKind` to a stable snake_case machine error code for `--json` errors.
