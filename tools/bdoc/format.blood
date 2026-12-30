@@ -1,8 +1,6 @@
 /// Compact RFC 8259 JSON and human-readable text formatters for `bdoc`.
 namespace bdoc
 
-priv const HEX_LOWER: str = "0123456789abcdef"
-
 /// Out-of-line append helpers to prevent `--opt 3` capacity-growth inlining bloat.
 @inline(never)
 pub fn w_s(mut out: std.bytes.Bytes, s: str) {
@@ -69,56 +67,17 @@ pub fn push_dec_u64(mut out: std.bytes.Bytes, v0: u64) {
     w_bs(mut out, buf[pos..20])
 }
 
-/// Appends a quoted RFC 8259 JSON string directly from raw UTF-8 bytes.
-@inline(never)
-pub fn push_json_bytes(mut out: std.bytes.Bytes, bs: [u8]) {
-    let hex: [u8] = HEX_LOWER
-    w_b(mut out, '"')
-    let seg: u64 = 0
-    for i in 0..bs.len {
-        let b = bs[i]
-        if b == '"' || b == '\\' || b < 0x20u8 {
-            if i > seg {
-                w_bs(mut out, bs[seg..i])
-            }
-            if b == '"' { w_s(mut out, "\\\"") }
-            else if b == '\\' { w_s(mut out, "\\\\") }
-            else if b == '\n' { w_s(mut out, "\\n") }
-            else if b == '\r' { w_s(mut out, "\\r") }
-            else if b == '\t' { w_s(mut out, "\\t") }
-            else if b == 0x08u8 { w_s(mut out, "\\b") }
-            else if b == 0x0cu8 { w_s(mut out, "\\f") }
-            else {
-                w_s(mut out, "\\u00")
-                w_b(mut out, hex[(b >> 4u8).to_u64()])
-                w_b(mut out, hex[(b & 0x0fu8).to_u64()])
-            }
-            seg = i + 1
-        }
-    }
-    if seg < bs.len {
-        w_bs(mut out, bs[seg..bs.len])
-    }
-    w_b(mut out, '"')
-}
-
-@inline(never)
-priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
-    let bs: [u8] = s
-    push_json_bytes(mut out, bs)
-}
-
 @inline(never)
 priv fn key_only(mut out: std.bytes.Bytes, k: str, first: bool) {
     if !first { w_b(mut out, ',') }
-    push_json_str(mut out, k)
+    bjson.push_json_str_lossy(mut out, k)
     w_b(mut out, ':')
 }
 
 @inline(never)
 priv fn kv_str(mut out: std.bytes.Bytes, k: str, v: str, first: bool) {
     key_only(mut out, k, first)
-    push_json_str(mut out, v)
+    bjson.push_json_str_lossy(mut out, v)
 }
 
 @inline(never)
@@ -138,7 +97,7 @@ priv fn push_str_array(mut out: std.bytes.Bytes, items: [str]) {
     w_b(mut out, '[')
     for i in 0..items.len {
         if i > 0 { w_b(mut out, ',') }
-        push_json_str(mut out, items[i])
+        bjson.push_json_str_lossy(mut out, items[i])
     }
     w_b(mut out, ']')
 }
@@ -261,7 +220,7 @@ priv fn format_slice_json_budget(
     kv_u64(mut out, "end_byte", end_byte, false)
     kv_bool(mut out, "no_children", no_children, false)
     key_only(mut out, "content", false)
-    push_json_bytes(mut out, content_bytes)
+    bjson.push_json_bytes_lossy(mut out, content_bytes)
     w_s(mut out, "}\n")
     out
 }

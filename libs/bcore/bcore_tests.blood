@@ -157,8 +157,8 @@ test "fmt_fixed2, fmt_bytes_human, fmt_duration_ms, and hex_encode work" {
     assert hex_buf.into_str_lossy() == "000afeff"
 }
 
-test "version helpers expose 0.4.0, 0.0.28, cpu_arch_name, and --version/--json scanning" {
-    assert TOOLKIT_VERSION == "0.4.0"
+test "version helpers expose 0.4.1, 0.0.28, cpu_arch_name, and --version/--json scanning" {
+    assert TOOLKIT_VERSION == "0.4.1"
     assert BLOOD_TOOLCHAIN_VERSION == "0.0.28"
     assert cpu_arch_name(.Some(.X86_64)) == "x86_64"
     assert cpu_arch_name(.Some(.Aarch64)) == "aarch64"
@@ -166,21 +166,21 @@ test "version helpers expose 0.4.0, 0.0.28, cpu_arch_name, and --version/--json 
 
     let arch = cpu_arch_name(.Some(.X86_64))
     let vt = format_version_text("bgit", TOOLKIT_VERSION, arch)
-    assert vt == "bgit 0.4.0 (blood 0.0.28; blood; x86_64)\n"
+    assert vt == "bgit 0.4.1 (blood 0.0.28; blood; x86_64)\n"
 
     let vj = format_version_json("bgit", TOOLKIT_VERSION, arch)
     assert vj.ends_with("\n")
     let cur = std.json.Cursor.new(vj)
     assert cur.field("name")?.as_str()? == "bgit"
-    assert cur.field("version")?.as_str()? == "0.4.0"
+    assert cur.field("version")?.as_str()? == "0.4.1"
     assert cur.field("blood")?.as_str()? == "0.0.28"
     assert cur.field("impl")?.as_str()? == "blood"
     assert cur.field("arch")?.as_str()? == "x86_64"
 
-    assert format_version_output("bgit", "0.4.0", "x86_64", false) == vt
-    assert format_version_output("bgit", "0.4.0", "x86_64", true) == vj
-    assert format_version_text("bgit", "0.4.0", cpu_arch_name(.Some(.Aarch64))) == "bgit 0.4.0 (blood 0.0.28; blood; aarch64)\n"
-    assert format_version_text("bgit", "0.4.0", cpu_arch_name(.None)) == "bgit 0.4.0 (blood 0.0.28; blood; unknown)\n"
+    assert format_version_output("bgit", "0.4.1", "x86_64", false) == vt
+    assert format_version_output("bgit", "0.4.1", "x86_64", true) == vj
+    assert format_version_text("bgit", "0.4.1", cpu_arch_name(.Some(.Aarch64))) == "bgit 0.4.1 (blood 0.0.28; blood; aarch64)\n"
+    assert format_version_text("bgit", "0.4.1", cpu_arch_name(.None)) == "bgit 0.4.1 (blood 0.0.28; blood; unknown)\n"
 
     let v_none: Vec<str> = ["--help", "--", "--version"]
     assert scan_version_flag(v_none.view_of(), 0)? == .None
@@ -271,4 +271,14 @@ test "io_error_code maps every IoKind variant to stable snake_case code" {
     assert io_error_code(.UnexpectedEof) == "io_eof"
     assert io_error_code(.WouldBlock) == "io_would_block"
     assert io_error_code(.Other { code: 5 }) == "io_error"
+}
+
+test "str_in_slice matches exact elements and handles empty slices" {
+    let empty: [str] = []
+    assert !str_in_slice("a", empty)
+    let items: [str; 3] = ["alpha", "beta", "gamma"]
+    assert str_in_slice("alpha", items)
+    assert str_in_slice("gamma", items)
+    assert !str_in_slice("bet", items)
+    assert !str_in_slice("", items)
 }

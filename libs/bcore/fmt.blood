@@ -92,3 +92,13 @@ pub fn push_hex(mut out: std.bytes.Bytes, bytes: [u8]) {
 pub fn hex_encode(bytes: [u8]) -> str {
     std.enc.hex_str(bytes)
 }
+
+/// Returns `true` if `needle` appears in `items` (pure `caps: []` slice membership).
+pub fn str_in_slice(needle: str, items: [str]) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
