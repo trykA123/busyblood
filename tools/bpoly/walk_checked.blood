@@ -27,7 +27,7 @@ priv fn cmp_walk_errors(a: WalkTreeError, b: WalkTreeError) -> Ordering {
     std.text.cmp(a.detail, b.detail)
 }
 
-// blood-polyfill(0.0.26): openat_dirfd_confinement -> retire when std.sys.Fs adds openat/RESOLVE_BENEATH
+// blood-polyfill(0.0.28): openat_dirfd_confinement -> retire when std.sys.Fs adds openat/RESOLVE_BENEATH
 /// Verifies `dir` is a non-symlink directory whose canonical `Fs.resolve` stays strictly under `root_res`.
 priv fn check_canonical_dir_confined(dir: str, root_res: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
     let lst = std.sys.Fs.lstat(dir) catch {

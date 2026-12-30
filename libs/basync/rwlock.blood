@@ -1,5 +1,5 @@
 /// Fair FIFO writer-preferring reader-writer lock (`RwLock<T>`) with true concurrent reads.
-// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+// blood-polyfill(0.0.28): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.29+ lands
 namespace basync
 
 /// Internal mutex-guarded state for `RwLock<T>`.

@@ -761,3 +761,19 @@ test "m2 contract: inspect alias, version flags, unified json errors, and output
         assert dcur.field("path")?.as_str()? == denied_db
     }
 }
+
+test "bsql query seeds bsqlite per-connection RNG for random() and randomblob()" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsql-rng-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("rng.db")?
+        create_fixture_db(db_path)?
+
+        let (rc, out_s, err_s) = run_captured(["query", db_path, "SELECT random() AS r, length(randomblob(8)) AS blen", "--json"])?
+        assert rc == 0u8
+        assert err_s == ""
+        let cur = std.json.Cursor.new(out_s)
+        assert cur.field("row_count")?.as_u64()? == 1
+        assert cur.field("rows")?.index(0)?.field("blen")?.as_i64()? == 8
+    }
+}

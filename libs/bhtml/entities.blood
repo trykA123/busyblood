@@ -1,0 +1,227 @@
+/// Pure Blood bounded HTML entity decoder (`caps: []`).
+namespace bhtml
+
+/// Default output cap in bytes for `decode_html_entities` (64 KiB).
+pub const DEFAULT_MAX_ENTITY_OUT: u64 = 65536
+
+priv const MAX_ENTITY_BODY_LEN: u64 = 12
+
+priv fn parse_dec_u32(bytes: [u8], start: u64, end: u64) -> Option<u32> {
+    if start >= end || end - start > 7 {
+        return .None
+    }
+    let acc: u32 = 0
+    for i in start..end {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u32 + (b - '0').to_u32()
+        if acc > 0x10FFFFu32 {
+            return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn parse_hex_u32(bytes: [u8], start: u64, end: u64) -> Option<u32> {
+    if start >= end || end - start > 6 {
+        return .None
+    }
+    let acc: u32 = 0
+    for i in start..end {
+        let b = bytes[i]
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | d
+        if acc > 0x10FFFFu32 {
+            return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn valid_scalar(cp: u32) -> bool {
+    cp != 0u32 && cp <= 0x10FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
+}
+
+priv fn decode_entity_cp(bytes: [u8], start: u64, end: u64) -> Option<u32> {
+    let len = end - start
+    if len == 0 || len > MAX_ENTITY_BODY_LEN {
+        return .None
+    }
+    if bytes[start] == '#' {
+        if len < 2 {
+            return .None
+        }
+        let cp_opt = if bytes[start + 1] == 'x' || bytes[start + 1] == 'X' {
+            parse_hex_u32(bytes, start + 2, end)
+        } else {
+            parse_dec_u32(bytes, start + 1, end)
+        }
+        if cp_opt is .Some(cp) {
+            if valid_scalar(cp) {
+                return .Some(cp)
+            }
+        }
+        return .None
+    }
+    if ascii_eq_ci(bytes, start, end, "amp") {
+        return .Some(38u32)
+    }
+    if ascii_eq_ci(bytes, start, end, "lt") {
+        return .Some(60u32)
+    }
+    if ascii_eq_ci(bytes, start, end, "gt") {
+        return .Some(62u32)
+    }
+    if ascii_eq_ci(bytes, start, end, "quot") {
+        return .Some(34u32)
+    }
+    if ascii_eq_ci(bytes, start, end, "apos") {
+        return .Some(39u32)
+    }
+    if ascii_eq_ci(bytes, start, end, "nbsp") {
+        return .Some(0xA0u32)
+    }
+    .None
+}
+
+priv fn utf8_encoded_len(cp: u32) -> u64 {
+    if cp <= 0x7Fu32 {
+        1
+    } else if cp <= 0x7FFu32 {
+        2
+    } else if cp <= 0xFFFFu32 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn write_utf8_cp_slice(mut out: [u8], pos: u64, cp: u32) -> u64 {
+    if cp <= 0x7Fu32 {
+        out[pos] = cp.to_u8()
+        1
+    } else if cp <= 0x7FFu32 {
+        out[pos] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        out[pos + 1] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        2
+    } else if cp <= 0xFFFFu32 {
+        out[pos] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        out[pos + 1] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        out[pos + 2] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        3
+    } else {
+        out[pos] = (0xF0u32 | (cp >> 18u32)).to_u8()
+        out[pos + 1] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+        out[pos + 2] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        out[pos + 3] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        4
+    }
+}
+
+priv fn find_semicolon(bytes: [u8], start: u64) -> Option<u64> {
+    let end = std.num.min(bytes.len(), start + MAX_ENTITY_BODY_LEN + 1)
+    for i in start..end {
+        if bytes[i] == ';' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Decodes HTML named (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`), decimal (`&#...;`),
+/// and hexadecimal (`&#x...;`) character references in `input` into a `Bytes` buffer capped at `max_out_bytes`.
+/// Rejects NUL, UTF-16 surrogates, and codepoints above `U+10FFFF` (leaving invalid references literal).
+pub fn decode_html_entities_bytes(input: [u8], max_out_bytes: u64) -> std.bytes.Bytes {
+    let cap = std.num.min(input.len(), max_out_bytes)
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let n = input.len()
+    let i: u64 = 0
+    while i < n && out.len() < max_out_bytes {
+        if input[i] == '&' {
+            if find_semicolon(input, i + 1) is .Some(semi) {
+                if decode_entity_cp(input, i + 1, semi) is .Some(cp) {
+                    let elen = utf8_encoded_len(cp)
+                    if out.len() + elen > max_out_bytes {
+                        break
+                    }
+                    push_utf8_cp(mut out, cp)
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(input[i])
+        i += 1
+    }
+    out
+}
+
+/// Decodes HTML entities from `input` into caller-owned fixed buffer `out`.
+/// Returns `.Some(written_len)` on success, or `.None` if decoded output exceeds `out.len()`.
+pub fn decode_html_entities_into(input: [u8], mut out: [u8]) -> Option<u64> {
+    let n = input.len()
+    let cap = out.len()
+    let i: u64 = 0
+    let w: u64 = 0
+    while i < n {
+        if input[i] == '&' {
+            if find_semicolon(input, i + 1) is .Some(semi) {
+                if decode_entity_cp(input, i + 1, semi) is .Some(cp) {
+                    let elen = utf8_encoded_len(cp)
+                    if w + elen > cap {
+                        return .None
+                    }
+                    w += write_utf8_cp_slice(mut out, w, cp)
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        if w >= cap {
+            return .None
+        }
+        out[w] = input[i]
+        w += 1
+        i += 1
+    }
+    .Some(w)
+}
+
+/// Decodes HTML entities in `input` up to `max_out_bytes`, returning a lossy UTF-8 `str`.
+pub fn decode_html_entities_bounded(input: [u8], max_out_bytes: u64) -> str {
+    let buf = decode_html_entities_bytes(input, max_out_bytes)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Decodes HTML entities in `input` up to `DEFAULT_MAX_ENTITY_OUT` (64 KiB).
+pub fn decode_html_entities(input: [u8]) -> str {
+    decode_html_entities_bounded(input, DEFAULT_MAX_ENTITY_OUT)
+}

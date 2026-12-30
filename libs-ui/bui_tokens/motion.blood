@@ -66,7 +66,7 @@ pub struct SpringState {
     pub target: f32
 }
 
-// blood-polyfill(0.0.26): pure_srgb_and_frame_clock -> retire when pkg/ui.app exports a pure zero-GPU FrameClock helper
+// blood-polyfill(0.0.28): pure_srgb_and_frame_clock -> retire when pkg/ui.app exports a pure zero-GPU FrameClock helper
 /// Zero-frames-at-rest animation clock matching `ui.app.Runner.next` (`sh.at(...)` only while animating, 40 bytes).
 @derive(Eq, Show, Copy)
 pub struct FrameClock {

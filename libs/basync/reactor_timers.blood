@@ -1,5 +1,5 @@
 /// Generation-checked timer heap backing `basync.Reactor` with non-wrapping `u64` generations.
-// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+// blood-polyfill(0.0.28): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.29+ lands
 namespace basync
 
 /// Generation-checked handle to an armed reactor timer (`16 B`), immune to ABA slot reuse.

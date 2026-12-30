@@ -44,7 +44,7 @@ pub fn error_to_cli_parts(e: BsqlError, fallback_path: str) -> (str, str, Option
                 .Sql { .. } | .InvalidHeader | .Corrupt | .Truncated => "parse_error",
                 .NotFound => "io_not_found",
                 .ResourceLimit | .Full => "io_limit",
-                .Usage => "usage_error",
+                .Usage | .UnseededRandom => "usage_error",
                 _ => "io_error",
             }
             (code, bsqlite.error_text(err), p_opt)
@@ -338,6 +338,8 @@ priv fn open_readonly(
             fail .Engine { err: e }
         },
     }
+    errdefer bsqlite.Database.close(move db)
+    db.seed_random() catch { e => fail .Engine { err: e } }
     (move db, st.len, wal_bytes, .None, sip_key)
 }
 

@@ -1,0 +1,363 @@
+/// Pure Blood chrome motion primitives: `StretchPair`, `GleamState`, and `RevealTimer` (`caps: []`).
+namespace bmotion
+
+/// Dual leading/trailing edge spring state for stretched highlight pills (zero frames at rest).
+pub struct StretchPair {
+    pub start: SpringState
+    pub end: SpringState
+    pub leading: SpringPreset
+    pub trailing: SpringPreset
+    pub min_span: f64
+    pub max_span: f64
+    pub initialized: bool
+}
+
+/// Creates a settled `StretchPair` initialized at `[start_pos, end_pos]`.
+pub fn StretchPair.new(
+    start_pos: f64,
+    end_pos: f64,
+    leading: SpringPreset,
+    trailing: SpringPreset,
+    min_span: f64,
+    max_span: f64,
+) -> StretchPair {
+    let s0 = if f64_is_finite(start_pos) { start_pos } else { 0.0 }
+    let e0 = if f64_is_finite(end_pos) { end_pos } else { s0 }
+    StretchPair {
+        start: spring_state_with_preset(s0, s0, trailing),
+        end: spring_state_with_preset(e0, e0, leading),
+        leading,
+        trailing,
+        min_span: if f64_is_finite(min_span) { f64_max(0.0, min_span) } else { 0.0 },
+        max_span: if f64_is_finite(max_span) { f64_max(0.0, max_span) } else { 0.0 },
+        initialized: true,
+    }
+}
+
+/// Creates an uninitialized `StretchPair` that snaps cleanly on its first `retarget`.
+pub fn StretchPair.uninitialized(
+    leading: SpringPreset,
+    trailing: SpringPreset,
+    min_span: f64,
+    max_span: f64,
+) -> StretchPair {
+    let p = StretchPair.new(0.0, 0.0, leading, trailing, min_span, max_span)
+    p.initialized = false
+    p
+}
+
+/// Snaps both edges of `p` immediately to `[start_pos, end_pos]` with zero velocity.
+pub fn StretchPair.snap(mut p: StretchPair, start_pos: f64, end_pos: f64) {
+    let s0 = if f64_is_finite(start_pos) { start_pos } else { 0.0 }
+    let e0 = if f64_is_finite(end_pos) { end_pos } else { s0 }
+    p.start.to = s0
+    p.end.to = e0
+    let _ = reduced_motion_snap(mut p.start)
+    let _ = reduced_motion_snap(mut p.end)
+    p.initialized = true
+}
+
+/// Returns true when `p` is uninitialized or both edge springs are settled at rest.
+pub fn StretchPair.is_settled(p: StretchPair) -> bool {
+    !p.initialized || (spring_is_settled(p.start) && spring_is_settled(p.end))
+}
+
+/// Retargets both edges while preserving velocity on mid-flight reversals.
+/// Returns `true` only if tick frames are needed (`false` when settled or `reduced`).
+pub fn StretchPair.retarget(mut p: StretchPair, start_to: f64, end_to: f64, reduced: bool) -> bool {
+    if !f64_is_finite(start_to) || !f64_is_finite(end_to) {
+        p.snap(0.0, 0.0)
+        return false
+    }
+    if !p.initialized || reduced {
+        p.snap(start_to, end_to)
+        return false
+    }
+    let target_mid = 0.5 * (start_to + end_to)
+    let current_mid = 0.5 * (p.start.x + p.end.x)
+    if target_mid >= current_mid {
+        p.end.k = p.leading.k
+        p.end.c = p.leading.c
+        p.start.k = p.trailing.k
+        p.start.c = p.trailing.c
+    } else {
+        p.start.k = p.leading.k
+        p.start.c = p.leading.c
+        p.end.k = p.trailing.k
+        p.end.c = p.trailing.c
+    }
+    p.start.to = start_to
+    p.end.to = end_to
+    if p.is_settled() {
+        p.snap(start_to, end_to)
+        false
+    } else {
+        true
+    }
+}
+
+/// Advances both edge springs by `dt` seconds. Returns `true` only while still moving.
+pub fn StretchPair.step(mut p: StretchPair, dt: f64, reduced: bool) -> bool {
+    if !p.initialized {
+        return false
+    }
+    if reduced {
+        let _ = reduced_motion_snap(mut p.start)
+        let _ = reduced_motion_snap(mut p.end)
+        return false
+    }
+    let a = spring_step(mut p.start, dt)
+    let b = spring_step(mut p.end, dt)
+    a || b
+}
+
+/// Returns directional stretch-clamped bounds honoring `[min_span, max_span]`.
+pub fn StretchPair.bounds(p: StretchPair) -> BoundsResult {
+    stretch_bounds(p.start.x, p.end.x, p.start.to, p.end.to, p.min_span, p.max_span)
+}
+
+/// Finite border/surface gleam intensity envelope that settles to exact `0.0` (`active = false`).
+@derive(Copy)
+pub struct GleamState {
+    pub elapsed: f64
+    pub duration: f64
+    pub peak: f64
+    pub active: bool
+}
+
+/// Creates an inactive `GleamState` with bounded positive `duration` and `[0, 1]` `peak`.
+pub fn GleamState.new(duration: f64, peak: f64) -> GleamState {
+    let dur = if f64_is_finite(duration) && duration > 0.0 {
+        duration
+    } else {
+        SPRING_GLEAM_DURATION_SECS
+    }
+    let pk = if f64_is_finite(peak) { f64_clamp(peak, 0.0, 1.0) } else { 1.0 }
+    GleamState { elapsed: 0.0, duration: dur, peak: pk, active: false }
+}
+
+/// Starts or restarts the gleam envelope. Under `reduced`, stays inactive (`false`).
+pub fn GleamState.trigger(mut g: GleamState, reduced: bool) -> bool {
+    g.elapsed = 0.0
+    if reduced {
+        g.active = false
+        false
+    } else {
+        g.active = true
+        true
+    }
+}
+
+/// Immediately clears `g` to rest (`elapsed = 0.0`, `active = false`).
+pub fn GleamState.reset(mut g: GleamState) {
+    g.elapsed = 0.0
+    g.active = false
+}
+
+/// Advances the gleam envelope by `dt` seconds. Returns `true` only while active.
+pub fn GleamState.step(mut g: GleamState, dt: f64, reduced: bool) -> bool {
+    if !g.active {
+        return false
+    }
+    if reduced ||
+        !f64_is_finite(dt) ||
+        !f64_is_finite(g.elapsed) ||
+        !f64_is_finite(g.duration) ||
+        g.duration <= 0.0 ||
+        g.elapsed < 0.0 {
+        g.reset()
+        return false
+    }
+    g.elapsed += f64_clamp(dt, 0.0, SPRING_MAX_FRAME_SECS)
+    if g.elapsed >= g.duration {
+        g.reset()
+        false
+    } else {
+        true
+    }
+}
+
+/// Evaluates current gleam intensity in `[0, peak]`. Returns exact `0.0` at rest.
+pub fn GleamState.intensity(g: GleamState) -> f64 {
+    if !g.active ||
+        !f64_is_finite(g.elapsed) ||
+        !f64_is_finite(g.duration) ||
+        !f64_is_finite(g.peak) ||
+        g.duration <= 0.0 {
+        return 0.0
+    }
+    let p = f64_clamp(g.elapsed / g.duration, 0.0, 1.0)
+    let env = if p < 0.18 {
+        smoothstep(p / 0.18)
+    } else {
+        1.0 - smoothstep((p - 0.18) / 0.82)
+    }
+    f64_clamp(env * f64_clamp(g.peak, 0.0, 1.0), 0.0, 1.0)
+}
+
+/// Hysteresis phase of a deterministic `RevealTimer`.
+@derive(Copy, Eq)
+pub enum RevealPhase {
+    Hidden
+    PendingShow
+    Visible
+    PendingHide
+}
+
+/// Desired reveal intent passed to `RevealTimer.set_intent`.
+@derive(Copy, Eq)
+pub enum RevealIntent {
+    Show
+    Hide
+}
+
+/// State transition reported by `RevealTimer.set_intent` and `RevealTimer.step`.
+@derive(Copy, Eq)
+pub enum RevealTransition {
+    Unchanged
+    Shown
+    Hidden
+}
+
+/// Deterministic hover/pour intent delay + dwell + collapse hysteresis timer (zero ambient clocks).
+@derive(Copy)
+pub struct RevealTimer {
+    pub show_delay: f64
+    pub hide_delay: f64
+    pub elapsed: f64
+    pub phase: RevealPhase
+    pub hovering: bool
+}
+
+/// Creates a hidden `RevealTimer` with non-negative `show_delay` and `hide_delay` seconds.
+pub fn RevealTimer.new(show_delay: f64, hide_delay: f64) -> RevealTimer {
+    let sd = if f64_is_finite(show_delay) && show_delay > 0.0 { show_delay } else { 0.0 }
+    let hd = if f64_is_finite(hide_delay) && hide_delay > 0.0 { hide_delay } else { 0.0 }
+    RevealTimer {
+        show_delay: sd,
+        hide_delay: hd,
+        elapsed: 0.0,
+        phase: .Hidden,
+        hovering: false,
+    }
+}
+
+/// Returns true only while a show/hide delay countdown is actively running (zero frames at rest).
+pub fn RevealTimer.is_active(t: RevealTimer) -> bool {
+    t.phase is .PendingShow || t.phase is .PendingHide
+}
+
+/// Returns true when the reveal target should be visibly shown (including during hide hysteresis).
+pub fn RevealTimer.is_visible(t: RevealTimer) -> bool {
+    t.phase is .Visible || t.phase is .PendingHide
+}
+
+/// Immediately settles `t` to hidden at rest.
+pub fn RevealTimer.snap_hidden(mut t: RevealTimer) {
+    t.phase = .Hidden
+    t.elapsed = 0.0
+    t.hovering = false
+}
+
+/// Immediately settles `t` to visible at rest.
+pub fn RevealTimer.snap_visible(mut t: RevealTimer) {
+    t.phase = .Visible
+    t.elapsed = 0.0
+    t.hovering = true
+}
+
+/// Updates pointer/pour hover intent, applying hysteresis cancellation or immediate reduced-motion snap.
+pub fn RevealTimer.set_intent(mut t: RevealTimer, intent: RevealIntent, reduced: bool) -> RevealTransition {
+    let hovering = intent is .Show
+    t.hovering = hovering
+    if reduced {
+        let was_vis = t.is_visible()
+        t.elapsed = 0.0
+        if hovering {
+            t.phase = .Visible
+            return if was_vis { .Unchanged } else { .Shown }
+        } else {
+            t.phase = .Hidden
+            return if was_vis { .Hidden } else { .Unchanged }
+        }
+    }
+    if hovering {
+        match t.phase {
+            .Hidden => {
+                t.elapsed = 0.0
+                if t.show_delay <= 0.0 {
+                    t.phase = .Visible
+                    .Shown
+                } else {
+                    t.phase = .PendingShow
+                    .Unchanged
+                }
+            }
+            .PendingHide => {
+                t.phase = .Visible
+                t.elapsed = 0.0
+                .Unchanged
+            }
+            .PendingShow | .Visible => .Unchanged
+        }
+    } else {
+        match t.phase {
+            .PendingShow => {
+                t.phase = .Hidden
+                t.elapsed = 0.0
+                .Unchanged
+            }
+            .Visible => {
+                t.elapsed = 0.0
+                if t.hide_delay <= 0.0 {
+                    t.phase = .Hidden
+                    .Hidden
+                } else {
+                    t.phase = .PendingHide
+                    .Unchanged
+                }
+            }
+            .Hidden | .PendingHide => .Unchanged
+        }
+    }
+}
+
+/// Advances pending reveal or collapse hysteresis by `dt` seconds.
+pub fn RevealTimer.step(mut t: RevealTimer, dt: f64, reduced: bool) -> RevealTransition {
+    if !t.is_active() {
+        return .Unchanged
+    }
+    if reduced || !f64_is_finite(dt) || !f64_is_finite(t.elapsed) || t.elapsed < 0.0 {
+        let was_show = t.phase is .PendingShow
+        t.elapsed = 0.0
+        if was_show {
+            t.phase = .Visible
+            return .Shown
+        } else {
+            t.phase = .Hidden
+            return .Hidden
+        }
+    }
+    t.elapsed += f64_clamp(dt, 0.0, SPRING_MAX_FRAME_SECS)
+    match t.phase {
+        .PendingShow => {
+            if t.elapsed >= t.show_delay {
+                t.phase = .Visible
+                t.elapsed = 0.0
+                .Shown
+            } else {
+                .Unchanged
+            }
+        }
+        .PendingHide => {
+            if t.elapsed >= t.hide_delay {
+                t.phase = .Hidden
+                t.elapsed = 0.0
+                .Hidden
+            } else {
+                .Unchanged
+            }
+        }
+        .Hidden | .Visible => .Unchanged
+    }
+}

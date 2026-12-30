@@ -157,30 +157,30 @@ test "fmt_fixed2, fmt_bytes_human, fmt_duration_ms, and hex_encode work" {
     assert hex_buf.into_str_lossy() == "000afeff"
 }
 
-test "version helpers expose 0.3.0, 0.0.26, cpu_arch_name, and --version/--json scanning" {
+test "version helpers expose 0.3.0, 0.0.28, cpu_arch_name, and --version/--json scanning" {
     assert TOOLKIT_VERSION == "0.3.0"
-    assert BLOOD_TOOLCHAIN_VERSION == "0.0.26"
+    assert BLOOD_TOOLCHAIN_VERSION == "0.0.28"
     assert cpu_arch_name(.Some(.X86_64)) == "x86_64"
     assert cpu_arch_name(.Some(.Aarch64)) == "aarch64"
     assert cpu_arch_name(.None) == "unknown"
 
     let arch = cpu_arch_name(.Some(.X86_64))
     let vt = format_version_text("bgit", TOOLKIT_VERSION, arch)
-    assert vt == "bgit 0.3.0 (blood 0.0.26; blood; x86_64)\n"
+    assert vt == "bgit 0.3.0 (blood 0.0.28; blood; x86_64)\n"
 
     let vj = format_version_json("bgit", TOOLKIT_VERSION, arch)
     assert vj.ends_with("\n")
     let cur = std.json.Cursor.new(vj)
     assert cur.field("name")?.as_str()? == "bgit"
     assert cur.field("version")?.as_str()? == "0.3.0"
-    assert cur.field("blood")?.as_str()? == "0.0.26"
+    assert cur.field("blood")?.as_str()? == "0.0.28"
     assert cur.field("impl")?.as_str()? == "blood"
     assert cur.field("arch")?.as_str()? == "x86_64"
 
     assert format_version_output("bgit", "0.3.0", "x86_64", false) == vt
     assert format_version_output("bgit", "0.3.0", "x86_64", true) == vj
-    assert format_version_text("bgit", "0.3.0", cpu_arch_name(.Some(.Aarch64))) == "bgit 0.3.0 (blood 0.0.26; blood; aarch64)\n"
-    assert format_version_text("bgit", "0.3.0", cpu_arch_name(.None)) == "bgit 0.3.0 (blood 0.0.26; blood; unknown)\n"
+    assert format_version_text("bgit", "0.3.0", cpu_arch_name(.Some(.Aarch64))) == "bgit 0.3.0 (blood 0.0.28; blood; aarch64)\n"
+    assert format_version_text("bgit", "0.3.0", cpu_arch_name(.None)) == "bgit 0.3.0 (blood 0.0.28; blood; unknown)\n"
 
     let v_none: Vec<str> = ["--help", "--", "--version"]
     assert scan_version_flag(v_none.view_of(), 0)? == .None

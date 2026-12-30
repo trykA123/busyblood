@@ -1,5 +1,5 @@
 /// Non-blocking Poll + Waker + TimerHeap event-loop Reactor with non-wrapping ABA-safe handles.
-// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+// blood-polyfill(0.0.28): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.29+ lands
 namespace basync
 
 /// Reserved poll token identifying cross-thread `ReactorWaker` wakeups (`gen` starts at 1, so never collides).

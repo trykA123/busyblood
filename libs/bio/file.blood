@@ -85,7 +85,7 @@ pub fn open_ro_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sy
     }
 }
 
-// blood-polyfill(0.0.26): linux_proc_psi_meminfo -> retire when std.sys.Fs handles 0-len proc pseudo-files natively
+// blood-polyfill(0.0.28): linux_proc_psi_meminfo -> retire when std.sys.Fs handles 0-len proc pseudo-files natively
 /// Opens `path` via `Fs.mmap_ro_fd` when it is a non-empty regular file, or reads up to
 /// `max_stream_bytes` from zero-size pseudo-files and non-regular readable streams (such as
 /// FIFOs or `/dev/stdin`). Rejects directories (`IsDir`).

@@ -1,0 +1,406 @@
+/// ABP/EasyList network and cosmetic filter parser for `badblock`.
+namespace badblock
+
+/// Parsed ABP network filter intermediate representation.
+pub struct ParsedNetwork {
+    pub is_exception: bool
+    pub is_important: bool
+    pub is_badfilter: bool
+    pub is_generichide: bool
+    pub is_document: bool
+    pub is_elemhide: bool
+    pub case_sensitive: bool
+    pub raw_pattern: str
+    pub url_filter: str
+    pub load_type: LoadType
+    pub resource_mask: u32
+    pub if_domain: Vec<str>
+    pub unless_domain: Vec<str>
+    pub canonical_key: str
+}
+
+/// Parsed ABP cosmetic hiding (`##`) or unhide (`#@#`) rule.
+pub struct ParsedCosmetic {
+    pub is_exception: bool
+    pub selector: str
+    pub if_domain: Vec<str>
+    pub unless_domain: Vec<str>
+    pub invalid_domains: bool
+}
+
+priv fn sort_and_dedup(move items: Vec<str>) -> Vec<str> {
+    if items.len() <= 1 {
+        return move items
+    }
+    items.sort()
+    let out: Vec<str> = []
+    for item in items {
+        if out.is_empty() || out[out.len() - 1] != item {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Finds the right-most `$` separating an ABP network pattern from its options list,
+/// ignoring `$` inside regex filters `/.../` while still splitting path-prefix rules `/foo.js$opts`.
+priv fn find_options_dollar(body: str) -> Option<u64> {
+    let n = body.len()
+    if n == 0 {
+        return .None
+    }
+    if body.byte(0) == '/' {
+        // Pure `/regex/` with no `$options`: ends with `/` (any `$` inside is a regex anchor).
+        if n >= 2 && body.byte(n - 1) == '/' {
+            return .None
+        }
+        // `/regex/$options`: options immediately follow the closing `/$`.
+        let i = n
+        while i >= 2 {
+            i -= 1
+            if body.byte(i) == '$' && body.byte(i - 1) == '/' {
+                return .Some(i)
+            }
+        }
+        // Otherwise fall through: path-prefix rule like `/presslabs.js$script,~third-party`.
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if body.byte(i) == '$' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn map_resource_option(name: str) -> u32 {
+    match name {
+        "image" => RES_IMAGE
+        "media" => RES_MEDIA
+        "script" => RES_SCRIPT
+        "stylesheet" => RES_STYLESHEET
+        "css" => RES_STYLESHEET
+        "subdocument" => RES_DOCUMENT
+        "frame" => RES_DOCUMENT
+        "xmlhttprequest" => RES_RAW
+        "xhr" => RES_RAW
+        "fetch" => RES_RAW
+        "font" => RES_FONT
+        "popup" => RES_POPUP
+        _ => 0
+    }
+}
+
+priv fn is_known_unsupported_resource(name: str) -> bool {
+    match name {
+        "object" => true
+        "object-subrequest" => true
+        "other" => true
+        "ping" => true
+        "beacon" => true
+        "websocket" => true
+        "webrtc" => true
+        _ => false
+    }
+}
+
+priv fn parse_domain_list(raw_list: str, sep: str, mut pos: Vec<str>, mut neg: Vec<str>) -> bool {
+    let parts = raw_list.split(sep)
+    let any_valid = false
+    for part in parts {
+        let token = part.trim()
+        if token.is_empty() {
+            continue
+        }
+        let is_neg = token.starts_with("~")
+        let norm_opt = if is_neg {
+            normalize_webkit_domain(token[1..token.len()])
+        } else {
+            normalize_webkit_domain(token)
+        }
+        let .Some(norm) = norm_opt else {
+            return false
+        }
+        if is_neg {
+            neg.push(move norm)
+        } else {
+            pos.push(move norm)
+        }
+        any_valid = true
+    }
+    any_valid
+}
+
+priv fn build_canonical_key(
+    is_exception: bool,
+    raw_pattern: str,
+    load_type: LoadType,
+    resource_mask: u32,
+    case_sensitive: bool,
+    is_important: bool,
+    if_domain: Vec<str>,
+    unless_domain: Vec<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw_pattern.len() + 64)
+    out.push_str(if is_exception { "E|" } else { "B|" })
+    out.push_str(raw_pattern)
+    out.push_byte('|')
+    out.push_str(match load_type {
+        LoadType.Any => "any"
+        LoadType.FirstParty => "1p"
+        LoadType.ThirdParty => "3p"
+    })
+    out.push_byte('|')
+    out.push_u64(resource_mask.to_u64())
+    out.push_byte('|')
+    out.push_byte(if case_sensitive { 'C' } else { 'c' })
+    out.push_byte(if is_important { 'I' } else { 'i' })
+    if !if_domain.is_empty() {
+        out.push_str("|if=")
+        for d in if_domain {
+            out.push_str(d)
+            out.push_byte(',')
+        }
+    }
+    if !unless_domain.is_empty() {
+        out.push_str("|un=")
+        for d in unless_domain {
+            out.push_str(d)
+            out.push_byte(',')
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Checks whether a trimmed line is a comment or blank metadata header.
+pub fn is_comment_or_blank(line: str) -> bool {
+    let s = line.trim()
+    s.is_empty() || s.byte(0) == '!' || s.byte(0) == '['
+}
+
+/// Checks whether a trimmed line contains a cosmetic delimiter (`##`, `#@#`, `#?#`, `#$#`).
+pub fn find_cosmetic_marker(line: str) -> Option<(u64, u64, bool)> {
+    let n = line.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if line.byte(i) == '#' {
+            let b1 = line.byte(i + 1)
+            if b1 == '#' {
+                return .Some((i, i + 2, false))
+            }
+            if b1 == '@' && i + 2 < n && line.byte(i + 2) == '#' {
+                return .Some((i, i + 3, true))
+            }
+            if b1 == '?' || b1 == '$' || (b1 == '@' && i + 2 < n && (line.byte(i + 2) == '?' || line.byte(i + 2) == '$')) {
+                return .None
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Returns `true` when `line` uses extended/procedural cosmetic markers (`#?#`, `#$#`, `#@?#`, `#@$#`).
+pub fn is_unsupported_cosmetic_line(line: str) -> bool {
+    line.contains("#?#") || line.contains("#$#") || line.contains("#@?#") || line.contains("#@$#")
+}
+
+/// Parses a cosmetic filter (`##selector`, `a.com,~b.com##selector`, `a.com#@#selector`).
+pub fn parse_cosmetic_rule(line: str) -> Option<ParsedCosmetic> {
+    if is_unsupported_cosmetic_line(line) {
+        return .None
+    }
+    let .Some((marker_pos, sel_start, is_exception)) = find_cosmetic_marker(line) else {
+        return .None
+    }
+    let selector = line[sel_start..line.len()].trim()
+    if !is_valid_css_selector(selector) {
+        return .None
+    }
+    let domains_raw = line[0..marker_pos].trim()
+    let pos: Vec<str> = []
+    let neg: Vec<str> = []
+    let invalid = false
+    if !domains_raw.is_empty() {
+        if !parse_domain_list(domains_raw, ",", mut pos, mut neg) {
+            invalid = true
+        }
+    }
+    let pos_sorted = sort_and_dedup(move pos)
+    let neg_sorted = sort_and_dedup(move neg)
+    if !is_exception {
+        if invalid || (!pos_sorted.is_empty() && !neg_sorted.is_empty()) {
+            return .None
+        }
+        return .Some(ParsedCosmetic {
+            is_exception: false,
+            selector: selector.clone(),
+            if_domain: move pos_sorted,
+            unless_domain: move neg_sorted,
+            invalid_domains: false,
+        })
+    }
+    // For `#@#` unhide rules, positive domains become exclusions on matching hides.
+    .Some(ParsedCosmetic {
+        is_exception: true,
+        selector: selector.clone(),
+        if_domain: move neg_sorted,
+        unless_domain: move pos_sorted,
+        invalid_domains: invalid || (!neg_sorted.is_empty()),
+    })
+}
+
+/// Parses an ABP network rule (blocks, `@@` exceptions, `$badfilter`, `$important`, `$document`,
+/// `$generichide`, `$elemhide`, `$domain=`, `$third-party`/`$1p`/`$3p`, resource types).
+pub fn parse_network_rule(line: str) -> Option<ParsedNetwork> {
+    if line.len() > MAX_LINE_BYTES || is_unsupported_cosmetic_line(line) || find_cosmetic_marker(line).is_some() {
+        return .None
+    }
+    let is_exception = line.starts_with("@@")
+    let body = if is_exception { line[2..line.len()].clone() } else { line.clone() }
+    let raw_pattern = body.clone()
+    let opts_str = ""
+    if find_options_dollar(body) is .Some(dollar) {
+        raw_pattern = body[0..dollar].clone()
+        opts_str = body[dollar + 1..body.len()].clone()
+    }
+
+    let is_important = false
+    let is_badfilter = false
+    let is_generichide = false
+    let is_document = false
+    let is_elemhide = false
+    let case_sensitive = false
+    let want_first = false
+    let want_third = false
+    let pos_res: u32 = 0
+    let neg_res: u32 = 0
+    let unsupported_pos_res = false
+    let if_dom: Vec<str> = []
+    let un_dom: Vec<str> = []
+
+    if !opts_str.is_empty() {
+        let parts = opts_str.split(",")
+        for part in parts {
+            let opt = part.trim()
+            if opt.is_empty() {
+                continue
+            }
+            let low = ascii_lower_str(opt)
+            if low.starts_with("domain=") {
+                if !parse_domain_list(opt[7..opt.len()], "|", mut if_dom, mut un_dom) {
+                    return .None
+                }
+                continue
+            }
+            if low == "important" {
+                is_important = true
+            } else if low == "badfilter" {
+                is_badfilter = true
+            } else if low == "generichide" || low == "ghide" {
+                is_generichide = true
+            } else if low == "document" || low == "doc" {
+                is_document = true
+            } else if low == "elemhide" || low == "ehide" {
+                is_elemhide = true
+            } else if low == "match-case" {
+                case_sensitive = true
+            } else if low == "third-party" || low == "3p" || low == "~first-party" || low == "~1p" {
+                want_third = true
+            } else if low == "~third-party" || low == "~3p" || low == "first-party" || low == "1p" {
+                want_first = true
+            } else if low.starts_with("~") {
+                let inner = low[1..low.len()]
+                let bit = map_resource_option(inner)
+                if bit != 0 {
+                    neg_res |= bit
+                } else if !is_known_unsupported_resource(inner) {
+                    return .None
+                }
+            } else {
+                let bit = map_resource_option(low)
+                if bit != 0 {
+                    pos_res |= bit
+                } else if is_known_unsupported_resource(low) {
+                    unsupported_pos_res = true
+                } else {
+                    // Reject redirect=, csp=, removeparam=, from=, to=, all, unknown options.
+                    return .None
+                }
+            }
+        }
+    }
+
+    // Non-exception $document / $generichide / $elemhide are unsupported (never become broad blocks).
+    if !is_exception && (is_document || is_generichide || is_elemhide) {
+        return .None
+    }
+    let if_sorted = sort_and_dedup(move if_dom)
+    let un_sorted = sort_and_dedup(move un_dom)
+    if !if_sorted.is_empty() && !un_sorted.is_empty() {
+        return .None
+    }
+
+    let load_type = if want_first && want_third {
+        LoadType.Any
+    } else if want_third {
+        LoadType.ThirdParty
+    } else if want_first {
+        LoadType.FirstParty
+    } else {
+        LoadType.Any
+    }
+
+    let resource_mask: u32 = if pos_res != 0 {
+        pos_res & (~neg_res)
+    } else if unsupported_pos_res {
+        return .None
+    } else if neg_res != 0 {
+        RES_ALL_SUPPORTED & (~neg_res)
+    } else {
+        0
+    }
+    if (pos_res != 0 || neg_res != 0) && resource_mask == 0 {
+        return .None
+    }
+
+    let .Some(url_filter) = translate_url_pattern(raw_pattern) else {
+        return .None
+    }
+    let key = build_canonical_key(
+        is_exception,
+        raw_pattern,
+        load_type,
+        resource_mask,
+        case_sensitive,
+        is_important,
+        if_sorted,
+        un_sorted,
+    )
+    .Some(ParsedNetwork {
+        is_exception: is_exception,
+        is_important: is_important,
+        is_badfilter: is_badfilter,
+        is_generichide: is_generichide,
+        is_document: is_document,
+        is_elemhide: is_elemhide,
+        case_sensitive: case_sensitive,
+        raw_pattern: raw_pattern.clone(),
+        url_filter: move url_filter,
+        load_type: load_type,
+        resource_mask: resource_mask,
+        if_domain: move if_sorted,
+        unless_domain: move un_sorted,
+        canonical_key: move key,
+    })
+}

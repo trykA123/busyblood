@@ -1,0 +1,169 @@
+/// Unit and fuzz tests for HTTP/1.1 parsing, chunked decoding, and redirect-hop SSRF validation (`libs/bnet`).
+namespace bnet
+
+test "parse_http_response handles Content-Length, chunked, redirects, oversized caps, and rejects smuggling" {
+    let cl = parse_http_response("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Type: image/png\r\n\r\nABCD", 64, false)
+    assert cl is .Some(_)
+    if cl is .Some(r) {
+        assert r.status == 200u16
+        assert r.content_type == .Some("image/png")
+        assert std.text.from_utf8_slice(r.body.view_of())? == "ABCD"
+    }
+
+    let ch = parse_http_response(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n",
+        64,
+        false,
+    )
+    assert ch is .Some(_)
+    if ch is .Some(r) {
+        assert std.text.from_utf8_slice(r.body.view_of())? == "Wikipedia"
+    }
+
+    let redir = parse_http_response(
+        "HTTP/1.1 302 Found\r\nLocation: /assets/icon.png\r\nContent-Length: 0\r\n\r\n",
+        64,
+        false,
+    )
+    assert redir is .Some(_)
+    if redir is .Some(r) {
+        assert r.status == 302u16
+        assert r.location == .Some("/assets/icon.png")
+    }
+
+    // Oversized body rejected unless allow_truncated is true.
+    let over: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n1234567890"
+    assert parse_http_response(over, 8, false) == .None
+    let trunc = parse_http_response(over, 8, true)
+    assert trunc is .Some(_)
+    if trunc is .Some(r) {
+        assert std.text.from_utf8_slice(r.body.view_of())? == "12345678"
+    }
+
+    // Strict RFC 9112 Transfer-Encoding token checks: reject TE+CL, unsupported codings, substring tricks, duplicates, empty.
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 4\r\n\r\nABCD", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nABCD", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: x-chunked\r\n\r\n0\r\n\r\n", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: x-unchunked\r\n\r\n0\r\n\r\n", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: unchunked\r\n\r\n0\r\n\r\n", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n0\r\n\r\n", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\n\r\n0\r\n\r\n", 64, false) == .None
+
+    // Reject conflicting Content-Length, bare LF splitting, and bad chunk framing.
+    assert parse_http_response("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\nABCD", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\nContent-Length: 4\r\n\r\nABCD", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+4\r\nABCD\r\n0\r\n\r\n", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nABCD\r\n0\r\n\r\n", 64, false) == .None
+    assert parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nABCDXX0\r\n\r\n", 64, false) == .None
+
+    // Oversized header section > MAX_HTTP_HEADER_BYTES rejected.
+    let huge = std.bytes.Bytes.with_capacity(MAX_HTTP_HEADER_BYTES + 64)
+    huge.push_str("HTTP/1.1 200 OK\r\nX-Pad: ")
+    for _ in 0..MAX_HTTP_HEADER_BYTES {
+        huge.push_byte('a')
+    }
+    huge.push_str("\r\n\r\n")
+    assert parse_http_head(huge.view_of()) == .None
+}
+
+test "validate_redirect_hop and validate_redirect_hop_resolved enforce DNS IP validation and SSRF blocking" {
+    let base = "https://example.com/page"
+
+    // Domain targets return NeedsDnsValidation (never ApprovedConnect without resolved IP checks).
+    assert validate_redirect_hop(base, "/assets/icon.png", 0, 3) ==
+        .Ok(.NeedsDnsValidation { url: "https://example.com/assets/icon.png", host: "example.com", port: 443u16 })
+    assert validate_redirect_hop(base, "https://cdn.example.org/fav.ico", 1, 3) ==
+        .Ok(.NeedsDnsValidation { url: "https://cdn.example.org/fav.ico", host: "cdn.example.org", port: 443u16 })
+
+    // Public numeric IPv4 and IPv6 literal targets return ApprovedConnect directly with unbracketed sni_host.
+    assert validate_redirect_hop(base, "https://93.184.216.34/icon.png", 0, 3) ==
+        .Ok(.ApprovedConnect { url: "https://93.184.216.34/icon.png", connect_ip: "93.184.216.34", sni_host: "93.184.216.34", port: 443u16 })
+    assert validate_redirect_hop(base, "https://[2606:4700:4700::1111]/icon.png", 0, 3) ==
+        .Ok(.ApprovedConnect {
+            url: "https://[2606:4700:4700::1111]/icon.png",
+            connect_ip: "2606:4700:4700::1111",
+            sni_host: "2606:4700:4700::1111",
+            port: 443u16,
+        })
+
+    // Resolved DNS validation: approves when ALL resolved IPs are public, rejects if ANY IP is private/loopback/invalid/empty.
+    let ok_ips: Vec<str> = ["93.184.216.34", "2606:4700:4700::1111"]
+    assert validate_redirect_hop_resolved(base, "https://cdn.example.org/fav.ico", 0, 3, ok_ips.view_of()) ==
+        .Ok(ApprovedRedirect {
+            url: "https://cdn.example.org/fav.ico",
+            connect_ip: "93.184.216.34",
+            sni_host: "cdn.example.org",
+            port: 443u16,
+        })
+
+    // DNS rebinding / split-horizon trap: public hostname resolving to loopback or mixed public+private MUST FAIL CLOSED!
+    let empty_ips: Vec<str> = []
+    assert validate_redirect_hop_resolved(base, "https://evil.example.org/fav.ico", 0, 3, empty_ips.view_of()) == .Err(.NoResolvedIps)
+    let rebind_loopback: Vec<str> = ["127.0.0.1"]
+    assert validate_redirect_hop_resolved(base, "https://evil.example.org/fav.ico", 0, 3, rebind_loopback.view_of()) == .Err(.NonPublicTarget)
+    let rebind_mixed: Vec<str> = ["93.184.216.34", "10.0.0.5"]
+    assert validate_redirect_hop_resolved(base, "https://evil.example.org/fav.ico", 0, 3, rebind_mixed.view_of()) == .Err(.NonPublicTarget)
+    let rebind_v6_loopback: Vec<str> = ["::1"]
+    assert validate_redirect_hop_resolved(base, "https://evil.example.org/fav.ico", 0, 3, rebind_v6_loopback.view_of()) == .Err(.NonPublicTarget)
+    let rebind_v4_mapped: Vec<str> = ["::ffff:169.254.169.254"]
+    assert validate_redirect_hop_resolved(base, "https://evil.example.org/fav.ico", 0, 3, rebind_v4_mapped.view_of()) == .Err(.NonPublicTarget)
+    let bad_ip_entry: Vec<str> = ["not-an-ip"]
+    assert validate_redirect_hop_resolved(base, "https://evil.example.org/fav.ico", 0, 3, bad_ip_entry.view_of()) == .Err(.InvalidResolvedIp)
+
+    // Hop limit, self-loop, scheme downgrade, and credentials checks.
+    assert validate_redirect_hop(base, "/next", 3, 3) == .Err(.TooManyHops)
+    assert validate_redirect_hop(base, "https://example.com/page", 0, 3) == .Err(.RedirectLoop)
+    assert validate_redirect_hop(base, "http://example.com/icon.png", 0, 3) == .Err(.SchemeDowngrade)
+    assert validate_redirect_hop(base, "https://user:pass@example.com/icon.png", 0, 3) == .Err(.CredentialsForbidden)
+
+    // Syntactic SSRF traps: loopback, octal/hex IPv4, fullwidth IPv4, IPv6 loopback, metadata, reserved TLDs.
+    for trap in [
+        "https://127.0.0.1/icon.png",
+        "https://0x7f000001/icon.png",
+        "https://0177.0.0.1/icon.png",
+        "https://[::1]/icon.png",
+        "https://[::ffff:127.0.0.1]/icon.png",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://localhost/icon.png",
+        "https://foo.local/icon.png",
+        "https://router.lan/icon.png",
+        "https://svc.internal/icon.png",
+    ] {
+        assert validate_redirect_hop(base, trap, 0, 3) == .Err(.NonPublicTarget)
+    }
+}
+
+test "fuzz parse_http_response, decode_chunked, and validate_redirect_hop never trap or allow non-public redirects" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = "HTTP/1.1 200302\r\n: ;,0123456789abcdefx[]@/.?#-LocationTransfer-EncodingContent-Lengthchunkedgzip"
+    let len = t.pick(128)
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        buf.push_byte(alpha[t.pick(alpha.len())])
+    }
+    let raw = buf.view_of()
+    assert raw.len() == len
+    if parse_http_response(raw, 256, false) is .Some(resp) {
+        assert resp.status >= 100u16 && resp.status <= 599u16
+        assert resp.body.len() <= 256
+    }
+    if decode_chunked(raw, 256, false) is .Some(body) {
+        assert body.len() <= 256
+    }
+    let loc = std.text.from_utf8_lossy(raw)
+    match validate_redirect_hop("https://example.com/start", loc, 0, 3) {
+        .Ok(.ApprovedConnect { url, .. }) => {
+            assert url.starts_with("https://")
+            assert url != "https://example.com/start"
+        }
+        .Ok(.NeedsDnsValidation { url, .. }) => {
+            assert url.starts_with("https://")
+            assert url != "https://example.com/start"
+        }
+        .Err(_) => ()
+    }
+}

@@ -26,7 +26,7 @@ pub fn RootGuard.unrestricted() -> RootGuard {
     RootGuard { root: .None, root_dpath: .None, root_id: .None }
 }
 
-// blood-polyfill(0.0.26): openat_dirfd_confinement -> retire when std.sys.Fs exposes non-FFI DirFd/openat
+// blood-polyfill(0.0.28): openat_dirfd_confinement -> retire when std.sys.Fs exposes non-FFI DirFd/openat
 priv fn probe_open_fd_dpath(fd: std.os.Fd) -> Option<str> needs { std.sys.Fs } {
     if !std.os.linux() { return .None }
     if !(std.sys.Fs.native_fd(fd) is .Some(_)) { return .None }
@@ -386,7 +386,7 @@ pub fn RootGuard.resolve_dir(g: RootGuard, raw_path: str) -> str needs { std.sys
 
 /// Lists directory `raw_path` after verifying its open descriptor stays confined under `g` and
 /// re-verifying its `FileId` across the listing.
-// blood-polyfill(0.0.26): openat_dirfd_confinement -> retire when std.sys.Fs exposes non-FFI list_fd/DirFd
+// blood-polyfill(0.0.28): openat_dirfd_confinement -> retire when std.sys.Fs exposes non-FFI list_fd/DirFd
 pub fn RootGuard.list_confined_dir(
     g: RootGuard,
     raw_path: str,

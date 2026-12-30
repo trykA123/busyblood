@@ -1,7 +1,7 @@
 /// Lossy UTF-8 arbitrary-byte JSON string encoder (`\ufffd` replacement for invalid sequences).
 namespace bjson
 
-// blood-polyfill(0.0.26): lossy_utf8_json_quote -> retire when std.json.push_bytes_lossy lands
+// blood-polyfill(0.0.28): lossy_utf8_json_quote -> retire when std.json.push_bytes_lossy lands
 /// Appends `raw` as a valid UTF-8 JSON string literal into `out`, escaping JSON control bytes
 /// and replacing each invalid UTF-8 byte with `\ufffd`.
 pub fn push_json_bytes_lossy(mut out: std.bytes.Bytes, raw: [u8]) {

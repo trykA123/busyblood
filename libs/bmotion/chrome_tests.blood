@@ -1,0 +1,136 @@
+/// Unit tests for `StretchPair`, `GleamState`, and `RevealTimer` in `libs/bmotion`.
+namespace bmotion
+
+test "StretchPair stretches directionally, reverses mid-flight, honors bounds, and snaps on reduced motion" {
+    let p = StretchPair.uninitialized(PRESET_LEADING, PRESET_TRAILING, 12.0, 68.0)
+    assert p.is_settled()
+    assert !p.step(0.016, false)
+
+    // First retarget snaps without animating.
+    assert !p.retarget(85.0, 121.0, false)
+    assert p.is_settled()
+    let b0 = p.bounds()
+    assert b0.a == 85.0 && b0.b == 121.0
+
+    // Moving downward: end leads (620/40), start trails (300/29), span stretches within [12, 68].
+    assert p.retarget(297.0, 333.0, false)
+    assert p.end.k == PRESET_LEADING.k && p.start.k == PRESET_TRAILING.k
+    let max_span: f64 = 0.0
+    let steps: u64 = 0
+    while p.step(0.004, false) {
+        let b = p.bounds()
+        let span = b.b - b.a
+        assert span >= 11.999 && span <= 68.001
+        if span > max_span {
+            max_span = span
+        }
+        steps += 1
+        assert steps < 500
+    }
+    assert max_span > 36.0
+    assert p.is_settled()
+    let b1 = p.bounds()
+    assert b1.a == 297.0 && b1.b == 333.0
+    assert !p.step(0.004, false)
+
+    // Moving upward swaps leading/trailing roles and preserves velocity on mid-flight reversal.
+    assert p.retarget(40.0, 76.0, false)
+    assert p.start.k == PRESET_LEADING.k && p.end.k == PRESET_TRAILING.k
+    for _ in 0..10 {
+        let _ = p.step(0.004, false)
+    }
+    let mid_v = p.start.v
+    assert mid_v < 0.0
+    assert p.retarget(200.0, 236.0, false)
+    assert p.start.v == mid_v
+
+    // Reduced motion snaps immediately with zero extra ticks.
+    assert !p.retarget(10.0, 46.0, true)
+    assert p.is_settled()
+    let b2 = p.bounds()
+    assert b2.a == 10.0 && b2.b == 46.0
+    assert !p.step(0.016, false)
+}
+
+test "GleamState envelopes smoothly from 0 to peak and settles to exact 0.0 at rest" {
+    let g = GleamState.new(0.400, 0.8)
+    assert !g.active
+    assert g.intensity() == 0.0
+    assert !g.step(0.016, false)
+
+    // Reduced motion never activates.
+    assert !g.trigger(true)
+    assert !g.active && g.intensity() == 0.0
+
+    // Normal trigger rises to peak then decays to exact 0.0 and inactive.
+    assert g.trigger(false)
+    assert g.active
+    let max_i: f64 = 0.0
+    let frames: u64 = 0
+    while g.step(0.020, false) {
+        let val = g.intensity()
+        assert val >= 0.0 && val <= 0.800001
+        if val > max_i {
+            max_i = val
+        }
+        frames += 1
+        assert frames < 64
+    }
+    assert max_i > 0.7
+    assert !g.active
+    assert g.elapsed == 0.0
+    assert g.intensity() == 0.0
+    assert !g.step(0.020, false)
+
+    // Adversarial NaN dt settles safely to 0.0.
+    assert g.trigger(false)
+    assert !g.step(0.0 / 0.0, false)
+    assert !g.active && g.intensity() == 0.0
+}
+
+test "RevealTimer handles show delay, hysteresis cancel, hide dwell, reduced motion, and zero ticks at rest" {
+    let t = RevealTimer.new(0.100, 0.150)
+    assert !t.is_active() && !t.is_visible()
+    assert t.step(0.016, false) == .Unchanged
+
+    // Brief hover canceled before show_delay -> stays hidden, zero leak.
+    assert t.set_intent(.Show, false) == .Unchanged
+    assert t.is_active() && !t.is_visible()
+    assert t.step(0.040, false) == .Unchanged
+    assert t.set_intent(.Hide, false) == .Unchanged
+    assert !t.is_active() && !t.is_visible()
+
+    // Sustained hover reaches show_delay -> transitions .Shown and stops ticking.
+    assert t.set_intent(.Show, false) == .Unchanged
+    assert t.step(0.050, false) == .Unchanged
+    assert t.step(0.050, false) == .Shown
+    assert !t.is_active() && t.is_visible()
+    assert t.step(0.050, false) == .Unchanged
+
+    // Leave starts hide hysteresis; re-entering cancels collapse while staying visible.
+    assert t.set_intent(.Hide, false) == .Unchanged
+    assert t.is_active() && t.is_visible()
+    assert t.step(0.050, false) == .Unchanged
+    assert t.set_intent(.Show, false) == .Unchanged
+    assert !t.is_active() && t.is_visible()
+
+    // Full hide dwell completes transition to .Hidden and stops ticking.
+    assert t.set_intent(.Hide, false) == .Unchanged
+    assert t.step(0.050, false) == .Unchanged
+    assert t.step(0.050, false) == .Unchanged
+    assert t.step(0.050, false) == .Hidden
+    assert !t.is_active() && !t.is_visible()
+
+    // Reduced motion transitions immediately with zero active timer ticks.
+    assert t.set_intent(.Show, true) == .Shown
+    assert !t.is_active() && t.is_visible()
+    assert t.set_intent(.Hide, true) == .Hidden
+    assert !t.is_active() && !t.is_visible()
+
+    // Zero-delay timer transitions synchronously.
+    let instant = RevealTimer.new(0.0, 0.0)
+    assert instant.set_intent(.Show, false) == .Shown
+    assert !instant.is_active() && instant.is_visible()
+    assert instant.set_intent(.Hide, false) == .Hidden
+    assert !instant.is_active() && !instant.is_visible()
+}

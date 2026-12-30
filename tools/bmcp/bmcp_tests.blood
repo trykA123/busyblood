@@ -447,7 +447,7 @@ test "CLI flags: --version, --list-tools, --help, and bad --max-bytes" {
             assert c1 == 0u8
             let o1 = std.sys.Stdio.Capture.stdout_text()?
             assert o1.contains("\"name\":\"bmcp\"")
-            assert o1.contains("\"blood\":\"0.0.26\"")
+            assert o1.contains("\"blood\":\"0.0.28\"")
         }
         provide { std.sys.Stdio.Capture } {
             let c2 = run_cli_with_arch(["--list-tools", "--json"], "x86_64")

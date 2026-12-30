@@ -1,0 +1,294 @@
+/// Pure Blood bounded HTML tag and attribute scanner (`caps: []`).
+namespace bhtml
+
+/// Default maximum HTML prefix bytes scanned when callers do not pass a tighter bound (64 KiB).
+pub const DEFAULT_SCAN_LIMIT: u64 = 65536
+
+/// Half-open byte span `[start, end)` inside an HTML byte slice (`16` bytes).
+@derive(Copy, Eq)
+pub struct HtmlSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Parsed HTML tag boundaries inside a scanned byte slice (`48` bytes).
+@derive(Copy, Eq)
+pub struct HtmlTag {
+    pub is_closing: bool
+    pub name_start: u64
+    pub name_end: u64
+    pub attrs_start: u64
+    pub attrs_end: u64
+    pub next_pos: u64
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_tag_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
+}
+
+/// Returns true if `b` is HTML ASCII whitespace (`SP`, `HT`, `LF`, `FF`, `CR`).
+pub fn is_html_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C
+}
+
+/// Case-insensitive ASCII equality check between `bytes[start..end]` and lowercase `lit`.
+pub fn ascii_eq_ci(bytes: [u8], start: u64, end: u64, lit: str) -> bool {
+    let len = end - start
+    if len != lit.len() {
+        return false
+    }
+    for i in 0..len {
+        if ascii_lower_byte(bytes[start + i]) != ascii_lower_byte(lit.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Case-insensitive ASCII prefix check on `bytes[start..end]`.
+pub fn ascii_starts_ci(bytes: [u8], start: u64, end: u64, lit: str) -> bool {
+    let plen = lit.len()
+    if end - start < plen {
+        return false
+    }
+    ascii_eq_ci(bytes, start, start + plen, lit)
+}
+
+/// Case-insensitive ASCII suffix check on `bytes[start..end]`.
+pub fn ascii_ends_ci(bytes: [u8], start: u64, end: u64, lit: str) -> bool {
+    let plen = lit.len()
+    if end - start < plen {
+        return false
+    }
+    ascii_eq_ci(bytes, end - plen, end, lit)
+}
+
+/// Case-insensitive ASCII substring search within `bytes[start..end]`.
+pub fn ascii_contains_ci(bytes: [u8], start: u64, end: u64, lit: str) -> bool {
+    let plen = lit.len()
+    if plen == 0 || end - start < plen {
+        return false
+    }
+    let i = start
+    while i + plen <= end {
+        if ascii_eq_ci(bytes, i, i + plen, lit) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Finds the closing `>` of an HTML tag starting at `start`, respecting quoted attributes, capped at `limit`.
+pub fn find_tag_end(html: [u8], start: u64, limit: u64) -> u64 {
+    let bound = std.num.min(html.len(), limit)
+    let i = start
+    let quote: u8 = 0
+    while i < bound {
+        let b = html[i]
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return i
+        }
+        i += 1
+    }
+    bound
+}
+
+/// Finds the byte offset immediately after `-->`, starting after `<!--`, capped at `limit`.
+pub fn find_comment_end(html: [u8], start: u64, limit: u64) -> u64 {
+    let bound = std.num.min(html.len(), limit)
+    let i = start
+    while i + 2 < bound {
+        if html[i] == '-' && html[i + 1] == '-' && html[i + 2] == '>' {
+            return i + 3
+        }
+        i += 1
+    }
+    bound
+}
+
+/// Skips rawtext element contents (`script` / `style`) until the matching `</close_tag_name>`, capped at `limit`.
+pub fn find_rawtext_end(html: [u8], start: u64, limit: u64, close_tag_name: str) -> u64 {
+    let bound = std.num.min(html.len(), limit)
+    let tlen = close_tag_name.len()
+    let i = start
+    while i + 2 + tlen <= bound {
+        if html[i] == '<' &&
+            html[i + 1] == '/' &&
+            ascii_eq_ci(html, i + 2, i + 2 + tlen, close_tag_name) &&
+            (i + 2 + tlen == bound || html[i + 2 + tlen] == '>' || is_html_space(html[i + 2 + tlen])) {
+            let te = find_tag_end(html, i + 2 + tlen, bound)
+            return if te < bound { te + 1 } else { bound }
+        }
+        i += 1
+    }
+    bound
+}
+
+/// Returns true when `tag`'s name equals `lit` (case-insensitive ASCII).
+pub fn tag_name_eq_ci(html: [u8], tag: HtmlTag, lit: str) -> bool {
+    ascii_eq_ci(html, tag.name_start, tag.name_end, lit)
+}
+
+/// Scans forward from `pos` up to `min(html.len(), limit)` for the next HTML tag.
+/// Automatically skips HTML comments (`<!-- ... -->`) and rawtext `<script>`/`<style>` blocks.
+pub fn scan_next_tag(html: [u8], pos: u64, limit: u64) -> Option<HtmlTag> {
+    let bound = std.num.min(html.len(), limit)
+    let i = pos
+    while i < bound {
+        if html[i] != '<' {
+            i += 1
+            continue
+        }
+        if i + 3 < bound && html[i + 1] == '!' && html[i + 2] == '-' && html[i + 3] == '-' {
+            i = find_comment_end(html, i + 4, bound)
+            continue
+        }
+        if i + 1 >= bound {
+            return .None
+        }
+        let is_closing = html[i + 1] == '/'
+        let name_start = if is_closing { i + 2 } else { i + 1 }
+        if name_start >= bound {
+            return .None
+        }
+        // Skip doctype/processing declarations (`<!...`, `<?...`).
+        if !is_closing && (html[name_start] == '!' || html[name_start] == '?') {
+            let te = find_tag_end(html, name_start + 1, bound)
+            i = if te < bound { te + 1 } else { bound }
+            continue
+        }
+        let name_end = name_start
+        while name_end < bound && is_tag_name_byte(html[name_end]) {
+            name_end += 1
+        }
+        if name_end == name_start {
+            i += 1
+            continue
+        }
+        let tag_end = find_tag_end(html, name_end, bound)
+        let next_pos = if tag_end < bound { tag_end + 1 } else { bound }
+
+        // Automatically skip rawtext <script> and <style> elements.
+        if !is_closing && ascii_eq_ci(html, name_start, name_end, "script") {
+            i = find_rawtext_end(html, next_pos, bound, "script")
+            continue
+        }
+        if !is_closing && ascii_eq_ci(html, name_start, name_end, "style") {
+            i = find_rawtext_end(html, next_pos, bound, "style")
+            continue
+        }
+
+        return .Some(HtmlTag {
+            is_closing,
+            name_start,
+            name_end,
+            attrs_start: name_end,
+            attrs_end: tag_end,
+            next_pos,
+        })
+    }
+    .None
+}
+
+/// Searches `html[attrs_start..attrs_end]` for the last value of attribute `attr_name` (case-insensitive ASCII).
+/// Handles double-quoted, single-quoted, unquoted, and boolean attributes safely.
+pub fn find_attr_value(html: [u8], attrs_start: u64, attrs_end: u64, attr_name: str) -> Option<HtmlSpan> {
+    let bound = std.num.min(html.len(), attrs_end)
+    let p = attrs_start
+    let found = false
+    let res_s: u64 = 0
+    let res_e: u64 = 0
+
+    while p < bound {
+        while p < bound && (is_html_space(html[p]) || html[p] == '/') {
+            p += 1
+        }
+        let ns = p
+        while p < bound && !is_html_space(html[p]) && html[p] != '=' && html[p] != '/' {
+            p += 1
+        }
+        let ne = p
+        while p < bound && is_html_space(html[p]) {
+            p += 1
+        }
+        let vs: u64 = 0
+        let ve: u64 = 0
+        let has_val = false
+        if p < bound && html[p] == '=' {
+            has_val = true
+            p += 1
+            while p < bound && is_html_space(html[p]) {
+                p += 1
+            }
+            if p < bound && (html[p] == '"' || html[p] == '\'') {
+                let q = html[p]
+                p += 1
+                vs = p
+                while p < bound && html[p] != q {
+                    p += 1
+                }
+                ve = p
+                if p < bound && html[p] == q {
+                    p += 1
+                }
+            } else {
+                vs = p
+                while p < bound && !is_html_space(html[p]) {
+                    p += 1
+                }
+                ve = p
+                if ve > vs && html[ve - 1] == '/' {
+                    ve -= 1
+                }
+            }
+        }
+        if ne > ns && ascii_eq_ci(html, ns, ne, attr_name) {
+            found = true
+            if has_val {
+                res_s = vs
+                res_e = ve
+            } else {
+                res_s = ne
+                res_e = ne
+            }
+        }
+    }
+    if found {
+        .Some(HtmlSpan { start: res_s, end: res_e })
+    } else {
+        .None
+    }
+}
+
+/// Convenience wrapper searching `tag`'s attribute slice for `attr_name`.
+pub fn find_tag_attr(html: [u8], tag: HtmlTag, attr_name: str) -> Option<HtmlSpan> {
+    find_attr_value(html, tag.attrs_start, tag.attrs_end, attr_name)
+}
+
+/// Strips inline HTML tags from `html` up to `limit` bytes, preserving surrounding text.
+pub fn strip_inline_tags(html: [u8], limit: u64) -> str {
+    let bound = std.num.min(html.len(), limit)
+    let out = std.bytes.Bytes.with_capacity(bound)
+    let i: u64 = 0
+    while i < bound {
+        if html[i] == '<' {
+            let te = find_tag_end(html, i + 1, bound)
+            i = if te < bound { te + 1 } else { bound }
+        } else {
+            out.push_byte(html[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

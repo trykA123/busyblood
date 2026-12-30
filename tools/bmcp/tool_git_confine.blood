@@ -228,7 +228,7 @@ pub fn verify_git_repo_confined(repo: git.Repo, guard: RootGuard) needs { std.sy
 
 /// Discovers and opens a Git repository starting at `resolved` WITHOUT ever climbing above
 /// `guard.root` or following a `.git` gitfile, `.git` symlink, or `commondir` outside `guard.root`.
-// blood-polyfill(0.0.26): openat_dirfd_confinement -> retire when pkg/git supports dir-fd/confined opens
+// blood-polyfill(0.0.28): openat_dirfd_confinement -> retire when pkg/git supports dir-fd/confined opens
 pub fn open_git_repo_confined(resolved: str, guard: RootGuard) -> git.Repo needs { std.sys.Fs } fails { ToolError } {
     let .Some(root_res) = guard.root else {
         return open_git_repo(resolved)?

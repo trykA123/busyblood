@@ -1,0 +1,148 @@
+/// Pure Blood RFC 3986 percent-encoding/decoding and WHATWG path dot-segment normalization (`caps: []`).
+namespace burl
+
+priv fn hex_upper(nib: u8) -> u8 {
+    if nib < 10u8 { '0' + nib } else { 'A' + (nib - 10u8) }
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+/// Percent-encodes `s` per RFC 3986 (leaving unreserved `A-Z a-z 0-9 - . _ ~` verbatim).
+pub fn percent_encode(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16)
+    for c in b {
+        if is_unreserved(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper((c >> 4u8) & 0x0Fu8))
+            out.push_byte(hex_upper(c & 0x0Fu8))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Form-urlencoded query value encoder matching WHATWG `application/x-www-form-urlencoded` (`' '` -> `'+'`).
+pub fn percent_encode_query_component(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16)
+    for c in b {
+        if c == ' ' {
+            out.push_byte('+')
+        } else if is_ascii_alpha(c) || is_ascii_digit(c) || c == '*' || c == '-' || c == '.' || c == '_' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper((c >> 4u8) & 0x0Fu8))
+            out.push_byte(hex_upper(c & 0x0Fu8))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decodes `%XX` sequences in `s` into raw bytes, returning `.Err(.ForbiddenChar)` on truncated/malformed `%`.
+pub fn percent_decode(s: str) -> Result<Vec<u8>, UrlError> {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if b[i] == '%' {
+            if i + 2 >= n {
+                return .Err(.ForbiddenChar)
+            }
+            let .Some(hi) = hex_val(b[i + 1]) else { return .Err(.ForbiddenChar) }
+            let .Some(lo) = hex_val(b[i + 2]) else { return .Err(.ForbiddenChar) }
+            out.push_byte(((hi << 4u32) | lo).to_u8())
+            i += 3
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Percent-decodes `s` lossily into UTF-8 (leaving malformed `%` literals intact).
+pub fn percent_decode_lossy(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if b[i] == '%' && i + 2 < n {
+            if hex_val(b[i + 1]) is .Some(hi) {
+                if hex_val(b[i + 2]) is .Some(lo) {
+                    out.push_byte(((hi << 4u32) | lo).to_u8())
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_single_dot(seg: str) -> bool {
+    seg == "." || seg == "%2e" || seg == "%2E"
+}
+
+priv fn is_double_dot(seg: str) -> bool {
+    seg == ".." || seg == ".%2e" || seg == ".%2E" ||
+        seg == "%2e." || seg == "%2E." ||
+        seg == "%2e%2e" || seg == "%2e%2E" || seg == "%2E%2e" || seg == "%2E%2E"
+}
+
+/// Normalizes path dot-segments (`/.`, `/..`, and `%2e` variants) per WHATWG URL specification.
+pub fn normalize_dot_segments(path: str) -> str {
+    if path.is_empty() || path == "/" {
+        return "/"
+    }
+    let clean = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+    let parts = clean.split("/")
+    let stack: Vec<str> = []
+    let depth: u64 = 0
+    let trailing_slash = false
+    for idx in 0..parts.len() {
+        let seg = parts[idx]
+        let is_last = idx + 1 == parts.len()
+        if is_single_dot(seg) {
+            if is_last {
+                trailing_slash = true
+            }
+        } else if is_double_dot(seg) {
+            if depth > 0 {
+                depth -= 1
+            }
+            if is_last {
+                trailing_slash = true
+            }
+        } else if is_last && seg.is_empty() {
+            trailing_slash = true
+        } else {
+            if depth < stack.len() {
+                stack[depth] = seg.clone()
+            } else {
+                stack.push(seg.clone())
+            }
+            depth += 1
+        }
+    }
+    if depth == 0 {
+        return "/"
+    }
+    let out = std.bytes.Bytes.with_capacity(path.len() + 2)
+    for i in 0..depth {
+        out.push_byte('/')
+        out.push_str(stack[i])
+    }
+    if trailing_slash {
+        out.push_byte('/')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

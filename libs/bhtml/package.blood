@@ -1,0 +1,7 @@
+/// bhtml: pure Blood bounded HTML entity decoder and tag/attribute scanner (`caps: []`).
+Package {
+    name: "bhtml"
+    src: "."
+    caps: []
+    test_caps: []
+}

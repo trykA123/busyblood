@@ -379,19 +379,33 @@ pub fn AuditAcc.feed_line(mut acc: AuditAcc, line_no: u64, raw: [u8], strict: bo
     if trimmed.is_empty() {
         return ()
     }
-    let check = std.json.Cursor.new(trimmed)
-    let ok = try {
-        check.skip_value()?
-        is_only_ws(trimmed[check.offset()..trimmed.len()])
-    } catch {
-        std.json.Bad { .. } => false,
-    }
-    if !ok {
-        acc.malformed_lines += 1
-        if strict {
-            fail ScanError.Parse { line: line_no, msg: "malformed JSON on line $line_no" }
+    if strict {
+        let strict_ok = try {
+            bjson.validate_no_duplicate_keys(trimmed)?
+            true
+        } catch {
+            bjson.StrictJsonError.DuplicateKey { key } => {
+                acc.malformed_lines += 1
+                fail ScanError.Parse { line: line_no, msg: "duplicate JSON key '$key' on line $line_no" }
+            }
+            _ => {
+                acc.malformed_lines += 1
+                fail ScanError.Parse { line: line_no, msg: "malformed JSON on line $line_no" }
+            }
         }
-        return ()
+        let _ = strict_ok
+    } else {
+        let check = std.json.Cursor.new(trimmed)
+        let ok = try {
+            check.skip_value()?
+            is_only_ws(trimmed[check.offset()..trimmed.len()])
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !ok {
+            acc.malformed_lines += 1
+            return ()
+        }
     }
     let cur = std.json.Cursor.new(trimmed)
     let walked = try {

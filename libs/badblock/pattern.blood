@@ -1,0 +1,395 @@
+/// WebKit ContentRuleList URL regex translator, CSS validator, and JSON emitter.
+namespace badblock
+
+priv fn is_ascii_only(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b >= 0x7F {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Normalizes a domain token to lowercase ASCII and prepends `*` for WebKit `if-domain`/`unless-domain`.
+/// Rejects empty, non-ASCII, entity wildcards (`google.*`), regexes (`/foo/`), or invalid host chars.
+pub fn normalize_webkit_domain(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0 || n > 253 {
+        return .None
+    }
+    let start: u64 = if s.byte(0) == '.' { 1 } else { 0 }
+    let end = if n > start && s.byte(n - 1) == '.' { n - 1 } else { n }
+    if end <= start {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity((end - start) + 1)
+    out.push_byte('*')
+    let label_len: u64 = 0
+    for i in start..end {
+        let b = ascii_lower(s.byte(i))
+        if b == '.' {
+            if label_len == 0 {
+                return .None
+            }
+            label_len = 0
+            out.push_byte('.')
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+            label_len += 1
+            if label_len > 63 {
+                return .None
+            }
+            out.push_byte(b)
+        } else {
+            return .None
+        }
+    }
+    if label_len == 0 {
+        return .None
+    }
+    let res = std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => return .None }
+    .Some(res)
+}
+
+/// Validates a raw `/regex/` body against WebKit ContentRuleList's restricted NFA dialect.
+/// Rejects alternation (`|`), `{m,n}` quantifiers, `(?...)` groups, shorthand escapes (`\d`/`\w`/`\s`/`\b`),
+/// backreferences, unbalanced brackets/parens, trailing `\`, or non-ASCII characters.
+pub fn is_webkit_safe_regex(body: str) -> bool {
+    let n = body.len()
+    if n == 0 || !is_ascii_only(body) {
+        return false
+    }
+    let i: u64 = 0
+    let paren_depth: u64 = 0
+    let in_class = false
+    let class_start: u64 = 0
+    let prev_can_quantify = false
+    while i < n {
+        let b = body.byte(i)
+        if b == '\\' {
+            if i + 1 >= n {
+                return false
+            }
+            let nx = body.byte(i + 1)
+            if nx == 'd' || nx == 'D' || nx == 'w' || nx == 'W' || nx == 's' || nx == 'S' ||
+                nx == 'b' || nx == 'B' || (nx >= '0' && nx <= '9') {
+                return false
+            }
+            if !in_class {
+                prev_can_quantify = true
+            }
+            i += 2
+            continue
+        }
+        if in_class {
+            if b == ']' {
+                if i == class_start || (i == class_start + 1 && body.byte(class_start) == '^') {
+                    return false
+                }
+                in_class = false
+                prev_can_quantify = true
+            }
+            i += 1
+            continue
+        }
+        if b == '[' {
+            in_class = true
+            class_start = i + 1
+            prev_can_quantify = false
+        } else if b == ']' {
+            return false
+        } else if b == '(' {
+            if i + 1 < n && (body.byte(i + 1) == '?' || body.byte(i + 1) == ')') {
+                return false
+            }
+            paren_depth += 1
+            prev_can_quantify = false
+        } else if b == ')' {
+            if paren_depth == 0 {
+                return false
+            }
+            paren_depth -= 1
+            prev_can_quantify = true
+        } else if b == '*' || b == '+' || b == '?' {
+            // WebKit rejects leading quantifiers, chained quantifiers, and non-greedy `*?`/`+?`/`??`.
+            if !prev_can_quantify {
+                return false
+            }
+            prev_can_quantify = false
+        } else if b == '|' || b == '{' || b == '}' {
+            return false
+        } else if b == '^' || b == '$' {
+            prev_can_quantify = false
+        } else {
+            prev_can_quantify = true
+        }
+        i += 1
+    }
+    !in_class && paren_depth == 0
+}
+
+priv fn is_regex_meta(b: u8) -> bool {
+    b == '.' || b == '+' || b == '?' || b == '^' || b == '$' || b == '{' || b == '}' ||
+        b == '(' || b == ')' || b == '|' || b == '[' || b == ']' || b == '\\'
+}
+
+priv fn push_abp_escaped(mut out: std.bytes.Bytes, s: str, start: u64, end: u64) {
+    let prev_star = false
+    for i in start..end {
+        let b = s.byte(i)
+        if b == '*' {
+            if !prev_star {
+                out.push_str(".*")
+                prev_star = true
+            }
+        } else {
+            prev_star = false
+            if b == '^' {
+                out.push_str("[^a-zA-Z0-9._%-]")
+            } else if is_regex_meta(b) {
+                out.push_byte('\\')
+                out.push_byte(b)
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+}
+
+priv fn range_contains_byte(s: str, start: u64, end: u64, needle: u8) -> bool {
+    for i in start..end {
+        if s.byte(i) == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Translates an ABP network pattern (with `@@` and `$options` already stripped) into a
+/// WebKit-compatible ASCII `url-filter` regex matching `webkit/shield/src/rules.rs` semantics.
+pub fn translate_url_pattern(raw_pat: str) -> Option<str> {
+    let n = raw_pat.len()
+    if n == 0 || raw_pat == "*" {
+        return .Some("^https?://")
+    }
+    if !is_ascii_only(raw_pat) {
+        return .None
+    }
+    // Full regex filter `/.../` (validated against WebKit's NFA subset).
+    if n >= 3 && raw_pat.byte(0) == '/' && raw_pat.byte(n - 1) == '/' {
+        let body = raw_pat[1..n - 1]
+        if is_webkit_safe_regex(body) {
+            return .Some(body.clone())
+        }
+        return .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n * 2 + 32)
+    let start: u64 = 0
+    let end = n
+    let is_host_anchor = false
+    let is_left_anchor = false
+    let is_right_anchor = false
+    let has_trailing_sep = false
+
+    if n >= 2 && raw_pat.byte(0) == '|' && raw_pat.byte(1) == '|' {
+        is_host_anchor = true
+        start = 2
+    } else if raw_pat.byte(0) == '|' {
+        is_left_anchor = true
+        start = 1
+    }
+
+    if end > start && raw_pat.byte(end - 1) == '|' {
+        is_right_anchor = true
+        end -= 1
+    } else if end > start && raw_pat.byte(end - 1) == '^' {
+        has_trailing_sep = true
+        end -= 1
+    }
+
+    if end <= start {
+        return .None
+    }
+
+    if is_host_anchor {
+        out.push_str("^https?://([^/:]+\\.)?")
+    } else if is_left_anchor {
+        out.push_byte('^')
+    }
+
+    push_abp_escaped(mut out, raw_pat, start, end)
+
+    if has_trailing_sep {
+        if is_host_anchor && !range_contains_byte(raw_pat, start, end, '/') &&
+            !range_contains_byte(raw_pat, start, end, '^') {
+            out.push_str("[/:]")
+        } else {
+            out.push_str("[^a-zA-Z0-9._%-]")
+        }
+    } else if is_right_anchor {
+        out.push_byte('$')
+    }
+
+    let res = std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => return .None }
+    if res.is_empty() {
+        return .None
+    }
+    .Some(res)
+}
+
+/// Validates that `selector` is a plain ASCII CSS selector supported by WebKit `css-display-none`.
+/// Rejects scriptlets (`+js(`), procedural/extended operators (`:has-text`, `:-abp-`, `:xpath`,
+/// `:upward`, `:style`, `:remove`, `:matches-css`, `:min-text-length`), unbalanced delimiters,
+/// or non-ASCII characters.
+pub fn is_valid_css_selector(raw: str) -> bool {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0 || n > 2048 || !is_ascii_only(s) || s.starts_with(",") || s.ends_with(",") {
+        return false
+    }
+    if s.starts_with("+js(") || s.contains(":has-text(") || s.contains(":-abp-") ||
+        s.contains(":xpath(") || s.contains(":upward(") || s.contains(":style(") ||
+        s.contains(":matches-css") || s.contains(":remove(") || s.contains(":remove-attr(") ||
+        s.contains(":remove-class(") || s.contains(":min-text-length(") ||
+        s.contains(":watch-attr(") || s.contains(":others(") || s.contains(":nth-ancestor(") {
+        return false
+    }
+    let parens: u64 = 0
+    let brackets: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == '\\' {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '(' {
+            parens += 1
+        } else if b == ')' {
+            if parens == 0 { return false }
+            parens -= 1
+        } else if b == '[' {
+            brackets += 1
+        } else if b == ']' {
+            if brackets == 0 { return false }
+            brackets -= 1
+        } else if b == '{' || b == '}' {
+            return false
+        }
+        i += 1
+    }
+    quote == 0 && parens == 0 && brackets == 0
+}
+
+priv fn write_str_array(mut w: std.json.Writer, key: str, items: Vec<str>) {
+    if items.is_empty() {
+        return
+    }
+    w.key(key)
+    w.begin_array()
+    for item in items {
+        w.str(item)
+    }
+    w.end_array()
+}
+
+/// Encodes a `ContentRule` into a deterministic compact WebKit ContentRuleList JSON object string
+/// with sorted keys and alphabetically ordered `resource-type` entries.
+pub fn encode_rule(rule: ContentRule) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+
+    w.key("action")
+    w.begin_object()
+    if rule.action == ActionKind.CssDisplayNone {
+        w.field_str("selector", rule.selector)
+    }
+    let action_name = match rule.action {
+        ActionKind.Block => "block"
+        ActionKind.IgnorePreviousRules => "ignore-previous-rules"
+        ActionKind.CssDisplayNone => "css-display-none"
+    }
+    w.field_str("type", action_name)
+    w.end_object()
+
+    w.key("trigger")
+    w.begin_object()
+    write_str_array(mut w, "if-domain", rule.if_domain)
+    write_str_array(mut w, "if-top-url", rule.if_top_url)
+    if rule.load_context != LoadContext.Any {
+        w.key("load-context")
+        w.begin_array()
+        w.str(if rule.load_context == LoadContext.TopFrame { "top-frame" } else { "child-frame" })
+        w.end_array()
+    }
+    if rule.load_type != LoadType.Any {
+        w.key("load-type")
+        w.begin_array()
+        w.str(if rule.load_type == LoadType.FirstParty { "first-party" } else { "third-party" })
+        w.end_array()
+    }
+    if rule.resource_mask != 0 && rule.resource_mask != RES_ALL_SUPPORTED {
+        w.key("resource-type")
+        w.begin_array()
+        if (rule.resource_mask & RES_DOCUMENT) != 0 { w.str("document") }
+        if (rule.resource_mask & RES_FONT) != 0 { w.str("font") }
+        if (rule.resource_mask & RES_IMAGE) != 0 { w.str("image") }
+        if (rule.resource_mask & RES_MEDIA) != 0 { w.str("media") }
+        if (rule.resource_mask & RES_POPUP) != 0 { w.str("popup") }
+        if (rule.resource_mask & RES_RAW) != 0 { w.str("raw") }
+        if (rule.resource_mask & RES_SCRIPT) != 0 { w.str("script") }
+        if (rule.resource_mask & RES_STYLESHEET) != 0 { w.str("style-sheet") }
+        w.end_array()
+    }
+    write_str_array(mut w, "unless-domain", rule.unless_domain)
+    w.field_str("url-filter", rule.url_filter)
+    if rule.case_sensitive {
+        w.field_bool("url-filter-is-case-sensitive", true)
+    }
+    w.end_object()
+
+    w.end_object()
+    w.finish()
+}
+
+/// Emits a JSON array (`[r0,r1,...]\n`) enforcing the maximum byte cap (`<= max_bytes`).
+pub fn emit_json_array(rules: Vec<str>, max_bytes: u64) -> Result<str, CompileError> {
+    let cap = if max_bytes > MAX_JSON_BYTES { MAX_JSON_BYTES } else { max_bytes }
+    let total: u64 = 2
+    for i in 0..rules.len() {
+        let extra = rules[i].len() + (if i == 0 { 0 } else { 1 })
+        if total + extra > cap {
+            return .Err(CompileError.JsonByteLimitExceeded)
+        }
+        total += extra
+    }
+    let out = std.bytes.Bytes.with_capacity(total + 1)
+    out.push_byte('[')
+    for i in 0..rules.len() {
+        if i != 0 {
+            out.push_byte(',')
+        }
+        out.push_str(rules[i])
+    }
+    out.push_str("]\n")
+    let res = std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => return .Err(CompileError.JsonByteLimitExceeded)
+    }
+    .Ok(res)
+}

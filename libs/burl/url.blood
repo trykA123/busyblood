@@ -1,0 +1,344 @@
+/// Pure Blood WHATWG URL parser, `Origin`, serialization, and relative resolver (`caps: []`).
+namespace burl
+
+/// Maximum accepted URL byte length (8 KiB).
+pub const MAX_URL_BYTES: u64 = 8192
+
+/// Tuple origin `(scheme, host, port)` for special-scheme URLs.
+@derive(Eq, Show)
+pub struct Origin {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+}
+
+/// Serializes `Origin` to canonical ASCII origin form, omitting the default port for the scheme.
+pub fn Origin.serialize(o: Origin) -> str {
+    let is_def = default_port(o.scheme) == .Some(o.port)
+    if is_def {
+        "${o.scheme}://${o.host}"
+    } else {
+        "${o.scheme}://${o.host}:${o.port}"
+    }
+}
+
+/// Parsed and canonicalized URL.
+@derive(Eq, Show)
+pub struct ParsedUrl {
+    pub scheme: str
+    pub host: Host
+    pub host_str: str
+    pub port: Option<u16>
+    pub username: str
+    pub password: Option<str>
+    pub has_credentials: bool
+    pub path: str
+    pub query: Option<str>
+    pub fragment: Option<str>
+}
+
+/// Returns the known default TCP port for `http`, `https`, `ws`, and `wss`.
+pub fn default_port(scheme: str) -> Option<u16> {
+    if scheme == "http" || scheme == "ws" {
+        .Some(80u16)
+    } else if scheme == "https" || scheme == "wss" {
+        .Some(443u16)
+    } else {
+        .None
+    }
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '+' || b == '-' || b == '.'
+}
+
+priv fn parse_scheme(raw: [u8]) -> Result<(str, u64), UrlError> {
+    let n = raw.len()
+    if n == 0 || !is_ascii_alpha(raw[0]) {
+        return .Err(.InvalidScheme)
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    let i: u64 = 0
+    while i < n && raw[i] != ':' {
+        if !is_scheme_char(raw[i]) {
+            return .Err(.InvalidScheme)
+        }
+        out.push_byte(ascii_lower_byte(raw[i]))
+        i += 1
+    }
+    if i >= n || raw[i] != ':' {
+        return .Err(.InvalidScheme)
+    }
+    let scheme = std.text.from_utf8_lossy(out.view_of())
+    .Ok((scheme, i + 1))
+}
+
+priv fn parse_port_u16(raw: str) -> Result<u16, UrlError> {
+    if raw.is_empty() || raw.len() > 5 {
+        return .Err(.InvalidPort)
+    }
+    let v = std.num.parse_u64(raw) catch { _ => return .Err(.InvalidPort) }
+    if v == 0u64 || v > 65535u64 {
+        return .Err(.InvalidPort)
+    }
+    .Ok(v.to_u16())
+}
+
+priv fn has_forbidden_url_char(s: str) -> bool {
+    for c in s.chars() {
+        if is_forbidden_unicode_cp(c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses an absolute special-scheme URL (`http`, `https`, `ws`, `wss`) with WHATWG normalization.
+pub fn parse_url(raw: str) -> Result<ParsedUrl, UrlError> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(.Empty)
+    }
+    if trimmed.len() > MAX_URL_BYTES {
+        return .Err(.TooLong)
+    }
+    if has_forbidden_url_char(trimmed) {
+        return .Err(.ForbiddenChar)
+    }
+    let b: [u8] = trimmed
+    let (scheme, after_colon) = parse_scheme(b)?
+    if default_port(scheme) is .None {
+        return .Err(.InvalidScheme)
+    }
+    if after_colon + 2 > b.len() || b[after_colon] != '/' || b[after_colon + 1] != '/' {
+        return .Err(.MissingHost)
+    }
+    let pos = after_colon + 2
+
+    let auth_end = pos
+    while auth_end < b.len() && b[auth_end] != '/' && b[auth_end] != '?' && b[auth_end] != '#' {
+        if b[auth_end] == '\\' {
+            return .Err(.ForbiddenChar)
+        }
+        auth_end += 1
+    }
+    let authority = trimmed[pos..auth_end]
+    if authority.is_empty() {
+        return .Err(.MissingHost)
+    }
+
+    let at_pos: Option<u64> = .None
+    let ab: [u8] = authority
+    for i in 0..ab.len() {
+        if ab[i] == '@' {
+            at_pos = .Some(i)
+        }
+    }
+    let username = ""
+    let password: Option<str> = .None
+    let has_credentials = false
+    let hostport = authority
+    if at_pos is .Some(at_i) {
+        has_credentials = true
+        let uinfo = authority[0..at_i]
+        hostport = authority[(at_i + 1)..authority.len()]
+        let u_colon: Option<u64> = try { .Some(uinfo.find(":")?) } catch { NotFound { .. } => .None }
+        match u_colon {
+            .Some(ci) => {
+                username = uinfo[0..ci].clone()
+                password = .Some(uinfo[(ci + 1)..uinfo.len()].clone())
+            }
+            .None => {
+                username = uinfo.clone()
+            }
+        }
+    }
+
+    let hpb: [u8] = hostport
+    if hpb.is_empty() {
+        return .Err(.MissingHost)
+    }
+    let host_raw = hostport
+    let port_opt: Option<u16> = .None
+    if hpb[0] == '[' {
+        let close_b: Option<u64> = try { .Some(hostport.find("]")?) } catch { NotFound { .. } => .None }
+        let .Some(cb) = close_b else { return .Err(.InvalidHost) }
+        host_raw = hostport[0..(cb + 1)]
+        if cb + 1 < hpb.len() {
+            if hpb[cb + 1] != ':' {
+                return .Err(.InvalidHost)
+            }
+            let p_str = hostport[(cb + 2)..hpb.len()]
+            if !p_str.is_empty() {
+                port_opt = .Some(parse_port_u16(p_str)?)
+            }
+        }
+    } else {
+        let p_colon: Option<u64> = try { .Some(hostport.find(":")?) } catch { NotFound { .. } => .None }
+        if p_colon is .Some(ci) {
+            host_raw = hostport[0..ci]
+            let p_str = hostport[(ci + 1)..hpb.len()]
+            if !p_str.is_empty() {
+                port_opt = .Some(parse_port_u16(p_str)?)
+            }
+        }
+    }
+
+    let ph = parse_host(host_raw)?
+    let norm_port: Option<u16> = if port_opt == default_port(scheme) { .None } else { port_opt }
+
+    let rest = trimmed[auth_end..trimmed.len()]
+    let frag_pos: Option<u64> = try { .Some(rest.find("#")?) } catch { NotFound { .. } => .None }
+    let (before_frag, fragment): (str, Option<str>) = match frag_pos {
+        .Some(fi) => (rest[0..fi].clone(), .Some(rest[(fi + 1)..rest.len()].clone()))
+        .None => (rest.clone(), .None)
+    }
+    let q_pos: Option<u64> = try { .Some(before_frag.find("?")?) } catch { NotFound { .. } => .None }
+    let (raw_path, query): (str, Option<str>) = match q_pos {
+        .Some(qi) => (before_frag[0..qi].clone(), .Some(before_frag[(qi + 1)..before_frag.len()].clone()))
+        .None => (before_frag.clone(), .None)
+    }
+    if raw_path.contains("\\") {
+        return .Err(.ForbiddenChar)
+    }
+    let path = normalize_dot_segments(raw_path)
+
+    .Ok(ParsedUrl {
+        scheme,
+        host: ph.host,
+        host_str: ph.serialized,
+        port: norm_port,
+        username,
+        password,
+        has_credentials,
+        path,
+        query,
+        fragment,
+    })
+}
+
+/// Returns the effective port (explicit port or scheme default port).
+pub fn ParsedUrl.effective_port(u: ParsedUrl) -> Option<u16> {
+    match u.port {
+        .Some(p) => .Some(p)
+        .None => default_port(u.scheme)
+    }
+}
+
+/// Returns the tuple `Origin` for `u`.
+pub fn ParsedUrl.origin(u: ParsedUrl) -> Option<Origin> {
+    let .Some(p) = u.effective_port() else { return .None }
+    .Some(Origin { scheme: u.scheme.clone(), host: u.host_str.clone(), port: p })
+}
+
+/// Returns the request-target path plus optional `?query` (never including `#fragment`).
+pub fn ParsedUrl.path_and_query(u: ParsedUrl) -> str {
+    let p = if u.path.is_empty() { "/" } else { u.path }
+    match u.query {
+        .Some(q) => "${p}?${q}"
+        .None => p.clone()
+    }
+}
+
+/// Serializes `ParsedUrl` back to canonical WHATWG ASCII string form.
+pub fn ParsedUrl.to_str(u: ParsedUrl) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + u.host_str.len() + u.path.len())
+    out.push_str(u.scheme)
+    out.push_str("://")
+    if u.has_credentials {
+        out.push_str(u.username)
+        if u.password is .Some(pw) {
+            out.push_byte(':')
+            out.push_str(pw)
+        }
+        out.push_byte('@')
+    }
+    out.push_str(u.host_str)
+    if u.port is .Some(p) {
+        if default_port(u.scheme) != .Some(p) {
+            out.push_byte(':')
+            out.push_u64(p.to_u64())
+        }
+    }
+    out.push_str(if u.path.is_empty() { "/" } else { u.path })
+    if u.query is .Some(q) {
+        out.push_byte('?')
+        out.push_str(q)
+    }
+    if u.fragment is .Some(f) {
+        out.push_byte('#')
+        out.push_str(f)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn has_scheme_prefix(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || !is_ascii_alpha(b[0]) {
+        return false
+    }
+    for i in 1..b.len() {
+        if b[i] == ':' {
+            return true
+        }
+        if !is_scheme_char(b[i]) {
+            return false
+        }
+    }
+    false
+}
+
+/// Resolves relative or absolute URL reference `rel` against `base` per RFC 3986 / WHATWG.
+pub fn resolve_relative(base: ParsedUrl, rel: str) -> Result<ParsedUrl, UrlError> {
+    let r = rel.trim()
+    if r.is_empty() {
+        return .Ok(ParsedUrl {
+            scheme: base.scheme.clone(),
+            host: base.host.clone(),
+            host_str: base.host_str.clone(),
+            port: base.port,
+            username: base.username.clone(),
+            password: base.password.clone(),
+            has_credentials: base.has_credentials,
+            path: base.path.clone(),
+            query: base.query.clone(),
+            fragment: .None,
+        })
+    }
+    if r.len() > MAX_URL_BYTES {
+        return .Err(.TooLong)
+    }
+    if has_forbidden_url_char(r) || r.contains("\\") {
+        return .Err(.ForbiddenChar)
+    }
+    if has_scheme_prefix(r) {
+        return parse_url(r)
+    }
+    if r.starts_with("//") {
+        return parse_url("${base.scheme}:${r}")
+    }
+    let origin_str = match base.origin() {
+        .Some(o) => o.serialize()
+        .None => return .Err(.InvalidRelative)
+    }
+    if r.starts_with("#") {
+        return parse_url("${origin_str}${base.path_and_query()}${r}")
+    }
+    if r.starts_with("?") {
+        let bp = if base.path.is_empty() { "/" } else { base.path }
+        return parse_url("${origin_str}${bp}${r}")
+    }
+    if r.starts_with("/") {
+        return parse_url("${origin_str}${r}")
+    }
+    let bp = if base.path.is_empty() { "/" } else { base.path }
+    let bpb: [u8] = bp
+    let last_slash: u64 = 0
+    for i in 0..bpb.len() {
+        if bpb[i] == '/' {
+            last_slash = i
+        }
+    }
+    let base_dir = bp[0..(last_slash + 1)]
+    parse_url("${origin_str}${base_dir}${r}")
+}

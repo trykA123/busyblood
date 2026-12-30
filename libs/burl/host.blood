@@ -1,0 +1,306 @@
+/// Pure Blood WHATWG host types, UTS-46 fail-closed IDNA / RFC 3492 Punycode encoder, and `parse_host` (`caps: []`).
+namespace burl
+
+/// Error returned by URL and host parsers.
+@derive(Copy, Eq, Show)
+pub enum UrlError {
+    Empty
+    TooLong
+    ForbiddenChar
+    InvalidScheme
+    MissingHost
+    InvalidHost
+    InvalidPort
+    CredentialsForbidden
+    InvalidRelative
+}
+
+/// Parsed canonical host representation.
+@derive(Eq, Show)
+pub enum Host {
+    Domain { name: str }
+    Ipv4 { a: u8, b: u8, c: u8, d: u8 }
+    Ipv6 { bytes: [u8; 16] }
+}
+
+/// Canonicalized host together with its WHATWG serialized host string (bracketed for IPv6).
+@derive(Eq, Show)
+pub struct ParsedHost {
+    pub host: Host
+    pub serialized: str
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn is_forbidden_host_ascii(b: u8) -> bool {
+    b <= 0x20u8 || b == 0x7Fu8 ||
+        b == '#' || b == '/' || b == ':' || b == '<' || b == '>' ||
+        b == '?' || b == '@' || b == '[' || b == '\\' || b == ']' ||
+        b == '^' || b == '|' || b == '%'
+}
+
+priv fn is_forbidden_unicode_cp(cp: u32) -> bool {
+    cp <= 0x1Fu32 ||
+        (cp >= 0x7Fu32 && cp <= 0x9Fu32) ||
+        cp == 0x061Cu32 ||
+        cp == 0x200Eu32 ||
+        cp == 0x200Fu32 ||
+        (cp >= 0x202Au32 && cp <= 0x202Eu32) ||
+        (cp >= 0x2066u32 && cp <= 0x2069u32) ||
+        cp == 0xFEFFu32
+}
+
+priv fn is_idna_dot_cp(cp: u32) -> bool {
+    cp == 0x002Eu32 || cp == 0x3002u32 || cp == 0xFF0Eu32 || cp == 0xFF61u32
+}
+
+/// Maps fullwidth ASCII (`U+FF01..=U+FF5E`) per WHATWG UTS-46 into ASCII `0x21..=0x7E`.
+priv fn map_fullwidth_ascii(cp: u32) -> Option<u8> {
+    if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+        .Some((cp - 0xFEE0u32).to_u8())
+    } else {
+        .None
+    }
+}
+
+/// Returns true only for non-ASCII code points guaranteed to be UTS-46 valid, already NFC,
+/// already lowercase, and unmapped (so Punycode matches `url 2.5.9` identically).
+/// All other non-ASCII code points (uppercase, combining marks, compatibility, symbols, bidi)
+/// fail closed.
+priv fn is_uts46_nfc_lower_pvalid(cp: u32) -> bool {
+    (cp >= 0x00E0u32 && cp <= 0x00F6u32) || (cp >= 0x00F8u32 && cp <= 0x00FFu32)
+}
+
+priv fn puny_adapt(delta_in: u32, num_points: u32, first_time: bool) -> u32 {
+    let delta = if first_time { delta_in / 700u32 } else { delta_in / 2u32 }
+    delta += delta / num_points
+    let k: u32 = 0
+    while delta > 455u32 {
+        delta /= 35u32
+        k += 36u32
+    }
+    k + (36u32 * delta) / (delta + 38u32)
+}
+
+priv fn puny_digit(d: u32) -> u8 {
+    if d < 26u32 { (97u32 + d).to_u8() } else { (48u32 + (d - 26u32)).to_u8() }
+}
+
+/// Encodes one UTS-46-verified NFC lowercase Unicode label into RFC 3492 Punycode (`xn--...`).
+pub fn punycode_encode_label(label: str) -> Result<str, UrlError> {
+    let cps: Vec<u32> = []
+    for c in label.chars() {
+        if is_forbidden_unicode_cp(c) {
+            return .Err(.ForbiddenChar)
+        }
+        if c < 0x80u32 {
+            let ab = ascii_lower_byte(c.to_u8())
+            if is_forbidden_host_ascii(ab) {
+                return .Err(.ForbiddenChar)
+            }
+            cps.push(ab.to_u32())
+        } else if map_fullwidth_ascii(c) is .Some(fw) {
+            let ab = ascii_lower_byte(fw)
+            if is_forbidden_host_ascii(ab) {
+                return .Err(.ForbiddenChar)
+            }
+            cps.push(ab.to_u32())
+        } else if is_uts46_nfc_lower_pvalid(c) {
+            let cp: u32 = c + 0u32
+            cps.push(cp)
+        } else {
+            return .Err(.InvalidHost)
+        }
+    }
+    if cps.is_empty() {
+        return .Err(.InvalidHost)
+    }
+    let out = std.bytes.Bytes.with_capacity(label.len() + 16)
+    out.push_str("xn--")
+    let basic_count: u32 = 0
+    for c in cps.view_of() {
+        if c < 0x80u32 {
+            out.push_byte(c.to_u8())
+            basic_count += 1u32
+        }
+    }
+    let handled = basic_count
+    if basic_count > 0u32 {
+        out.push_byte('-')
+    }
+    let n: u32 = 128u32
+    let delta: u32 = 0u32
+    let bias: u32 = 72u32
+    let total = cps.len().to_u32()
+    while handled < total {
+        let min_cp: u32 = 0x110000u32
+        for c in cps.view_of() {
+            if c >= n && c < min_cp {
+                min_cp = c
+            }
+        }
+        let diff = min_cp - n
+        if diff > (std.u32.MAX - delta) / (handled + 1u32) {
+            return .Err(.InvalidHost)
+        }
+        delta += diff * (handled + 1u32)
+        n = min_cp
+        for c in cps.view_of() {
+            if c < n {
+                if delta == std.u32.MAX {
+                    return .Err(.InvalidHost)
+                }
+                delta += 1u32
+            } else if c == n {
+                let q = delta
+                let k: u32 = 36u32
+                while true {
+                    let t: u32 = if k <= bias { 1u32 } else if k >= bias + 26u32 { 26u32 } else { k - bias }
+                    if q < t {
+                        break
+                    }
+                    let base = 36u32 - t
+                    out.push_byte(puny_digit(t + ((q - t) % base)))
+                    q = (q - t) / base
+                    k += 36u32
+                }
+                out.push_byte(puny_digit(q))
+                bias = puny_adapt(delta, handled + 1u32, handled == basic_count)
+                delta = 0u32
+                handled += 1u32
+            }
+        }
+        delta += 1u32
+        n += 1u32
+    }
+    if out.len() > 63 {
+        return .Err(.InvalidHost)
+    }
+    let s = std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => return .Err(.InvalidHost) }
+    .Ok(s)
+}
+
+/// Parses and canonicalizes a WHATWG URL host (IPv6, IPv4 decimal/octal/hex/short, or UTS-46 IDNA domain).
+/// Maps UTS-46 dots (`U+3002`, `U+FF0E`, `U+FF61`) and fullwidth ASCII (`U+FF01..=U+FF5E`),
+/// encodes valid NFC lowercase Unicode labels to Punycode, and fails closed on unmapped/compat/
+/// uppercase/combining/bidi non-ASCII code points.
+pub fn parse_host(raw: str) -> Result<ParsedHost, UrlError> {
+    if raw.is_empty() {
+        return .Err(.MissingHost)
+    }
+    let b: [u8] = raw
+    if b[0] == '[' {
+        return parse_ipv6_host(raw)
+    }
+    let norm = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    let cur_label = std.bytes.Bytes.with_capacity(64)
+    let cur_has_non_ascii = false
+    let label_count: u64 = 0
+
+    for c in raw.chars() {
+        if is_forbidden_unicode_cp(c) {
+            return .Err(.ForbiddenChar)
+        }
+        if is_idna_dot_cp(c) {
+            if label_count > 0 {
+                norm.push_byte('.')
+            }
+            if !cur_label.is_empty() {
+                if cur_has_non_ascii {
+                    let ls = std.text.from_utf8_slice(cur_label.view_of()) catch { std.Malformed { .. } => return .Err(.InvalidHost) }
+                    let enc = punycode_encode_label(ls)?
+                    norm.push_str(enc)
+                } else {
+                    norm.push_bytes(cur_label.view_of())
+                }
+            }
+            cur_label.clear()
+            cur_has_non_ascii = false
+            label_count += 1
+            continue
+        }
+        if c < 0x80u32 {
+            let ab = c.to_u8()
+            if is_forbidden_host_ascii(ab) {
+                return .Err(.ForbiddenChar)
+            }
+            cur_label.push_byte(ascii_lower_byte(ab))
+        } else if map_fullwidth_ascii(c) is .Some(fw) {
+            if is_forbidden_host_ascii(fw) {
+                return .Err(.ForbiddenChar)
+            }
+            cur_label.push_byte(ascii_lower_byte(fw))
+        } else if is_uts46_nfc_lower_pvalid(c) {
+            cur_has_non_ascii = true
+            cur_label.push_byte((0xC0u32 | (c >> 6u32)).to_u8())
+            cur_label.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+        } else {
+            return .Err(.InvalidHost)
+        }
+    }
+    if label_count > 0 {
+        norm.push_byte('.')
+    }
+    if !cur_label.is_empty() {
+        if cur_has_non_ascii {
+            let ls = std.text.from_utf8_slice(cur_label.view_of()) catch { std.Malformed { .. } => return .Err(.InvalidHost) }
+            let enc = punycode_encode_label(ls)?
+            norm.push_str(enc)
+        } else {
+            norm.push_bytes(cur_label.view_of())
+        }
+    }
+
+    let ascii = std.text.from_utf8_slice(norm.view_of()) catch { std.Malformed { .. } => return .Err(.InvalidHost) }
+    if ascii.is_empty() || ascii.len() > 253 {
+        return .Err(.InvalidHost)
+    }
+    if parse_whatwg_ipv4(ascii)? is .Some(v4) {
+        return .Ok(v4)
+    }
+    .Ok(ParsedHost { host: .Domain { name: ascii.clone() }, serialized: ascii })
+}
+
+/// Returns true iff `host` is a loopback address (`localhost`, `*.localhost`, `127.0.0.0/8`, or `[::1]`).
+pub fn is_loopback_host(host: str) -> bool {
+    let .Ok(ph) = parse_host(host) else {
+        return false
+    }
+    match ph.host {
+        .Ipv4 { a, .. } => a == 127u8
+        .Ipv6 { bytes } => {
+            for i in 0..15u64 {
+                if bytes[i] != 0u8 {
+                    return false
+                }
+            }
+            bytes[15] == 1u8
+        }
+        .Domain { name } => {
+            let clean = if name.ends_with(".") { name[0..(name.len() - 1)].clone() } else { name.clone() }
+            clean == "localhost" || clean.ends_with(".localhost")
+        }
+    }
+}

@@ -1,0 +1,139 @@
+/// Core types, constants, and bounded policy limits for `badblock`.
+namespace badblock
+
+/// Maximum WebKit ContentRuleList rules allowed per compiled output list.
+pub const MAX_RULES_PER_LIST: u64 = 150_000
+
+/// Maximum serialized JSON byte size allowed per compiled output list (48 MiB).
+pub const MAX_JSON_BYTES: u64 = 48 * 1024 * 1024
+
+/// Maximum cumulative bytes added by cosmetic domain exemptions (16 MiB quadratic guard).
+pub const MAX_COSMETIC_EXEMPTION_BYTES: u64 = 16 * 1024 * 1024
+
+/// Maximum single source rule line length (bytes).
+pub const MAX_LINE_BYTES: u64 = 8192
+
+/// Built-in fallback rules (third-party trackers + common ad slots).
+/// Matches `webkit/shield/src/rules.rs` `BUILT_IN` verbatim.
+pub const BUILT_IN_RULES: str = "||doubleclick.net^$$third-party\n||googlesyndication.com^$$third-party\n||googleadservices.com^$$third-party\n||google-analytics.com^$$third-party\n||adsrvr.org^$$third-party\n||adnxs.com^$$third-party\n||scorecardresearch.com^$$third-party\n##ins.adsbygoogle\n##iframe[id^=\"google_ads_iframe_\"]\n##[data-ad-client^=\"ca-pub-\"]\n"
+
+/// Resource type bitmask flags (sorted lexicographically in WebKit JSON).
+pub const RES_DOCUMENT: u32 = 1 << 0
+pub const RES_FONT: u32 = 1 << 1
+pub const RES_IMAGE: u32 = 1 << 2
+pub const RES_MEDIA: u32 = 1 << 3
+pub const RES_POPUP: u32 = 1 << 4
+pub const RES_RAW: u32 = 1 << 5
+pub const RES_SCRIPT: u32 = 1 << 6
+pub const RES_STYLESHEET: u32 = 1 << 7
+
+/// All 8 WebKit ContentRuleList resource types supported by ABP network filters.
+pub const RES_ALL_SUPPORTED: u32 =
+    RES_DOCUMENT | RES_FONT | RES_IMAGE | RES_MEDIA | RES_POPUP | RES_RAW | RES_SCRIPT | RES_STYLESHEET
+
+/// Typed compilation errors.
+@derive(Copy, std.Eq)
+pub enum CompileError {
+    EmptyRuleList
+    RuleLimitExceeded
+    JsonByteLimitExceeded
+    CosmeticExpansionExceeded
+}
+
+/// WebKit ContentRuleList action type.
+@derive(Copy, std.Eq)
+pub enum ActionKind {
+    Block
+    IgnorePreviousRules
+    CssDisplayNone
+}
+
+/// WebKit ContentRuleList load-type restriction.
+@derive(Copy, std.Eq)
+pub enum LoadType {
+    Any
+    FirstParty
+    ThirdParty
+}
+
+/// WebKit ContentRuleList load-context restriction.
+@derive(Copy, std.Eq)
+pub enum LoadContext {
+    Any
+    TopFrame
+    ChildFrame
+}
+
+/// Compiler configuration options.
+@derive(Copy, std.Eq)
+pub struct CompileOptions {
+    /// Prepend built-in fallback rules before `input`.
+    pub include_built_in: bool = true
+    /// Maximum rules per output list (clamped to `1..=MAX_RULES_PER_LIST`).
+    pub max_rules: u64 = 150_000
+    /// Maximum serialized JSON bytes per output list (clamped to `1..=MAX_JSON_BYTES`).
+    pub max_json_bytes: u64 = 50_331_648
+    /// When `true`, deterministically truncate lists exceeding caps and report `stats.truncated`.
+    /// When `false` (default, matching `webkit/shield`), fail closed with `CompileError`.
+    pub truncate_on_cap: bool = false
+}
+
+/// Returns default strict-parity compiler options matching `webkit/shield/src/rules.rs`.
+pub fn default_options() -> CompileOptions {
+    CompileOptions {
+        include_built_in: true,
+        max_rules: MAX_RULES_PER_LIST,
+        max_json_bytes: MAX_JSON_BYTES,
+        truncate_on_cap: false,
+    }
+}
+
+/// Summary counters returned alongside compiled rule lists (40 bytes, `Copy`).
+@derive(Copy, std.Eq)
+pub struct CompileStats {
+    pub standard_rules: u64
+    pub strict_rules: u64
+    pub skipped: u64
+    pub badfiltered: u64
+    pub truncated: u64
+}
+
+/// Compiled WebKit ContentRuleList output (`standard` network + `strict` cosmetic).
+pub struct CompiledLists {
+    /// Ordered JSON objects for `standard.json` (network blocks, exceptions, important, page exceptions, nav bypass).
+    pub standard: Vec<str>
+    /// Ordered JSON objects for `strict.json` (generic CSS, generic exceptions, scoped CSS, page exceptions).
+    pub strict: Vec<str>
+    /// Compilation metrics.
+    pub stats: CompileStats
+}
+
+/// Intermediate representation of a single WebKit ContentRuleList rule.
+pub struct ContentRule {
+    pub action: ActionKind
+    pub selector: str
+    pub url_filter: str
+    pub case_sensitive: bool
+    pub load_type: LoadType
+    pub load_context: LoadContext
+    pub resource_mask: u32
+    pub if_domain: Vec<str>
+    pub unless_domain: Vec<str>
+    pub if_top_url: Vec<str>
+}
+
+/// Constructs an empty default `ContentRule` with the given action and URL filter.
+pub fn ContentRule.new(action: ActionKind, move url_filter: str) -> ContentRule {
+    ContentRule {
+        action: action,
+        selector: "",
+        url_filter: move url_filter,
+        case_sensitive: false,
+        load_type: LoadType.Any,
+        load_context: LoadContext.Any,
+        resource_mask: 0,
+        if_domain: [],
+        unless_domain: [],
+        if_top_url: [],
+    }
+}

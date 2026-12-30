@@ -1,0 +1,448 @@
+/// Two-pass ABP to WebKit ContentRuleList compiler matching `webkit/shield/src/rules.rs`.
+namespace badblock
+
+priv enum CosmeticExemption {
+    Everywhere
+    Sites(Vec<str>)
+}
+
+priv struct RuleBuckets {
+    blocks: Vec<str>
+    exceptions: Vec<str>
+    important: Vec<str>
+    generic_css: Vec<str>
+    generic_exceptions: Vec<str>
+    scoped_css: Vec<str>
+    standard_page_exceptions: Vec<str>
+    strict_page_exceptions: Vec<str>
+    skipped: u64
+    badfiltered: u64
+}
+
+priv fn RuleBuckets.new() -> RuleBuckets {
+    RuleBuckets {
+        blocks: [],
+        exceptions: [],
+        important: [],
+        generic_css: [],
+        generic_exceptions: [],
+        scoped_css: [],
+        standard_page_exceptions: [],
+        strict_page_exceptions: [],
+        skipped: 0,
+        badfiltered: 0,
+    }
+}
+
+priv fn sort_dedup_into(move group: Vec<str>, mut out: Vec<str>) {
+    if group.is_empty() {
+        return
+    }
+    group.sort()
+    let prev = ""
+    let has_prev = false
+    for item in group {
+        if !has_prev || item != prev {
+            prev = item.clone()
+            has_prev = true
+            out.push(item.clone())
+        }
+    }
+}
+
+priv fn apply_caps_with_tail(
+    move list: Vec<str>,
+    tail_rule: Option<str>,
+    max_rules: u64,
+    max_bytes: u64,
+    truncate_on_cap: bool,
+    mut truncated_count: u64,
+) -> Result<Vec<str>, CompileError> {
+    let has_tail = tail_rule.is_some()
+    let tail_str = match tail_rule {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+    let total_count = list.len() + (if has_tail { 1 } else { 0 })
+    if total_count == 0 {
+        return .Err(CompileError.EmptyRuleList)
+    }
+    if !truncate_on_cap {
+        if total_count > max_rules {
+            return .Err(CompileError.RuleLimitExceeded)
+        }
+        let total: u64 = 2
+        for i in 0..list.len() {
+            let add = list[i].len() + (if i == 0 { 0 } else { 1 })
+            if total + add > max_bytes {
+                return .Err(CompileError.JsonByteLimitExceeded)
+            }
+            total += add
+        }
+        if has_tail {
+            let add = tail_str.len() + (if list.is_empty() { 0 } else { 1 })
+            if total + add > max_bytes {
+                return .Err(CompileError.JsonByteLimitExceeded)
+            }
+            list.push(move tail_str)
+        }
+        return .Ok(move list)
+    }
+
+    let tail_reserve_rules: u64 = if has_tail { 1 } else { 0 }
+    let tail_reserve_bytes: u64 = if has_tail { tail_str.len() + 1 } else { 0 }
+    if has_tail && (max_rules < 1 || 2 + tail_str.len() > max_bytes) {
+        return .Err(CompileError.JsonByteLimitExceeded)
+    }
+    let body_rule_cap = max_rules - tail_reserve_rules
+    let body_byte_cap = if max_bytes > tail_reserve_bytes { max_bytes - tail_reserve_bytes } else { 2 }
+
+    let kept: Vec<str> = []
+    let total: u64 = 2
+    for i in 0..list.len() {
+        let r = list[i]
+        let add = r.len() + (if kept.is_empty() { 0 } else { 1 })
+        if kept.len() < body_rule_cap && total + add <= body_byte_cap {
+            total += add
+            kept.push(r.clone())
+        } else {
+            truncated_count += 1
+        }
+    }
+    if has_tail {
+        kept.push(move tail_str)
+    }
+    if kept.is_empty() {
+        return .Err(CompileError.EmptyRuleList)
+    }
+    .Ok(move kept)
+}
+
+priv fn emit_network_rule(net: ParsedNetwork, mut buckets: RuleBuckets) -> bool {
+    // Page-level exceptions (`@@...$generichide`, `$document`, `$elemhide`).
+    if net.is_exception && (net.is_generichide || net.is_document || net.is_elemhide) {
+        if net.resource_mask != 0 || net.load_type != LoadType.Any {
+            return false
+        }
+        let rule = ContentRule.new(ActionKind.IgnorePreviousRules, ".*")
+        if net.raw_pattern.is_empty() || net.raw_pattern == "*" {
+            if net.if_domain.is_empty() && net.unless_domain.is_empty() {
+                return false
+            }
+            rule.if_domain = net.if_domain.clone()
+            rule.unless_domain = net.unless_domain.clone()
+        } else {
+            if !net.if_domain.is_empty() || !net.unless_domain.is_empty() {
+                return false
+            }
+            rule.if_top_url = [net.url_filter.clone()]
+        }
+        let encoded = encode_rule(rule)
+        if net.is_generichide && !net.is_document && !net.is_elemhide {
+            buckets.generic_exceptions.push(move encoded)
+        } else if net.is_document {
+            buckets.standard_page_exceptions.push(encoded.clone())
+            buckets.strict_page_exceptions.push(move encoded)
+        } else {
+            buckets.strict_page_exceptions.push(move encoded)
+        }
+        return true
+    }
+
+    let action = if net.is_exception { ActionKind.IgnorePreviousRules } else { ActionKind.Block }
+    let base = ContentRule {
+        action: action,
+        selector: "",
+        url_filter: net.url_filter.clone(),
+        case_sensitive: net.case_sensitive,
+        load_type: net.load_type,
+        load_context: LoadContext.Any,
+        resource_mask: net.resource_mask,
+        if_domain: net.if_domain.clone(),
+        unless_domain: net.unless_domain.clone(),
+        if_top_url: [],
+    }
+
+    // SplitDocument parity: when >1 resource type includes Document and load_type is Any,
+    // emit non-document rule plus a third-party document rule.
+    let has_doc = (net.resource_mask & RES_DOCUMENT) != 0
+    let non_doc_mask = net.resource_mask & (~RES_DOCUMENT)
+    if has_doc && non_doc_mask != 0 && net.load_type == LoadType.Any {
+        let r1 = ContentRule {
+            action: base.action,
+            selector: "",
+            url_filter: base.url_filter.clone(),
+            case_sensitive: base.case_sensitive,
+            load_type: LoadType.Any,
+            load_context: LoadContext.Any,
+            resource_mask: non_doc_mask,
+            if_domain: base.if_domain.clone(),
+            unless_domain: base.unless_domain.clone(),
+            if_top_url: [],
+        }
+        let r2 = ContentRule {
+            action: base.action,
+            selector: "",
+            url_filter: base.url_filter.clone(),
+            case_sensitive: base.case_sensitive,
+            load_type: LoadType.ThirdParty,
+            load_context: LoadContext.Any,
+            resource_mask: RES_DOCUMENT,
+            if_domain: base.if_domain.clone(),
+            unless_domain: base.unless_domain.clone(),
+            if_top_url: [],
+        }
+        push_network_encoded(encode_rule(r1), net.is_exception, net.is_important, mut buckets)
+        push_network_encoded(encode_rule(r2), net.is_exception, net.is_important, mut buckets)
+        return true
+    }
+
+    push_network_encoded(encode_rule(base), net.is_exception, net.is_important, mut buckets)
+    true
+}
+
+priv fn push_network_encoded(
+    move encoded: str,
+    is_exception: bool,
+    is_important: bool,
+    mut buckets: RuleBuckets,
+) {
+    if is_exception {
+        buckets.exceptions.push(move encoded)
+    } else if is_important {
+        buckets.important.push(move encoded)
+    } else {
+        buckets.blocks.push(move encoded)
+    }
+}
+
+priv fn emit_cosmetic_rule(
+    cos: ParsedCosmetic,
+    exempt: Map<str, CosmeticExemption>,
+    mut extra_budget: u64,
+    mut buckets: RuleBuckets,
+) -> Result<bool, CompileError> {
+    let unless_dom = cos.unless_domain.clone()
+    if exempt.get_view(cos.selector) is .Some(ex) {
+        match ex {
+            CosmeticExemption.Everywhere => return .Ok(false)
+            CosmeticExemption.Sites(sites) => {
+                if !cos.if_domain.is_empty() {
+                    return .Ok(false)
+                }
+                for site in sites {
+                    let cost = site.len() + 3
+                    if cost > extra_budget {
+                        return .Err(CompileError.CosmeticExpansionExceeded)
+                    }
+                    extra_budget -= cost
+                    unless_dom.push(site.clone())
+                }
+                unless_dom.sort()
+                let deduped: Vec<str> = []
+                for d in unless_dom {
+                    if deduped.is_empty() || deduped[deduped.len() - 1] != d {
+                        deduped.push(d.clone())
+                    }
+                }
+                unless_dom = move deduped
+            }
+        }
+    }
+    let rule = ContentRule {
+        action: ActionKind.CssDisplayNone,
+        selector: cos.selector.clone(),
+        url_filter: ".*",
+        case_sensitive: false,
+        load_type: LoadType.Any,
+        load_context: LoadContext.Any,
+        resource_mask: 0,
+        if_domain: cos.if_domain.clone(),
+        unless_domain: move unless_dom,
+        if_top_url: [],
+    }
+    let encoded = encode_rule(rule)
+    if cos.if_domain.is_empty() {
+        buckets.generic_css.push(move encoded)
+    } else {
+        buckets.scoped_css.push(move encoded)
+    }
+    .Ok(true)
+}
+
+priv fn collect_lines(input: str, include_built_in: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    if include_built_in {
+        for raw in BUILT_IN_RULES.lines() {
+            let s = raw.trim()
+            if !is_comment_or_blank(s) {
+                lines.push(s.clone())
+            }
+        }
+    }
+    for raw in input.lines() {
+        let s = raw.trim()
+        if !is_comment_or_blank(s) {
+            lines.push(s.clone())
+        }
+    }
+    lines
+}
+
+/// Compiles ABP/EasyList text into ordered WebKit `standard` and `strict` rule lists
+/// using default options matching `webkit/shield/src/rules.rs` (`BUILT_IN` included, strict caps).
+pub fn compile(input: str) -> Result<CompiledLists, CompileError> {
+    compile_with_options(input, default_options())
+}
+
+/// Compiles ABP/EasyList text into ordered WebKit `standard` and `strict` rule lists
+/// with configurable built-in inclusion and cap behavior.
+pub fn compile_with_options(input: str, opts: CompileOptions) -> Result<CompiledLists, CompileError> {
+    let max_rules = if opts.max_rules == 0 || opts.max_rules > MAX_RULES_PER_LIST {
+        MAX_RULES_PER_LIST
+    } else {
+        opts.max_rules
+    }
+    let max_bytes = if opts.max_json_bytes == 0 || opts.max_json_bytes > MAX_JSON_BYTES {
+        MAX_JSON_BYTES
+    } else {
+        opts.max_json_bytes
+    }
+
+    let lines = collect_lines(input, opts.include_built_in)
+    let disabled: Set<str> = Set.new()
+    let exempt: Map<str, CosmeticExemption> = Map.new()
+
+    // Pass 1: harvest `$badfilter` keys and `#@#` cosmetic exemptions.
+    for line in lines {
+        if line.contains("badfilter") {
+            if parse_network_rule(line) is .Some(net) {
+                if net.is_badfilter {
+                    let _ = disabled.insert(move net.canonical_key)
+                }
+            }
+        }
+        if line.contains("#@#") {
+            if parse_cosmetic_rule(line) is .Some(cos) {
+                if cos.is_exception {
+                    let key = cos.selector.clone()
+                    if cos.invalid_domains || cos.unless_domain.is_empty() {
+                        exempt.insert(move key, CosmeticExemption.Everywhere)
+                    } else if exempt.remove(key) is .Some(prev) {
+                        match prev {
+                            CosmeticExemption.Everywhere => {
+                                exempt.insert(move key, CosmeticExemption.Everywhere)
+                            }
+                            CosmeticExemption.Sites(items) => {
+                                let merged = items.clone()
+                                for d in cos.unless_domain {
+                                    merged.push(d.clone())
+                                }
+                                exempt.insert(move key, CosmeticExemption.Sites(move merged))
+                            }
+                        }
+                    } else {
+                        exempt.insert(move key, CosmeticExemption.Sites(move cos.unless_domain))
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: compile surviving rules into ordered buckets.
+    let buckets = RuleBuckets.new()
+    let extra_budget = MAX_COSMETIC_EXEMPTION_BYTES
+
+    for line in lines {
+        let accepted = false
+        if line.contains("#@#") {
+            accepted = false
+        } else if !is_unsupported_cosmetic_line(line) && find_cosmetic_marker(line).is_some() {
+            if parse_cosmetic_rule(line) is .Some(cos) {
+                if !cos.is_exception {
+                    let r = emit_cosmetic_rule(cos, exempt, mut extra_budget, mut buckets)
+                    match r {
+                        .Ok(ok) => { accepted = ok }
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+        } else if parse_network_rule(line) is .Some(net) {
+            if net.is_badfilter || disabled.contains(net.canonical_key) {
+                buckets.badfiltered += 1
+                accepted = false
+            } else {
+                accepted = emit_network_rule(net, mut buckets)
+            }
+        }
+        if !accepted {
+            buckets.skipped += 1
+        }
+    }
+
+    // Exact `finish()` ordering matching `webkit/shield/src/rules.rs:189-208`:
+    // Network: blocks -> exceptions -> important -> page_exceptions -> top-frame doc nav bypass
+    let nav_rule = ContentRule {
+        action: ActionKind.IgnorePreviousRules,
+        selector: "",
+        url_filter: ".*",
+        case_sensitive: false,
+        load_type: LoadType.Any,
+        load_context: LoadContext.TopFrame,
+        resource_mask: RES_DOCUMENT,
+        if_domain: [],
+        unless_domain: [],
+        if_top_url: [],
+    }
+    let nav_encoded = encode_rule(nav_rule)
+
+    let std_raw: Vec<str> = []
+    sort_dedup_into(move buckets.blocks, mut std_raw)
+    sort_dedup_into(move buckets.exceptions, mut std_raw)
+    sort_dedup_into(move buckets.important, mut std_raw)
+    sort_dedup_into(move buckets.standard_page_exceptions, mut std_raw)
+
+    // Cosmetic: generic_css -> generic_exceptions -> scoped_css -> page_exceptions
+    let strict_raw: Vec<str> = []
+    sort_dedup_into(move buckets.generic_css, mut strict_raw)
+    sort_dedup_into(move buckets.generic_exceptions, mut strict_raw)
+    sort_dedup_into(move buckets.scoped_css, mut strict_raw)
+    sort_dedup_into(move buckets.strict_page_exceptions, mut strict_raw)
+
+    let truncated: u64 = 0
+    let standard = match apply_caps_with_tail(
+        move std_raw,
+        .Some(move nav_encoded),
+        max_rules,
+        max_bytes,
+        opts.truncate_on_cap,
+        mut truncated,
+    ) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let strict = match apply_caps_with_tail(
+        move strict_raw,
+        .None,
+        max_rules,
+        max_bytes,
+        opts.truncate_on_cap,
+        mut truncated,
+    ) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+
+    let stats = CompileStats {
+        standard_rules: standard.len(),
+        strict_rules: strict.len(),
+        skipped: buckets.skipped,
+        badfiltered: buckets.badfiltered,
+        truncated: truncated,
+    }
+    .Ok(CompiledLists {
+        standard: move standard,
+        strict: move strict,
+        stats: stats,
+    })
+}

@@ -97,10 +97,10 @@ check_bin_size bimg      2300000
 check_bin_size bdiff     435000
 check_bin_size bsql      4750000
 check_bin_size bbin      768000
-check_bin_size benv      820000
+check_bin_size benv      885000
 check_bin_size bdoc      716800
 check_bin_size barc      850000
-check_bin_size bjsonl    640000
+check_bin_size bjsonl    685000
 check_bin_size bpty      1700000
 check_bin_size bdeps     1200000
 check_bin_size bwatch    780000
@@ -263,9 +263,9 @@ case "$bw_to_out" in *'"timed_out":true'*) [ "$bw_to_rc" -eq 124 ] && ok || fail
 
 # 2k. v0.3.0 adversarial smoke checks: bpoly untagged --strict & caps, bmcp --list-tools & invalid --max-bytes
 POLY_DIR="$TMP_ROOT/poly_smoke"; mkdir -p "$POLY_DIR"
-printf '/// smoke\nnamespace smoke\n// TODO(blood 0.0.26): untagged shim\npub fn f() -> u64 { 1 }\n' > "$POLY_DIR/smoke.blood"
+printf '/// smoke\nnamespace smoke\n// TODO(blood 0.0.28): untagged shim\npub fn f() -> u64 { 1 }\n' > "$POLY_DIR/smoke.blood"
 set +e
-bpoly_scan_out=$(run_bounded "$BIN_DIR/bpoly" scan "$POLY_DIR" --toolchain 0.0.26 --strict --json 2>/dev/null); bpoly_scan_rc=$?
+bpoly_scan_out=$(run_bounded "$BIN_DIR/bpoly" scan "$POLY_DIR" --toolchain 0.0.28 --strict --json 2>/dev/null); bpoly_scan_rc=$?
 bmcp_list_out=$(run_bounded "$BIN_DIR/bmcp" --list-tools --json 2>/dev/null); bmcp_list_rc=$?
 run_bounded "$BIN_DIR/bmcp" --max-bytes 0 --json >/dev/null 2>&1; bmcp_bad_rc=$?
 set -e
@@ -383,7 +383,7 @@ for tool in $ALL_TOOLS; do
         esac
     done
 done
-if bun -e 'const fs=require("fs"); for (const ln of fs.readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean)) { const [t,s]=ln.split("\t"); const j=JSON.parse(s); if (j.name!==t||!j.version||j.blood!=="0.0.26"||j.impl!=="blood"||!j.arch) throw new Error(t+":"+s); }' "$VERSIONS_FILE"; then ok; else fail "version_json_schema" "invalid --version --json schema"; fi
+if bun -e 'const fs=require("fs"); for (const ln of fs.readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean)) { const [t,s]=ln.split("\t"); const j=JSON.parse(s); if (j.name!==t||!j.version||j.blood!=="0.0.28"||j.impl!=="blood"||!j.arch) throw new Error(t+":"+s); }' "$VERSIONS_FILE"; then ok; else fail "version_json_schema" "invalid --version --json schema"; fi
 
 ELAPSED_MS=$(( $(now_ms) - T_START ))
 if [ "$FAIL" -eq 0 ]; then

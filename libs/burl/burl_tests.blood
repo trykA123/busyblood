@@ -1,0 +1,206 @@
+/// Unit and fuzz tests for `libs/burl` (`caps: []`).
+namespace burl
+
+test "parse_url normalizes schemes, default ports, IPv4 octal/hex/short, IPv6, IDNA, and dot segments" {
+    let u1 = parse_url("HTTPS://EXAMPLE.COM:443/a/b/../c/./d?k=1#top")
+    assert u1 is .Ok(_)
+    if u1 is .Ok(u) {
+        assert u.scheme == "https"
+        assert u.host_str == "example.com"
+        assert u.port == .None
+        assert u.effective_port() == .Some(443u16)
+        assert u.path == "/a/c/d"
+        assert u.query == .Some("k=1")
+        assert u.fragment == .Some("top")
+        assert u.to_str() == "https://example.com/a/c/d?k=1#top"
+        assert u.origin() == .Some(Origin { scheme: "https", host: "example.com", port: 443u16 })
+        if u.origin() is .Some(o) {
+            assert o.serialize() == "https://example.com"
+        }
+    }
+
+    // IDNA UTS-46 + Punycode parity with RFC 3492 / WHATWG URL
+    let idna = parse_url("https://bücher.de/")
+    assert idna is .Ok(_)
+    if idna is .Ok(u) {
+        assert u.host_str == "xn--bcher-kva.de"
+        assert u.to_str() == "https://xn--bcher-kva.de/"
+    }
+    let cafe = parse_url("https://café.example/")
+    assert cafe is .Ok(_)
+    if cafe is .Ok(u) {
+        assert u.host_str == "xn--caf-dma.example"
+    }
+    let muenchen = parse_url("https://münchen.de/")
+    assert muenchen is .Ok(_)
+    if muenchen is .Ok(u) {
+        assert u.host_str == "xn--mnchen-3ya.de"
+    }
+    // UTS-46 fullwidth ASCII folding & ideographic dot normalization
+    let fw = parse_url("https://\u{FF47}\u{FF4F}\u{FF4F}\u{FF47}\u{FF4C}\u{FF45}.com/")
+    assert fw is .Ok(_)
+    if fw is .Ok(u) {
+        assert u.host_str == "google.com"
+    }
+    let fw_dot = parse_url("https://example\u{3002}com/")
+    assert fw_dot is .Ok(_)
+    if fw_dot is .Ok(u) {
+        assert u.host_str == "example.com"
+    }
+    // Fullwidth IPv4 normalizes to IPv4 so SSRF guards catch obfuscated loopback
+    let fw_ip = parse_url("http://\u{FF11}\u{FF12}\u{FF17}\u{FF0E}\u{FF10}\u{FF0E}\u{FF10}\u{FF0E}\u{FF11}/")
+    assert fw_ip is .Ok(_)
+    if fw_ip is .Ok(u) {
+        assert u.host_str == "127.0.0.1"
+        assert u.host == .Ipv4 { a: 127u8, b: 0u8, c: 0u8, d: 1u8 }
+    }
+    // Fail closed on unmapped non-ASCII uppercase, NFD combining marks, compatibility chars, fullwidth slash, and bidi
+    assert parse_url("https://CAF\u{00C9}.example/") is .Err(.InvalidHost)
+    assert parse_url("https://cafe\u{0301}.example/") is .Err(.InvalidHost)
+    assert parse_url("https://\u{FB01}le.example/") is .Err(.InvalidHost)
+    assert parse_url("https://\u{FF47}\u{FF0F}evil.com/") is .Err(.ForbiddenChar)
+    assert parse_url("https://ex\u{202E}ample.com/") is .Err(.ForbiddenChar)
+
+    // WHATWG IPv4 normalization: hex, decimal integer, octal, shortened, trailing dot
+    for raw in [
+        "http://0x7f000001/",
+        "http://2130706433/",
+        "http://0177.0.0.1/",
+        "http://127.1/",
+        "http://127.0.1/",
+        "http://127.0.0.1./",
+    ] {
+        let r = parse_url(raw)
+        assert r is .Ok(_)
+        if r is .Ok(u) {
+            assert u.host_str == "127.0.0.1"
+            assert u.host == .Ipv4 { a: 127u8, b: 0u8, c: 0u8, d: 1u8 }
+            assert is_loopback_host(u.host_str)
+        }
+    }
+
+    // Invalid numeric IPv4 must fail closed (never fall through as a domain!)
+    assert parse_url("http://127.0.0.256/") is .Err(.InvalidHost)
+    assert parse_url("http://0x100000000/") is .Err(.InvalidHost)
+    assert parse_url("http://1.2.3.4.5/") is .Err(.InvalidHost)
+
+    // IPv6 canonicalization + IPv4-mapped IPv6
+    let v6 = parse_url("http://[0:0:0:0:0:0:0:1]:8001/dev")
+    assert v6 is .Ok(_)
+    if v6 is .Ok(u) {
+        assert u.host_str == "[::1]"
+        assert u.port == .Some(8001u16)
+        assert is_loopback_host(u.host_str)
+        assert u.to_str() == "http://[::1]:8001/dev"
+    }
+    let v6m = parse_url("https://[::ffff:127.0.0.1]/")
+    assert v6m is .Ok(_)
+    if v6m is .Ok(u) {
+        assert u.host_str == "[::ffff:7f00:1]"
+    }
+
+    // Percent-encoded dot segment traversal collapses cleanly
+    assert normalize_dot_segments("/a/b/%2e%2e/c/%2e/d") == "/a/c/d"
+    assert normalize_dot_segments("/../../etc/passwd") == "/etc/passwd"
+}
+
+test "resolve_relative handles absolute, scheme-relative, root-relative, relative, query, and fragment refs" {
+    let .Ok(base) = parse_url("https://example.com/dir/page.html?old=1#sec") else {
+        assert false
+        return ()
+    }
+    let r1 = resolve_relative(base, "../assets/icon.png?v=2")
+    assert r1 is .Ok(_)
+    if r1 is .Ok(u) { assert u.to_str() == "https://example.com/assets/icon.png?v=2" }
+
+    let r2 = resolve_relative(base, "//cdn.example.org/fav.ico")
+    assert r2 is .Ok(_)
+    if r2 is .Ok(u) { assert u.to_str() == "https://cdn.example.org/fav.ico" }
+
+    let r3 = resolve_relative(base, "/root.png")
+    assert r3 is .Ok(_)
+    if r3 is .Ok(u) { assert u.to_str() == "https://example.com/root.png" }
+
+    let r4 = resolve_relative(base, "?new=2")
+    assert r4 is .Ok(_)
+    if r4 is .Ok(u) { assert u.to_str() == "https://example.com/dir/page.html?new=2" }
+
+    let r5 = resolve_relative(base, "#top")
+    assert r5 is .Ok(_)
+    if r5 is .Ok(u) { assert u.to_str() == "https://example.com/dir/page.html?old=1#top" }
+
+    // Reject bidi and backslash smuggling in relative refs
+    assert resolve_relative(base, "\\\\evil.com") is .Err(.ForbiddenChar)
+    assert resolve_relative(base, "/\u{202E}evil") is .Err(.ForbiddenChar)
+}
+
+test "classify_omnibox and percent codecs match omnibox URL contract" {
+    assert classify_omnibox(" youtube.com ") == .Url { canonical: "https://youtube.com/" }
+    assert classify_omnibox("localhost:7123") == .Url { canonical: "http://localhost:7123/" }
+    assert classify_omnibox("[::1]:8001") == .Url { canonical: "http://[::1]:8001/" }
+    assert classify_omnibox("https://localhost:8443/") == .Url { canonical: "https://localhost:8443/" }
+    assert classify_omnibox("https://bücher.de/") == .Url { canonical: "https://xn--bcher-kva.de/" }
+
+    assert classify_omnibox("2048") == .Search { query: "2048" }
+    assert classify_omnibox("my website") == .Search { query: "my website" }
+    assert build_search_url("https://www.google.com/search", "a & b") == .Some("https://www.google.com/search?q=a+%26+b")
+
+    // Rejected inputs must never become search queries
+    for bad in [
+        "https://user:pass@example.org",
+        "file:///tmp/x",
+        "javascript:alert(1)",
+        "data:text/html,test",
+        "http://",
+        "mailto:addr@example.org",
+        "https://ex\u{202E}ample.com",
+        "x:y@example.com",
+        "/tmp/file",
+    ] {
+        assert classify_omnibox(bad) == .Rejected
+    }
+
+    assert percent_encode("a b/c~1") == "a%20b%2Fc~1"
+    let dec = percent_decode("a%20b%2Fc")
+    assert dec is .Ok(_)
+    if dec is .Ok(v) {
+        assert std.text.from_utf8_slice(v.view_of())? == "a b/c"
+    }
+    assert percent_decode("bad%2") is .Err(.ForbiddenChar)
+}
+
+test "fuzz parse_url and classify_omnibox never trap and always preserve invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphabet: [u8] = "https:/0123456789abcdefxABCDEFX.[]@?#%\\ \t\n\r-_"
+    let len = t.pick(96)
+    let buf = std.bytes.Bytes.with_capacity(len + 12)
+    let prefix_kind = t.pick(6)
+    if prefix_kind == 0 {
+        buf.push_str("https://")
+    } else if prefix_kind == 1 {
+        buf.push_str("http://")
+    } else if prefix_kind == 2 {
+        buf.push_str("http://[")
+    }
+    for _ in 0..len {
+        let idx = t.pick(alphabet.len())
+        buf.push_byte(alphabet[idx])
+    }
+    let raw = std.text.from_utf8_lossy(buf.view_of())
+    assert raw.len() <= len + 12
+    if parse_url(raw) is .Ok(u) {
+        let ser = u.to_str()
+        assert !ser.is_empty()
+        assert u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss"
+        let reparsed = parse_url(ser)
+        assert reparsed is .Ok(_)
+    }
+    match classify_omnibox(raw) {
+        .Url { canonical } => {
+            assert canonical.starts_with("http://") || canonical.starts_with("https://")
+            assert parse_web_url(canonical).is_some()
+        }
+        .Search { query } => assert !query.is_empty()
+        .Rejected => ()
+    }
+}

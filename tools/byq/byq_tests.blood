@@ -937,3 +937,80 @@ test "byq m2: version flags, services default cap, check parse_error fields, and
         assert std.json.Cursor.new(std.sys.Stdio.Capture.stdout_text()?).field("code")?.as_str()? == "io_limit"
     }
 }
+
+test "byq preserves JSON numbers for YAML plain integers overflowing i64/u64 without invalid Infinity" {
+    let zeros = std.bytes.Bytes.with_capacity(401)
+    zeros.push_byte('1')
+    for _ in 0u64..400u64 {
+        zeros.push_byte('0')
+    }
+    let huge_int = zeros.to_str()?
+    let yml = "pos_over: 18446744073709551616\nneg_over: -9223372036854775809\nplus_over: +18446744073709551616\nhex_over: 0x10000000000000000\nquoted: \"18446744073709551616\"\ntagged_str: !!str 18446744073709551616\nhuge: ${huge_int}\n"
+    let b: [u8] = yml
+    let json = doc_first_to_json(b, false)?
+    assert !json.contains("Infinity")
+    assert !json.contains("inf")
+    let val = std.json.Value.parse(json)?
+
+    let pos_v = json_field(val, "pos_over")?
+    assert pos_v.as_str().is_none()
+    assert pos_v.as_f64() is .Some(pf) && pf > 1.8e19 && pf < 1.9e19
+
+    let neg_v = json_field(val, "neg_over")?
+    assert neg_v.as_str().is_none()
+    assert neg_v.as_f64() is .Some(nf) && nf < -9.2e18 && nf > -9.3e18
+
+    let plus_v = json_field(val, "plus_over")?
+    assert plus_v.as_str().is_none()
+    assert plus_v.as_f64() is .Some(plf) && plf > 1.8e19
+
+    let hex_v = json_field(val, "hex_over")?
+    assert hex_v.as_str().is_none()
+    assert hex_v.as_f64() is .Some(hf) && hf > 1.8e19
+
+    assert json_field(val, "quoted")?.as_str() == .Some("18446744073709551616")
+    assert json_field(val, "tagged_str")?.as_str() == .Some("18446744073709551616")
+    assert json_field(val, "huge")?.is_null()
+
+    // --raw mode: overflow plain integers are numeric (not raw strings); quoted stays exact string
+    let raw_opts = GetOptions { pretty: false, raw: true }
+    let raw_pos = doc_get(b, ".pos_over", raw_opts)?
+    assert !raw_pos.starts_with("\"")
+    assert std.json.Value.parse(raw_pos)?.as_f64().is_some()
+    let raw_neg = doc_get(b, ".neg_over", raw_opts)?
+    assert !raw_neg.starts_with("\"")
+    assert std.json.Value.parse(raw_neg)?.as_f64().is_some()
+    assert doc_get(b, ".quoted", raw_opts)? == "18446744073709551616"
+    assert doc_get(b, ".huge", raw_opts)? == "null"
+}
+
+test "byq rounds overflowing hex and octal integers with exact IEEE-754 ties-to-even (no double-rounding)" {
+    // 0x349a8867e00bed39dca9 == 0o64465041477000575516356251
+    // Exact IEEE-754 binary64 value is 2.4841368476762642e+23,
+    // whereas naive digit-by-digit f64 multiply-add double-rounds to 2.484136847676264e+23.
+    let hex_huge = std.bytes.Bytes.with_capacity(260)
+    hex_huge.push_str("0x1")
+    for _ in 0u64..256u64 {
+        hex_huge.push_byte('0')
+    }
+    let oct_huge = std.bytes.Bytes.with_capacity(350)
+    oct_huge.push_str("0o2")
+    for _ in 0u64..341u64 {
+        oct_huge.push_byte('0')
+    }
+    let hh = hex_huge.to_str()?
+    let oh = oct_huge.to_str()?
+    let yml = "hex_exact: 0x349a8867e00bed39dca9\noct_exact: 0o64465041477000575516356251\nhex_huge: ${hh}\noct_huge: ${oh}\n"
+    let b: [u8] = yml
+    let json = doc_first_to_json(b, false)?
+    assert !json.contains("Infinity")
+    let val = std.json.Value.parse(json)?
+
+    let expected: f64 = 2.4841368476762642e+23
+    let hx = json_field(val, "hex_exact")?.as_f64() ?? 0.0
+    let ox = json_field(val, "oct_exact")?.as_f64() ?? 0.0
+    assert hx.to_bits() == expected.to_bits()
+    assert ox.to_bits() == expected.to_bits()
+    assert json_field(val, "hex_huge")?.is_null()
+    assert json_field(val, "oct_huge")?.is_null()
+}

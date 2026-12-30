@@ -1,0 +1,55 @@
+/// Unit tests for `libs/bhtml` (`caps: []`).
+namespace bhtml
+
+test "decode_html_entities handles named, decimal, hex, invalid codepoints, and bounds" {
+    assert decode_html_entities("A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos; &#39;F&#39;") == "A & B <C> \"D\" 'E' 'F'"
+    assert decode_html_entities("&#65;&#x42;&#X43;") == "ABC"
+    assert decode_html_entities("caf&#233; &#x1F600;") == "café 😀"
+    assert decode_html_entities("a&nbsp;b") == "a\u{00A0}b"
+
+    // NUL, UTF-16 surrogates, out-of-range > U+10FFFF, and unknown entities remain untouched.
+    assert decode_html_entities("&#0; &#x0; &#55296; &#xDFFF; &#x110000; &unknown;") == "&#0; &#x0; &#55296; &#xDFFF; &#x110000; &unknown;"
+
+    // Bounded output cap stops cleanly without exceeding max_out_bytes.
+    let capped = decode_html_entities_bounded("hello &amp; world", 7)
+    assert capped == "hello &"
+
+    // Fixed-buffer variant returns .Some(n) when sufficient and .None when too small.
+    let buf: [u8; 32] = [0u8; 32]
+    assert decode_html_entities_into("a&amp;b&#65;", mut buf) == .Some(4u64)
+    assert std.text.from_utf8_slice(buf[0..4])? == "a&bA"
+    let tiny: [u8; 2] = [0u8; 2]
+    assert decode_html_entities_into("a&amp;b", mut tiny) == .None
+}
+
+test "scan_next_tag and find_tag_attr handle comments, script/style skipping, quotes, and scan bounds" {
+    let html: [u8] = "<!DOCTYPE html><head><!-- <link rel=\"icon\" href=\"/c.png\"> --><script>var s = '<link rel=\"icon\" href=\"/s.png\">';</script><style>/* <a href=\"/st\"> */</style><LINK REL='shortcut icon' HREF=/fav.ico?a=1&amp;b=2 /><A href=\"https://example.com\">Hi</A></head>"
+
+    let t1 = scan_next_tag(html, 0, html.len())
+    assert t1 is .Some(_)
+    let .Some(head_tag) = t1 else { return () }
+    assert !head_tag.is_closing && tag_name_eq_ci(html, head_tag, "head")
+
+    // Next tag must skip comment, script, and style and land directly on <LINK>.
+    let t2 = scan_next_tag(html, head_tag.next_pos, html.len())
+    assert t2 is .Some(_)
+    let .Some(link_tag) = t2 else { return () }
+    assert !link_tag.is_closing && tag_name_eq_ci(html, link_tag, "link")
+
+    let .Some(rel_sp) = find_tag_attr(html, link_tag, "rel") else { assert false; return () }
+    assert std.text.from_utf8_slice(html[rel_sp.start..rel_sp.end])? == "shortcut icon"
+
+    let .Some(href_sp) = find_tag_attr(html, link_tag, "href") else { assert false; return () }
+    assert std.text.from_utf8_slice(html[href_sp.start..href_sp.end])? == "/fav.ico?a=1&amp;b=2"
+
+    let .Some(a_tag) = scan_next_tag(html, link_tag.next_pos, html.len()) else { assert false; return () }
+    assert tag_name_eq_ci(html, a_tag, "a")
+    let .Some(a_href) = find_tag_attr(html, a_tag, "HREF") else { assert false; return () }
+    assert std.text.from_utf8_slice(html[a_href.start..a_href.end])? == "https://example.com"
+
+    // Strict scan bound prevents scanning past limit.
+    assert scan_next_tag(html, 0, 15) == .None
+
+    // strip_inline_tags cleans inline markup cleanly.
+    assert strip_inline_tags("<b>Blood</b> <i>Docs</i>", 64) == "Blood Docs"
+}

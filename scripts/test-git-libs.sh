@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# End-to-end regression test proving all 13 busyblood libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bnet, btest)
+# End-to-end regression test proving all 16 busyblood libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, btest)
 # lock, type-check, lint (0 findings), and pass tests when imported as external `.Git` dependencies.
 #
 # Usage:
@@ -63,7 +63,7 @@ CONSUMER="$TMP_WORK/consumer"
 mkdir -p "$CONSUMER"
 
 cat > "$CONSUMER/package.blood" <<EOF
-/// Standalone external .Git consumer regression package for all 13 busyblood libraries.
+/// Standalone external .Git consumer regression package for all 16 busyblood libraries.
 Package {
     name: "consumer"
     src: "."
@@ -82,7 +82,10 @@ Package {
         Dep { name: "bwalk", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bwalk" }, caps: [.Fs] }
         Dep { name: "basync", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/basync" }, caps: [.Fs, .Scheduler] }
         Dep { name: "bmotion", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bmotion" }, caps: [] }
+        Dep { name: "bhtml", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bhtml" }, caps: [] }
+        Dep { name: "burl", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/burl" }, caps: [] }
         Dep { name: "bnet", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bnet" }, caps: [] }
+        Dep { name: "badblock", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/badblock" }, caps: [] }
     ]
     test_deps: [
         Dep { name: "btest", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/btest" }, caps: [] }
@@ -91,10 +94,10 @@ Package {
 EOF
 
 cat > "$CONSUMER/main.blood" <<'EOF'
-/// External consumer exercising bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, and bnet via .Git dependencies.
+/// External consumer exercising all 15 runtime busyblood libraries via .Git dependencies.
 namespace consumer
 
-/// Verifies version formatting, JSON strict/canonical encoding, bcrypto, bstats, bsched, bseed, blex, bwalk, basync, bmotion, bnet, and stdout writing.
+/// Verifies version formatting, JSON strict/canonical encoding, bcrypto, bstats, bsched, bseed, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, and stdout writing.
 pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live } {
         let arch = bcore.cpu_arch_name(std.os.host_arch_raw())
@@ -121,16 +124,20 @@ pub fn main() -> u8 {
             k: bmotion.PRESET_POURED.k, c: bmotion.PRESET_POURED.c,
             dt: 0.016, max_overshoot_permille: bmotion.LIQUID_DEFAULT_OVERSHOOT_PERMILLE,
         }).settled
+        let html_ok = bhtml.decode_html_entities("A&amp;B") == "A&B"
+        let url_ok = burl.classify_omnibox("youtube.com") == burl.OmniboxKind.Url { canonical: "https://youtube.com/" }
         let net_ok = bnet.is_public_hostname("example.com") &&
             bnet.is_public_ipv4(1, 1, 1, 1) &&
             !bnet.is_public_ipv4(127, 0, 0, 1)
+        let ab_ok = badblock.match_domain("ads.tracker.example", "tracker.example") &&
+            badblock.compile("||tracker.example^\n") is .Ok(_)
         let key_ok = try {
             let _ = bseed.random_sip_key()?
             true
         } catch {
             std.os.Errno { .. } => false,
         }
-        if !key_ok || err_line.is_empty() || !strict_ok || !crypto_ok || !stats_ok || !(bkt is .Heavy) || nbnc != 1 || !lang_ok || !async_ok || !spring_ok || !net_ok {
+        if !key_ok || err_line.is_empty() || !strict_ok || !crypto_ok || !stats_ok || !(bkt is .Heavy) || nbnc != 1 || !lang_ok || !async_ok || !spring_ok || !html_ok || !url_ok || !net_ok || !ab_ok {
             return 1u8
         }
         bio.write_stdout("consumer", ver)
@@ -139,10 +146,10 @@ pub fn main() -> u8 {
 EOF
 
 cat > "$CONSUMER/consumer_tests.blood" <<'EOF'
-/// Integration tests exercising all 13 .Git-imported libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bnet, btest).
+/// Integration tests exercising all 16 .Git-imported libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, btest).
 namespace consumer
 
-test "external .Git imports work across all 13 busyblood libraries" {
+test "external .Git imports work across all 16 busyblood libraries" {
     assert bcore.cpu_arch_name(.Some(.X86_64)) == "x86_64"
     assert bcore.cpu_arch_name(.Some(.Aarch64)) == "aarch64"
     assert bcore.cpu_arch_name(.None) == "unknown"
@@ -165,19 +172,21 @@ test "external .Git imports work across all 13 busyblood libraries" {
     let hb = bstats.holm_bonferroni_stepdown([0.04, 0.01, 0.02, 0.03], 0.05)?
     assert !hb[0] && hb[1] && !hb[2] && !hb[3]
 
-    // bjson strict RFC 8259 parser + canonical emitter + SHA-256 interop
+    // bjson strict RFC 8259 parser + dup-key helpers + canonical emitter + SHA-256 interop
     let parsed = bjson.parse_strict("{\"z\":1e15,\"a\":1000000000000000.25,\"u\":\"\u{00e9}\u{1f600}\"}", bjson.ParseLimits.default())?
     let canon = bjson.emit_canonical(parsed)?
     assert canon == "{\"a\":1000000000000000.2,\"u\":\"\\u00e9\\ud83d\\ude00\",\"z\":1000000000000000.0}"
     assert bcrypto.is_valid_sha256_hex(bcrypto.sha256_text(canon))
     assert (try bjson.parse_strict("{\"k\":1,\"k\":2}", bjson.ParseLimits.default())) ==
         .Err(bjson.StrictJsonError.DuplicateKey { key: "k" })
+    assert bjson.has_duplicate_keys("{\"a\":1,\"a\":2}")
 
     let psi = bsched.parse_psi_memory("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")?
     let mem = bsched.parse_meminfo("MemTotal: 32000000 kB\nMemAvailable: 16000000 kB\nSwapTotal: 16000000 kB\nSwapFree: 12000000 kB\n")?
     assert bsched.recommend_jobs(14u32, .Heavy, psi, mem) == 7u32
     let st = bsched.BudgetState.new(bsched.default_max_ram_mb(mem))
     assert st.admit(.Heavy, bsched.default_ram_mb(.Heavy), psi, mem).is_admit()
+    assert bsched.meminfo_pressure_tier("MemTotal: 100000 kB\nMemAvailable: 5000 kB\n") == 2u64
 
     assert blex.is_ident_b('z')
     assert blex.ascii_lower("AbC") == "abc"
@@ -191,6 +200,12 @@ test "external .Git imports work across all 13 busyblood libraries" {
     let st_m = bmotion.spring_state_with_preset(0.0, 50.0, bmotion.PRESET_LEADING)
     assert !bmotion.reduced_motion_snap(mut st_m)
     assert st_m.x == 50.0 && st_m.v == 0.0
+    let sp = bmotion.StretchPair.new(0.0, 36.0, bmotion.PRESET_LEADING, bmotion.PRESET_TRAILING, 12.0, 68.0)
+    assert sp.is_settled()
+    let gl = bmotion.GleamState.new(0.4, 0.8)
+    assert !gl.active && gl.intensity() == 0.0
+    let rt = bmotion.RevealTimer.new(0.1, 0.1)
+    assert !rt.is_active() && !rt.is_visible()
     let gb = bmotion.gooey_bridge(bmotion.GooeyBridgeInput {
         ax: 0.0, ay: 0.0, aw: 20.0, ah: 20.0,
         bx: 30.0, by: 0.0, bw: 20.0, bh: 20.0,
@@ -198,12 +213,26 @@ test "external .Git imports work across all 13 busyblood libraries" {
     })
     assert gb.active && gb.strength_permille == 250
 
+    assert bhtml.decode_html_entities("x&amp;y&#65;") == "x&yA"
+    assert bhtml.scan_next_tag("<link rel=\"icon\" href=\"/a.png\">", 0, 64) is .Some(_)
+
+    assert burl.parse_url("https://bücher.de/") is .Ok(_)
+    assert burl.classify_omnibox("localhost:7123") == burl.OmniboxKind.Url { canonical: "http://localhost:7123/" }
+
     assert bnet.is_public_hostname("example.com")
+    assert bnet.validate_redirect_hop("https://example.com/a", "/b", 0, 3) == .Ok(bnet.RedirectHop.NeedsDnsValidation { url: "https://example.com/b", host: "example.com", port: 443u16 })
+    let pub_ips: Vec<str> = ["93.184.216.34"]
+    assert bnet.validate_redirect_hop_resolved("https://example.com/a", "/b", 0, 3, pub_ips.view_of()) is .Ok(_)
+    let priv_ips: Vec<str> = ["127.0.0.1"]
+    assert bnet.validate_redirect_hop_resolved("https://example.com/a", "/b", 0, 3, priv_ips.view_of()) == .Err(bnet.RedirectError.NonPublicTarget)
     assert !bnet.is_public_hostname("router.local")
     assert bnet.is_public_ipv4(93, 184, 216, 34)
     assert !bnet.is_public_ipv4(169, 254, 169, 254)
     assert bnet.validate_raster_magic("<svg/>") == .None
     assert bnet.extract_head_icon_href("<head><link rel=\"icon\" href=\"/f.png\"></head>") == .Some("/f.png")
+
+    assert badblock.match_domain("sub.doubleclick.net", "doubleclick.net")
+    assert badblock.compile("||ads.example.org^\n") is .Ok(_)
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/r/src")?
@@ -284,7 +313,7 @@ echo "test-git-libs: repo=$REPO rev=$REV"
 (
     cd "$CONSUMER"
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/consumer" blood pkg lock
-    for dep in bcore bjson bcrypto bstats bsched bseed bio blex bwalk basync bmotion bnet btest; do
+    for dep in bcore bjson bcrypto bstats bsched bseed bio blex bwalk basync bmotion bhtml burl bnet badblock btest; do
         if ! grep -Fq "name: \"$dep\"" package.lock; then
             echo "FAIL [test-git-libs]: package.lock missing locked dep '$dep'" >&2
             exit 1
@@ -398,4 +427,48 @@ EOF
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bstats-only" blood check
 )
 
-echo "test-git-libs: PASS (13/13 .Git deps + standalone bio & bstats transitive lock, check, lint=0, and test)"
+# Also verify standalone transitive resolution when importing only bnet via .Git
+BNET_ONLY="$TMP_WORK/bnet-only"
+mkdir -p "$BNET_ONLY"
+
+cat > "$BNET_ONLY/package.blood" <<EOF
+/// Transitive .Git consumer importing only bnet (must lock bhtml and burl automatically).
+Package {
+    name: "bnet_only"
+    src: "."
+    entry: "bnet_only.main"
+    caps: []
+    deps: [
+        Dep { name: "bnet", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bnet" }, caps: [] }
+        Dep { name: "badblock", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/badblock" }, caps: [] }
+    ]
+}
+EOF
+
+cat > "$BNET_ONLY/main.blood" <<'EOF'
+/// Verifies bnet works standalone via .Git without explicit bhtml/burl deps.
+namespace bnet_only
+
+/// Extracts a safe head icon href using only a direct bnet .Git dependency.
+pub fn main() -> u8 {
+    if bnet.extract_head_icon_href("<head><link rel=\"icon\" href=\"/f.png?a=1&amp;b=2\"></head>") == .Some("/f.png?a=1&b=2") {
+        0u8
+    } else {
+        1u8
+    }
+}
+EOF
+
+(
+    cd "$BNET_ONLY"
+    BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bnet-only" blood pkg lock
+    for dep in bnet bhtml burl; do
+        if ! grep -Fq "name: \"$dep\"" package.lock; then
+            echo "FAIL [test-git-libs]: bnet-only package.lock missing transitive dep '$dep'" >&2
+            exit 1
+        fi
+    done
+    BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bnet-only" blood check
+)
+
+echo "test-git-libs: PASS (16/16 .Git deps + standalone bio, bstats, & bnet transitive lock, check, lint=0, and test)"

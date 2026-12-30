@@ -249,3 +249,13 @@ test "audit CLI supports multi-file positional args and --dir --recent aggregati
         assert c3.field("high_roi_fallbacks")?.as_u64()? == 1
     }
 }
+
+test "audit --strict rejects duplicate JSON keys via bjson.validate_no_duplicate_keys" {
+    let dup_line: [u8] = "{\"cmd\":\"bmap src\",\"cmd\":\"cat x\"}\n"
+    let acc = AuditAcc.new(btest.test_sip_key())
+    let res = try scan_slice_lines(dup_line, { ln, line =>
+        acc.feed_line(ln, line, true)?
+        true
+    })
+    assert res is .Err(.Parse { line: 1, .. })
+}

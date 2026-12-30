@@ -366,8 +366,11 @@ pub fn format_snap_json(rep: SnapReport) -> std.bytes.Bytes {
             let row = t.sample_rows[ri]
             for ci in 0..row.len() {
                 if ci > 0 { rows_buf.push_byte(',') }
-                let k = if ci < t.sample_keys.len() { t.sample_keys[ci] } else { "col_${ci}" }
-                bjson.push_json_str_lossy(mut rows_buf, k)
+                if ci < t.sample_keys.len() {
+                    bjson.push_json_str_lossy(mut rows_buf, t.sample_keys[ci])
+                } else {
+                    bjson.push_json_str_lossy(mut rows_buf, "col_${ci}")
+                }
                 rows_buf.push_byte(':')
                 if push_json_val_capped(mut rows_buf, row[ci], rep.max_cell) {
                     t_trunc_cells += 1

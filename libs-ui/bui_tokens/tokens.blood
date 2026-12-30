@@ -172,7 +172,7 @@ pub fn TokenColor.rgb8(c: TokenColor) -> Rgb8 {
     hex_to_rgb8(c.hex)
 }
 
-// blood-polyfill(0.0.26): pure_srgb_and_frame_clock -> retire when std or zero-GPU pkg/color exports pure IEC 61966-2-1 sRGB transfer helpers
+// blood-polyfill(0.0.28): pure_srgb_and_frame_clock -> retire or delegate to color.Transfer.Srgb when pure zero-GPU FrameClock lands
 /// Converts a single normalized sRGB channel (`[0.0, 1.0]`) to linear light (IEC 61966-2-1).
 pub fn srgb_channel_to_linear(c: f32) -> f32 {
     let x = if c.is_nan() || c <= 0.0 {

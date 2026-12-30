@@ -5,9 +5,9 @@ namespace bcore
 pub const TOOLKIT_VERSION: str = "0.3.0"
 
 /// Pinned Blood toolchain version used to build this workspace.
-pub const BLOOD_TOOLCHAIN_VERSION: str = "0.0.26"
+pub const BLOOD_TOOLCHAIN_VERSION: str = "0.0.28"
 
-// blood-polyfill(0.0.26): git_dep_ambient_host_arch -> retire when compile-time target arch works in .Git deps
+// blood-polyfill(0.0.28): git_dep_ambient_host_arch -> retire when compile-time target arch works in .Git deps
 /// Maps an optional `std.os.CpuArch` value to a stable architecture string (`caps: []`, pure).
 /// Callers pass `std.os.host_arch_raw()` from their root binary so `bcore` stays `.Git`-importable.
 @cold
@@ -19,7 +19,7 @@ pub fn cpu_arch_name(arch: Option<std.os.CpuArch>) -> str {
     }
 }
 
-/// Formats `--version` / `-V` text output: `<name> <version> (blood 0.0.26; blood; <arch>)\n`.
+/// Formats `--version` / `-V` text output: `<name> <version> (blood 0.0.28; blood; <arch>)\n`.
 @cold
 pub fn format_version_text(name: str, version: str, arch: str) -> str {
     "$name $version (blood $BLOOD_TOOLCHAIN_VERSION; blood; $arch)\n"

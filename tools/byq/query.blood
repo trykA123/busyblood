@@ -283,6 +283,145 @@ priv fn doc_as_f64(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> 
     if use_src { doc.as_f64_with(src, id) } else { doc.as_f64(id) }
 }
 
+/// Exact IEEE-754 binary64 round-to-nearest-even conversion from a non-empty base-8 (`bits_per_digit = 3`)
+/// or base-16 (`bits_per_digit = 4`) digit slice, returning `INFINITY` on exponent overflow (`>= 2^1024`).
+priv fn parse_pow2_radix_f64_exact(digits: [u8], bits_per_digit: u64) -> Option<f64> {
+    if digits.len() == 0 {
+        return .None
+    }
+    let started = false
+    let sig: u64 = 0u64
+    let sig_bits: u64 = 0u64
+    let guard = false
+    let has_guard = false
+    let sticky = false
+    let exp: u64 = 0u64
+
+    for b in digits {
+        let d: u8 = if bits_per_digit == 3u64 {
+            if b >= '0' && b <= '7' { b - '0' } else { return .None }
+        } else if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10u8
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10u8
+        } else {
+            return .None
+        }
+        let k = bits_per_digit
+        while k > 0u64 {
+            k -= 1u64
+            let bit = (d >> k.to_u8()) & 1u8
+            if !started {
+                if bit == 1u8 {
+                    started = true
+                    sig = 1u64
+                    sig_bits = 1u64
+                    exp = 0u64
+                }
+            } else {
+                exp += 1u64
+                if sig_bits < 53u64 {
+                    sig = (sig << 1u64) | bit.to_u64()
+                    sig_bits += 1u64
+                } else if !has_guard {
+                    guard = bit == 1u8
+                    has_guard = true
+                } else if bit == 1u8 {
+                    sticky = true
+                }
+            }
+        }
+    }
+
+    if !started {
+        return .Some(0.0)
+    }
+    if sig_bits < 53u64 {
+        sig = sig << (53u64 - sig_bits)
+    } else if guard && (sticky || ((sig & 1u64) == 1u64)) {
+        sig += 1u64
+        if sig == (1u64 << 53u64) {
+            sig = sig >> 1u64
+            exp += 1u64
+        }
+    }
+    if exp >= 1024u64 {
+        return .Some(std.f64.INFINITY)
+    }
+    let biased_exp = exp + 1023u64
+    let frac = sig & ((1u64 << 52u64) - 1u64)
+    .Some(std.f64.from_bits((biased_exp << 52u64) | frac))
+}
+
+/// Parses an out-of-range YAML 1.2.2 Core Schema integer (plain untagged or `!!int`-tagged)
+/// that did not fit in `i64`/`u64` into an `f64` (returning `+inf`/`-inf` on IEEE-754 overflow
+/// so JSON serialization emits `null` rather than invalid `Infinity` or a quoted string).
+priv fn doc_as_overflow_int_f64(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> Option<f64> {
+    if !(doc.kind(id) is .Scalar) {
+        return .None
+    }
+    match doc_tag(doc, src, use_src, id) {
+        .None => {
+            if !(doc.scalar_style(id) is .Plain) {
+                return .None
+            }
+        },
+        .Some(tag) => {
+            if !bytes_eq_str(tag, "!!int") && !bytes_eq_str(tag, "tag:yaml.org,2002:int") {
+                return .None
+            }
+        },
+    }
+    let bs = doc_bytes(doc, src, use_src, id)
+    let n = bs.len()
+    if n == 0 {
+        return .None
+    }
+    // Base-8: 0o[0-7]+ (exact IEEE-754 round-to-nearest-even)
+    if n >= 3 && bs[0] == '0' && bs[1] == 'o' {
+        return parse_pow2_radix_f64_exact(bs[2..n], 3u64)
+    }
+    // Base-16: 0x[0-9a-fA-F]+ (exact IEEE-754 round-to-nearest-even)
+    if n >= 3 && bs[0] == '0' && bs[1] == 'x' {
+        return parse_pow2_radix_f64_exact(bs[2..n], 4u64)
+    }
+    // Base-10: [-+]?[0-9]+
+    let start: u64 = 0
+    let neg = false
+    if bs[0] == '-' {
+        neg = true
+        start = 1
+    } else if bs[0] == '+' {
+        start = 1
+    }
+    if start >= n {
+        return .None
+    }
+    for i in start..n {
+        if bs[i] < '0' || bs[i] > '9' {
+            return .None
+        }
+    }
+    let slice = if bs[0] == '+' { bs[1..n] } else { bs }
+    match (try std.num.parse_f64_bytes(slice)) {
+        .Ok(fv) => .Some(fv),
+        .Err(_) => .Some(if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }),
+    }
+}
+
+priv fn push_json_f64_or_null(mut out: std.bytes.Bytes, fv: f64) {
+    if std.f64.is_finite(fv) {
+        let scratch: [u8; 24] = [0u8; 24]
+        let at: u64 = 0
+        std.json.put_f64(mut scratch, mut at, fv)
+        out.push_bytes(scratch[0..at])
+    } else {
+        out.push_str("null")
+    }
+}
+
 /// Fast check: returns true when a plain scalar's first byte cannot start a YAML 1.2.2 Core Schema
 /// null, bool, int, or float token (so it is guaranteed to be a plain string when untagged).
 priv fn plain_first_byte_is_always_str(b0: u8) -> bool {
@@ -688,14 +827,9 @@ priv fn write_scalar_json(
     } else if doc_as_u64(doc, src, use_src, target) is .Some(uv) {
         out.push_u64(uv)
     } else if doc_as_f64(doc, src, use_src, target) is .Some(fv) {
-        if std.f64.is_finite(fv) {
-            let scratch: [u8; 24] = [0u8; 24]
-            let at: u64 = 0
-            std.json.put_f64(mut scratch, mut at, fv)
-            out.push_bytes(scratch[0..at])
-        } else {
-            out.push_str("null")
-        }
+        push_json_f64_or_null(mut out, fv)
+    } else if doc_as_overflow_int_f64(doc, src, use_src, target) is .Some(fv) {
+        push_json_f64_or_null(mut out, fv)
     } else {
         std.json.push_str_bytes(mut out, bs)
     }
@@ -1186,6 +1320,7 @@ priv fn scalar_is_string_with(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.
     if doc_as_i64(doc, src, use_src, id).is_some() { return false }
     if doc_as_u64(doc, src, use_src, id).is_some() { return false }
     if doc_as_f64(doc, src, use_src, id).is_some() { return false }
+    if doc_as_overflow_int_f64(doc, src, use_src, id).is_some() { return false }
     true
 }
 

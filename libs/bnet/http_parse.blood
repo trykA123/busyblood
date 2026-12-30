@@ -1,0 +1,457 @@
+/// Pure Blood bounded HTTP/1.1 response parser and chunked-transfer decoder (`caps: []`).
+namespace bnet
+
+/// Maximum accepted HTTP/1.1 header section size in bytes (16 KiB).
+pub const MAX_HTTP_HEADER_BYTES: u64 = 16384
+
+/// Maximum accepted HTTP `Location` header value length in bytes (2 KiB).
+pub const MAX_LOCATION_BYTES: u64 = 2048
+
+/// Byte spans of a single parsed HTTP header line (`32` bytes).
+@derive(Copy, Eq)
+pub struct HttpRespSpan {
+    pub name_start: u64
+    pub name_end: u64
+    pub val_start: u64
+    pub val_end: u64
+}
+
+/// Parsed HTTP/1.1 response head metadata.
+@derive(Eq, Show)
+pub struct HttpRespHead {
+    pub status: u16
+    pub body_offset: u64
+    pub content_length: Option<u64>
+    pub chunked: bool
+    pub location: Option<str>
+    pub content_type: Option<str>
+}
+
+/// Parsed HTTP/1.1 response with decoded body bytes.
+@derive(Eq, Show)
+pub struct HttpResp {
+    pub status: u16
+    pub location: Option<str>
+    pub content_type: Option<str>
+    pub body: Vec<u8>
+}
+
+priv fn find_crlf_crlf(raw: [u8], max_head: u64) -> Option<u64> {
+    let limit = std.num.min(raw.len(), max_head + 4)
+    if limit < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3 < limit {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+            return if i <= max_head { .Some(i) } else { .None }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_crlf(data: [u8], start: u64) -> Option<u64> {
+    let n = data.len()
+    let i = start
+    while i + 1 < n {
+        if data[i] == '\r' && data[i + 1] == '\n' {
+            return .Some(i)
+        }
+        if data[i] == '\r' || data[i] == '\n' {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_tchar(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+        b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' ||
+        b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' ||
+        b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn has_ctl_or_crlf(bytes: [u8]) -> bool {
+    for b in bytes {
+        if (b < 32 && b != '\t') || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_status_line(line: [u8]) -> Option<u16> {
+    let n = line.len()
+    // Minimum valid status line: "HTTP/1.1 200" (12 bytes)
+    if n < 12 {
+        return .None
+    }
+    if line[0] != 'H' || line[1] != 'T' || line[2] != 'T' || line[3] != 'P' ||
+        line[4] != '/' || line[5] != '1' || line[6] != '.' ||
+        (line[7] != '0' && line[7] != '1') || line[8] != ' ' {
+        return .None
+    }
+    let d0 = line[9]
+    let d1 = line[10]
+    let d2 = line[11]
+    if d0 < '1' || d0 > '5' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+        return .None
+    }
+    if n > 12 && line[12] != ' ' {
+        return .None
+    }
+    if has_ctl_or_crlf(line) {
+        return .None
+    }
+    let status = ((d0 - '0').to_u16() * 100u16) + ((d1 - '0').to_u16() * 10u16) + (d2 - '0').to_u16()
+    .Some(status)
+}
+
+priv fn parse_decimal_u64_strict(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 20 {
+        return .None
+    }
+    let acc: u64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_hex_chunk_size(line: [u8]) -> Option<u64> {
+    if line.is_empty() || has_ctl_or_crlf(line) {
+        return .None
+    }
+    // Strip optional `;chunk-ext` (still checked for bare CR/LF above).
+    let end = line.len()
+    for i in 0..line.len() {
+        if line[i] == ';' {
+            end = i
+            break
+        }
+    }
+    while end > 0 && is_ows(line[end - 1]) {
+        end -= 1
+    }
+    if end == 0 || end > 16 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..end {
+        let b = line[i]
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / 16u64 {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+/// Looks up the first matching header value (case-insensitive) inside `raw[0..head_end]`.
+pub fn find_http_header(raw: [u8], head_end: u64, name: str) -> Option<str> {
+    let bound = std.num.min(raw.len(), head_end)
+    let .Some(first_crlf) = find_crlf(raw[0..bound], 0) else { return .None }
+    let pos = first_crlf + 2
+    while pos < bound {
+        let line_end = match find_crlf(raw[0..bound], pos) {
+            .Some(e) => e
+            .None => bound
+        }
+        let colon: Option<u64> = .None
+        for i in pos..line_end {
+            if raw[i] == ':' {
+                colon = .Some(i)
+                break
+            }
+        }
+        if colon is .Some(ci) {
+            if bhtml.ascii_eq_ci(raw, pos, ci, name) {
+                let vs = ci + 1
+                let ve = line_end
+                while vs < ve && is_ows(raw[vs]) { vs += 1 }
+                while ve > vs && is_ows(raw[ve - 1]) { ve -= 1 }
+                let s = std.text.from_utf8_slice(raw[vs..ve]) catch { std.Malformed { .. } => return .None }
+                return .Some(s)
+            }
+        }
+        pos = if line_end + 2 <= bound { line_end + 2 } else { bound }
+    }
+    .None
+}
+
+/// Parses and validates an HTTP/1.1 response status line and headers within `MAX_HTTP_HEADER_BYTES`.
+/// Rejects bare CR/LF header splitting, invalid header names, conflicting `Content-Length`, and
+/// simultaneous `Transfer-Encoding: chunked` + `Content-Length` smuggling.
+pub fn parse_http_head(raw: [u8]) -> Option<HttpRespHead> {
+    let .Some(split) = find_crlf_crlf(raw, MAX_HTTP_HEADER_BYTES) else {
+        return .None
+    }
+    let head = raw[0..split]
+    let status_end = match find_crlf(head, 0) {
+        .Some(e) => e
+        .None => head.len()
+    }
+    let .Some(status) = parse_status_line(head[0..status_end]) else {
+        return .None
+    }
+
+    let location: Option<str> = .None
+    let content_type: Option<str> = .None
+    let content_length: Option<u64> = .None
+    let saw_transfer_encoding = false
+    let chunked_count: u64 = 0
+
+    let pos = if status_end + 2 <= head.len() { status_end + 2 } else { head.len() }
+    while pos < head.len() {
+        let line_end = match find_crlf(head, pos) {
+            .Some(e) => e
+            .None => {
+                // Reject bare CR or LF inside remaining header bytes.
+                for k in pos..head.len() {
+                    if head[k] == '\r' || head[k] == '\n' {
+                        return .None
+                    }
+                }
+                head.len()
+            }
+        }
+        let line = head[pos..line_end]
+        if line.is_empty() || is_ows(line[0]) {
+            return .None
+        }
+        let colon_rel: Option<u64> = .None
+        for i in 0..line.len() {
+            if line[i] == ':' {
+                colon_rel = .Some(i)
+                break
+            }
+            if !is_tchar(line[i]) {
+                return .None
+            }
+        }
+        let .Some(ci) = colon_rel else { return .None }
+        if ci == 0 {
+            return .None
+        }
+        let vs = pos + ci + 1
+        let ve = line_end
+        while vs < ve && is_ows(head[vs]) { vs += 1 }
+        while ve > vs && is_ows(head[ve - 1]) { ve -= 1 }
+        let val_slice = head[vs..ve]
+        if has_ctl_or_crlf(val_slice) {
+            return .None
+        }
+
+        if bhtml.ascii_eq_ci(head, pos, pos + ci, "location") {
+            if !val_slice.is_empty() && val_slice.len() <= MAX_LOCATION_BYTES {
+                let ls = std.text.from_utf8_slice(val_slice) catch { std.Malformed { .. } => return .None }
+                location = .Some(ls)
+            } else {
+                return .None
+            }
+        } else if bhtml.ascii_eq_ci(head, pos, pos + ci, "content-type") {
+            if val_slice.len() <= 512 {
+                let ct = std.text.from_utf8_slice(val_slice) catch { std.Malformed { .. } => return .None }
+                content_type = .Some(ct)
+            }
+        } else if bhtml.ascii_eq_ci(head, pos, pos + ci, "content-length") {
+            let .Some(cl) = parse_decimal_u64_strict(val_slice) else { return .None }
+            if content_length is .Some(prev) {
+                if prev != cl {
+                    return .None
+                }
+            } else {
+                content_length = .Some(cl)
+            }
+        } else if bhtml.ascii_eq_ci(head, pos, pos + ci, "transfer-encoding") {
+            saw_transfer_encoding = true
+            // RFC 9112 section 6.3: parse comma-separated coding tokens strictly; accept only exact "chunked" once.
+            if vs >= ve {
+                return .None
+            }
+            let tp = vs
+            while tp <= ve {
+                let comma = tp
+                while comma < ve && head[comma] != ',' {
+                    comma += 1
+                }
+                let ts = tp
+                let te = comma
+                while ts < te && is_ows(head[ts]) { ts += 1 }
+                while te > ts && is_ows(head[te - 1]) { te -= 1 }
+                if ts >= te {
+                    return .None
+                }
+                if !bhtml.ascii_eq_ci(head, ts, te, "chunked") {
+                    return .None
+                }
+                chunked_count += 1
+                if chunked_count > 1 {
+                    return .None
+                }
+                if comma == ve {
+                    break
+                }
+                tp = comma + 1
+            }
+        }
+
+        pos = if line_end + 2 <= head.len() { line_end + 2 } else { head.len() }
+    }
+
+    // RFC 9112 section 6.3: reject ANY Transfer-Encoding combined with Content-Length.
+    if saw_transfer_encoding && content_length.is_some() {
+        return .None
+    }
+    let chunked = chunked_count == 1
+
+    .Some(HttpRespHead {
+        status,
+        body_offset: split + 4,
+        content_length,
+        chunked,
+        location,
+        content_type,
+    })
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body up to `max_body` bytes.
+/// Rejects malformed hex sizes, integer overflow, missing CRLF chunk framing, and smuggling.
+pub fn decode_chunked(data: [u8], max_body: u64, allow_truncated: bool) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(data.len(), max_body))
+    let pos: u64 = 0
+    let n = data.len()
+
+    while pos < n {
+        let crlf_opt = find_crlf(data, pos)
+        let .Some(line_end) = crlf_opt else {
+            return if allow_truncated {
+                .Some(std.bytes.Bytes.into_vec(move out))
+            } else {
+                .None
+            }
+        }
+        let .Some(chunk_len) = parse_hex_chunk_size(data[pos..line_end]) else {
+            return .None
+        }
+        pos = line_end + 2
+        if chunk_len == 0u64 {
+            if !allow_truncated {
+                // Must terminate cleanly with CRLF (empty trailer) or CRLF-delimited trailers ending with CRLF.
+                if pos + 2 > n {
+                    return .None
+                }
+                if data[pos] == '\r' && data[pos + 1] == '\n' {
+                    return .Some(std.bytes.Bytes.into_vec(move out))
+                }
+                let tpos = pos
+                let closed = false
+                while tpos < n {
+                    let .Some(te) = find_crlf(data, tpos) else { return .None }
+                    if te == tpos {
+                        closed = true
+                        break
+                    }
+                    tpos = te + 2
+                }
+                if !closed {
+                    return .None
+                }
+            }
+            return .Some(std.bytes.Bytes.into_vec(move out))
+        }
+
+        if chunk_len > max_body || out.len() > max_body - chunk_len {
+            if allow_truncated {
+                let avail = n - pos
+                let take = std.num.min(max_body - out.len(), avail)
+                out.push_bytes(data[pos..(pos + take)])
+                return .Some(std.bytes.Bytes.into_vec(move out))
+            }
+            return .None
+        }
+        if chunk_len > n - pos {
+            if allow_truncated {
+                out.push_bytes(data[pos..n])
+                return .Some(std.bytes.Bytes.into_vec(move out))
+            }
+            return .None
+        }
+        out.push_bytes(data[pos..(pos + chunk_len)])
+        pos += chunk_len
+        if pos + 2 <= n && data[pos] == '\r' && data[pos + 1] == '\n' {
+            pos += 2
+        } else if allow_truncated && pos == n {
+            return .Some(std.bytes.Bytes.into_vec(move out))
+        } else {
+            return .None
+        }
+    }
+    if allow_truncated {
+        .Some(std.bytes.Bytes.into_vec(move out))
+    } else {
+        .None
+    }
+}
+
+/// Parses a complete (or optionally truncated) HTTP/1.1 response capped at `max_body` bytes.
+pub fn parse_http_response(raw: [u8], max_body: u64, allow_truncated: bool) -> Option<HttpResp> {
+    let .Some(head) = parse_http_head(raw) else {
+        return .None
+    }
+    let body_raw = raw[head.body_offset..raw.len()]
+    let body: Vec<u8> = if head.chunked {
+        let .Some(b) = decode_chunked(body_raw, max_body, allow_truncated) else {
+            return .None
+        }
+        b
+    } else if head.content_length is .Some(cl) {
+        if cl > max_body && !allow_truncated {
+            return .None
+        }
+        let want = std.num.min(cl, max_body)
+        if body_raw.len() < want && !allow_truncated {
+            return .None
+        }
+        let take = std.num.min(body_raw.len(), want)
+        let out = std.bytes.Bytes.with_capacity(take)
+        out.push_bytes(body_raw[0..take])
+        std.bytes.Bytes.into_vec(move out)
+    } else {
+        if body_raw.len() > max_body && !allow_truncated {
+            return .None
+        }
+        let take = std.num.min(body_raw.len(), max_body)
+        let out = std.bytes.Bytes.with_capacity(take)
+        out.push_bytes(body_raw[0..take])
+        std.bytes.Bytes.into_vec(move out)
+    }
+    .Some(HttpResp {
+        status: head.status,
+        location: head.location,
+        content_type: head.content_type,
+        body,
+    })
+}

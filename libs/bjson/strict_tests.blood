@@ -1,0 +1,41 @@
+/// Unit tests for RFC 8259 strict duplicate-key JSON validation in `libs/bjson` (`caps: []`).
+namespace bjson
+
+test "validate_no_duplicate_keys accepts unique nested objects/arrays and rejects duplicates" {
+    let ok0 = try validate_no_duplicate_keys("{\"a\":1,\"b\":[{\"x\":true,\"y\":null},{\"x\":false}]}")
+    assert ok0 is .Ok(_)
+    assert !has_duplicate_keys("{\"a\":1,\"b\":{\"a\":2}}")
+
+    // Top-level duplicate key
+    let d1 = try validate_no_duplicate_keys("{\"a\":1,\"a\":2}")
+    assert d1 == .Err(.DuplicateKey { key: "a" })
+    assert has_duplicate_keys("{\"a\":1,\"a\":2}")
+
+    // Nested object inside array duplicate key
+    let d2 = try validate_no_duplicate_keys("{\"items\":[{\"id\":1,\"id\":2}]}")
+    assert d2 == .Err(.DuplicateKey { key: "id" })
+    assert has_duplicate_keys("{\"items\":[{\"id\":1,\"id\":2}]}")
+
+    // Unicode-escaped duplicate key ("a" vs "\u0061")
+    let d3 = try validate_no_duplicate_keys("{\"a\":1,\"\\u0061\":2}")
+    assert d3 == .Err(.DuplicateKey { key: "a" })
+    assert has_duplicate_keys("{\"a\":1,\"\\u0061\":2}")
+
+    // Malformed JSON and trailing garbage fail with syntax/trailing error (not DuplicateKey)
+    let m1 = try validate_no_duplicate_keys("{bad}")
+    assert m1 is .Err(.InvalidSyntax { .. })
+    let m2 = try validate_no_duplicate_keys("{\"a\":1} trailing")
+    assert m2 is .Err(.TrailingContent { .. })
+    assert !has_duplicate_keys("{bad}")
+
+    // Depth exceeding MAX_STRICT_JSON_DEPTH fails closed with DepthLimitExceeded
+    let deep = std.bytes.Bytes.with_capacity(200)
+    for _ in 0..(MAX_STRICT_JSON_DEPTH + 4) {
+        deep.push_byte('[')
+    }
+    for _ in 0..(MAX_STRICT_JSON_DEPTH + 4) {
+        deep.push_byte(']')
+    }
+    let d_err = try validate_no_duplicate_keys(deep.view_of())
+    assert d_err == .Err(.DepthLimitExceeded { max: MAX_STRICT_JSON_DEPTH })
+}

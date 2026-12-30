@@ -1,0 +1,175 @@
+/// Runtime domain matcher and packed sorted host index (subsumes `desktop/filters/match.blood`).
+namespace badblock
+
+/// Action byte for blocked domains in packed host-index records.
+pub const HOST_ACTION_BLOCK: u8 = 1
+
+/// Action byte for allowed (exception) domains in packed host-index records.
+pub const HOST_ACTION_ALLOW: u8 = 2
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Validates a canonical lowercase ASCII DNS hostname (labels 1..=63, total 1..=253).
+pub fn valid_host(name: [u8]) -> bool {
+    if name.len() == 0 || name.len() > 253 {
+        return false
+    }
+    let label: u64 = 0
+    for b in name {
+        if b == '.' {
+            if label == 0 { return false }
+            label = 0
+        } else {
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_') {
+                return false
+            }
+            label += 1
+            if label > 63 { return false }
+        }
+    }
+    label != 0
+}
+
+/// Case-insensitive suffix-boundary domain match: returns `true` iff `host == domain` or
+/// `host` is a dot-delimited subdomain of `domain` (e.g. `a.ads.test` matches `ads.test`,
+/// while `badads.test` does NOT).
+pub fn match_domain(host: str, domain: str) -> bool {
+    let h_end = host.len()
+    let d_end = domain.len()
+    if h_end > 0 && host.byte(h_end - 1) == '.' { h_end -= 1 }
+    if d_end > 0 && domain.byte(d_end - 1) == '.' { d_end -= 1 }
+    if d_end == 0 || d_end > h_end {
+        return false
+    }
+    let start = h_end - d_end
+    if start > 0 && host.byte(start - 1) != '.' {
+        return false
+    }
+    for i in 0..d_end {
+        if to_lower_ascii(host.byte(start + i)) != to_lower_ascii(domain.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn inside_bytes(host: [u8], site: [u8]) -> bool {
+    if site.len() > host.len() { return false }
+    let start = host.len() - site.len()
+    if start > 0 && host[start - 1] != '.' { return false }
+    for i in 0..site.len() {
+        if host[start + i] != site[i] { return false }
+    }
+    true
+}
+
+priv fn compare_bytes(a: [u8], b: [u8]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len() == b.len() { return 0 }
+    if a.len() < b.len() { -1 } else { 1 }
+}
+
+priv fn lookup_packed(key: [u8], data: [u8], offsets: [u32]) -> u8 {
+    if offsets.len() < 2 { return 0 }
+    let lo: u64 = 0
+    let hi = offsets.len() - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let first = offsets[mid].to_u64()
+        let end = offsets[mid + 1].to_u64()
+        if first >= end || end > data.len() { return 0 }
+        let order = compare_bytes(key, data[first + 1..end])
+        if order == 0 { return data[first] }
+        if order < 0 { hi = mid } else { lo = mid + 1 }
+    }
+    0
+}
+
+/// Evaluates whether a third-party request to `host` from first-party `site` should be blocked
+/// against a sorted packed host index (`data` records `[action, ...domain]`, `offsets` with end sentinel).
+/// Never blocks first-party requests; explicit `HOST_ACTION_ALLOW` overrides any matching block.
+/// Matches `desktop/filters/match.blood` semantics identically.
+pub fn should_block_host(host: [u8], site: [u8], data: [u8], offsets: [u32]) -> u32 {
+    if !valid_host(host) || !valid_host(site) || inside_bytes(host, site) {
+        return 0
+    }
+    let verdict: u32 = 0
+    for pos in 0..host.len() {
+        if pos == 0 || host[pos - 1] == '.' {
+            let rule = lookup_packed(host[pos..host.len()], data, offsets)
+            if rule == HOST_ACTION_ALLOW { return 0 }
+            if rule == HOST_ACTION_BLOCK { verdict = 1 }
+        }
+    }
+    verdict
+}
+
+/// Owned packed binary-searchable domain index for pure Blood runtime host matching.
+pub struct DomainIndex {
+    pub data: Vec<u8>
+    pub offsets: Vec<u32>
+}
+
+/// Builds a sorted packed `DomainIndex` from lists of blocked and allowed domains.
+/// When a domain appears in both `blocked` and `allowed`, `allowed` takes precedence.
+pub fn DomainIndex.from_lists(blocked: Vec<str>, allowed: Vec<str>) -> DomainIndex {
+    let entries: Map<str, u8> = Map.new()
+    for raw in blocked {
+        let low = normalize_host_str(raw)
+        if !low.is_empty() {
+            entries.insert(move low, HOST_ACTION_BLOCK)
+        }
+    }
+    for raw in allowed {
+        let low = normalize_host_str(raw)
+        if !low.is_empty() {
+            entries.insert(move low, HOST_ACTION_ALLOW)
+        }
+    }
+    let keys: Vec<str> = []
+    for k in entries.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+
+    let data: Vec<u8> = []
+    let offsets: Vec<u32> = []
+    for k in keys {
+        offsets.push(data.len().to_u32())
+        let action = entries.lookup(k) ?? HOST_ACTION_BLOCK
+        data.push(action)
+        for i in 0..k.len() {
+            data.push(k.byte(i))
+        }
+    }
+    offsets.push(data.len().to_u32())
+    DomainIndex { data: move data, offsets: move offsets }
+}
+
+/// Returns `true` iff a request to `host` on first-party `site` is blocked by `idx`.
+pub fn DomainIndex.should_block(idx: DomainIndex, host: str, site: str) -> bool {
+    let h = normalize_host_str(host)
+    let s = normalize_host_str(site)
+    should_block_host(std.bytes.of_str(h), std.bytes.of_str(s), idx.data, idx.offsets) == 1
+}
+
+priv fn normalize_host_str(raw: str) -> str {
+    let s = raw.trim()
+    let end = s.len()
+    if end > 0 && s.byte(end - 1) == '.' { end -= 1 }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        out.push_byte(to_lower_ascii(s.byte(i)))
+    }
+    let view = out.view_of()
+    if !valid_host(view) {
+        return ""
+    }
+    std.text.from_utf8_lossy(view)
+}

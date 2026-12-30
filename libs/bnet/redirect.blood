@@ -1,0 +1,234 @@
+/// Pure Blood SSRF-safe HTTP redirect-hop validator backed by `burl` and `bnet` guards (`caps: []`).
+namespace bnet
+
+/// Default maximum allowed redirect hops.
+pub const DEFAULT_MAX_REDIRECTS: u64 = 3
+
+/// Error returned when an HTTP redirect target or resolved IP set violates security or loop limits.
+@derive(Copy, Eq, Show)
+pub enum RedirectError {
+    TooManyHops
+    InvalidBaseUrl
+    InvalidLocation
+    SchemeDowngrade
+    CredentialsForbidden
+    NonPublicTarget
+    RedirectLoop
+    ControlCharInTarget
+    NoResolvedIps
+    InvalidResolvedIp
+}
+
+/// Result of syntactic pre-DNS redirect validation.
+/// Callers MUST NOT connect to `NeedsDnsValidation` without resolving DNS and passing all
+/// returned IPs through `validate_resolved_ips` or `validate_redirect_hop_resolved`.
+@derive(Eq, Show)
+pub enum RedirectHop {
+    /// Target host is already a verified public numeric IP literal (no DNS lookup needed).
+    ApprovedConnect { url: str, connect_ip: str, sni_host: str, port: u16 }
+    /// Target host is a syntactically public DNS name; caller must resolve and validate all IPs.
+    NeedsDnsValidation { url: str, host: str, port: u16 }
+}
+
+/// Fully validated redirect target with a pinned, SSRF-verified numeric IP to connect to.
+@derive(Eq, Show)
+pub struct ApprovedRedirect {
+    pub url: str
+    pub connect_ip: str
+    pub sni_host: str
+    pub port: u16
+}
+
+priv fn parse_strict_ipv4_literal(s: str) -> Option<(u8, u8, u8, u8)> {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let octs: [u8; 4] = [0u8; 4]
+    for i in 0..4u64 {
+        let p: [u8] = parts[i]
+        if p.is_empty() || p.len() > 3 {
+            return .None
+        }
+        if p.len() > 1 && p[0] == '0' {
+            return .None
+        }
+        let acc: u32 = 0
+        for b in p {
+            if b < '0' || b > '9' {
+                return .None
+            }
+            acc = acc * 10u32 + (b - '0').to_u32()
+        }
+        if acc > 255u32 {
+            return .None
+        }
+        octs[i] = acc.to_u8()
+    }
+    .Some((octs[0], octs[1], octs[2], octs[3]))
+}
+
+/// Validates a non-empty list of resolved numeric IPv4/IPv6 strings from DNS.
+/// Fails closed if `ips` is empty, if ANY entry is not a strict numeric IP literal, or if ANY
+/// resolved IP is non-public (private, loopback, link-local, CGNAT, ULA, NAT64, Teredo, 6to4, etc.).
+/// Returns the first verified public IP string suitable for direct IP-pinned connection.
+pub fn validate_resolved_ips(ips: [str]) -> Result<str, RedirectError> {
+    if ips.is_empty() {
+        return .Err(.NoResolvedIps)
+    }
+    let first_ip = ""
+    let has_first = false
+    for raw in ips {
+        let ip = raw.trim()
+        if ip.is_empty() {
+            return .Err(.InvalidResolvedIp)
+        }
+        if ip.contains(":") {
+            let bracketed = if ip.starts_with("[") && ip.ends_with("]") {
+                ip.clone()
+            } else {
+                "[${ip}]"
+            }
+            let .Ok(ph) = burl.parse_ipv6_host(bracketed) else {
+                return .Err(.InvalidResolvedIp)
+            }
+            let is_pub = match ph.host {
+                .Ipv6 { bytes } => is_public_ipv6(bytes)
+                _ => false
+            }
+            if !is_pub {
+                return .Err(.NonPublicTarget)
+            }
+            if !has_first {
+                // Strip outer brackets for numeric IP connect APIs (e.g. inet_pton / bgnutls).
+                let unb = ph.serialized[1..(ph.serialized.len() - 1)].clone()
+                first_ip = unb
+                has_first = true
+            }
+        } else {
+            let .Some((a, b, c, d)) = parse_strict_ipv4_literal(ip) else {
+                return .Err(.InvalidResolvedIp)
+            }
+            if !is_public_ipv4(a, b, c, d) {
+                return .Err(.NonPublicTarget)
+            }
+            if !has_first {
+                first_ip = "${a}.${b}.${c}.${d}"
+                has_first = true
+            }
+        }
+    }
+    .Ok(first_ip)
+}
+
+/// Validates a single redirect hop syntactically before DNS resolution.
+/// Returns `ApprovedConnect` only for already-verified public numeric IP literals, or
+/// `NeedsDnsValidation` for syntactically public hostnames so callers cannot mistake pre-DNS
+/// validation for SSRF-complete DNS validation.
+pub fn validate_redirect_hop_with_policy(
+    current_url: str,
+    location: str,
+    hop_count: u64,
+    max_hops: u64,
+    require_https: bool,
+) -> Result<RedirectHop, RedirectError> {
+    if hop_count >= max_hops {
+        return .Err(.TooManyHops)
+    }
+    let .Ok(cur) = burl.parse_url(current_url) else {
+        return .Err(.InvalidBaseUrl)
+    }
+    let loc_trimmed = location.trim()
+    if loc_trimmed.is_empty() || loc_trimmed.len() > MAX_LOCATION_BYTES {
+        return .Err(.InvalidLocation)
+    }
+    let lb: [u8] = loc_trimmed
+    for b in lb {
+        if b < 32 || b == 127 {
+            return .Err(.ControlCharInTarget)
+        }
+    }
+
+    let .Ok(next) = burl.resolve_relative(cur, loc_trimmed) else {
+        return .Err(.InvalidLocation)
+    }
+    if require_https {
+        if next.scheme != "https" {
+            return .Err(.SchemeDowngrade)
+        }
+    } else if next.scheme != "https" && next.scheme != "http" {
+        return .Err(.SchemeDowngrade)
+    }
+    if next.has_credentials {
+        return .Err(.CredentialsForbidden)
+    }
+    let .Some(port) = next.effective_port() else {
+        return .Err(.InvalidLocation)
+    }
+
+    let next_str = next.to_str()
+    let cur_str = cur.to_str()
+    if next_str == cur_str {
+        return .Err(.RedirectLoop)
+    }
+    let pq: [u8] = next.path_and_query()
+    for b in pq {
+        if b < 32 || b == 127 {
+            return .Err(.ControlCharInTarget)
+        }
+    }
+
+    match next.host {
+        .Ipv4 { a, b, c, d } => {
+            if !is_public_ipv4(a, b, c, d) {
+                return .Err(.NonPublicTarget)
+            }
+            let ip_s = "${a}.${b}.${c}.${d}"
+            .Ok(.ApprovedConnect { url: next_str, connect_ip: ip_s.clone(), sni_host: ip_s, port })
+        }
+        .Ipv6 { bytes } => {
+            if !is_public_ipv6(bytes) {
+                return .Err(.NonPublicTarget)
+            }
+            let raw_ip = next.host_str[1..(next.host_str.len() - 1)].clone()
+            .Ok(.ApprovedConnect { url: next_str, connect_ip: raw_ip.clone(), sni_host: raw_ip, port })
+        }
+        .Domain { name } => {
+            if !is_public_hostname(name) {
+                return .Err(.NonPublicTarget)
+            }
+            .Ok(.NeedsDnsValidation { url: next_str, host: name, port })
+        }
+    }
+}
+
+/// Validates a strict HTTPS redirect hop syntactically (`require_https = true`).
+pub fn validate_redirect_hop(
+    current_url: str,
+    location: str,
+    hop_count: u64,
+    max_hops: u64,
+) -> Result<RedirectHop, RedirectError> {
+    validate_redirect_hop_with_policy(current_url, location, hop_count, max_hops, true)
+}
+
+/// Performs complete SSRF-safe redirect validation combining syntactic hop checks with strict
+/// validation of ALL DNS-resolved IP literals (`resolved_ips`). Fails closed if ANY resolved IP
+/// is non-public or unparseable, and returns the pinned `ApprovedRedirect` target to connect to.
+pub fn validate_redirect_hop_resolved(
+    current_url: str,
+    location: str,
+    hop_count: u64,
+    max_hops: u64,
+    resolved_ips: [str],
+) -> Result<ApprovedRedirect, RedirectError> {
+    match validate_redirect_hop(current_url, location, hop_count, max_hops)? {
+        .ApprovedConnect { url, connect_ip, sni_host, port } => {
+            .Ok(ApprovedRedirect { url, connect_ip, sni_host, port })
+        }
+        .NeedsDnsValidation { url, host, port } => {
+            let pinned_ip = validate_resolved_ips(resolved_ips)?
+            .Ok(ApprovedRedirect { url, connect_ip: pinned_ip, sni_host: host, port })
+        }
+    }
+}

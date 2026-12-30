@@ -13,7 +13,7 @@ Package {
         Dep {
             name: "bsqlite"
             source: .Blood
-            caps: [.Clock, .Fs, .Stdio]
+            caps: [.Clock, .Fs, .Random, .Stdio]
         }
     ]
     test_deps: [

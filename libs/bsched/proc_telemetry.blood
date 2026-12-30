@@ -1,0 +1,160 @@
+/// Pure Linux `/proc/<pid>/stat`, `/proc/<pid>/smaps_rollup`, `/proc/self/auxv`, and `/proc/meminfo` pressure parsers (`caps: []`).
+namespace bsched
+
+/// Process CPU and lineage snapshot parsed from `/proc/<pid>/stat`.
+@derive(Eq, Show)
+pub struct ProcStat {
+    pub pid: u32
+    pub ppid: u32
+    pub comm: str
+    pub utime: u64
+    pub stime: u64
+    pub start_ticks: u64
+}
+
+/// Parses Linux `/proc/<pid>/stat` safely even when `comm` contains spaces or parentheses,
+/// using the first `(` and last `)` delimiters.
+pub fn parse_proc_stat(raw: str) -> Option<ProcStat> {
+    let b: [u8] = raw
+    let n = b.len()
+    let lparen: Option<u64> = .None
+    let rparen: Option<u64> = .None
+    for i in 0..n {
+        if b[i] == '(' && lparen.is_none() {
+            lparen = .Some(i)
+        }
+        if b[i] == ')' {
+            rparen = .Some(i)
+        }
+    }
+    let .Some(lp) = lparen else { return .None }
+    let .Some(rp) = rparen else { return .None }
+    if rp <= lp || rp + 1 >= n {
+        return .None
+    }
+
+    let pid_u64 = std.num.parse_u64(raw[0..lp].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if pid_u64 > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let comm = raw[(lp + 1)..rp].clone()
+    let rest = raw[(rp + 1)..n].trim()
+    let fields = split_ascii_fields(rest)
+    // After `)`: [0]=state, [1]=ppid, [2..=10]=9 fields, [11]=utime, [12]=stime, [13..=18]=6 fields, [19]=start_ticks.
+    if fields.len() < 20 {
+        return .None
+    }
+    let ppid_u64 = std.num.parse_u64(fields[1]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if ppid_u64 > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let utime = std.num.parse_u64(fields[11]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    let stime = std.num.parse_u64(fields[12]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    let start_ticks = std.num.parse_u64(fields[19]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+
+    .Some(ProcStat {
+        pid: pid_u64.to_u32(),
+        ppid: ppid_u64.to_u32(),
+        comm,
+        utime,
+        stime,
+        start_ticks,
+    })
+}
+
+/// Parses `Pss: <N> kB` from Linux `/proc/<pid>/smaps_rollup`, returning `0` if absent or malformed.
+pub fn parse_smaps_rollup_pss_kib(raw: str) -> u64 {
+    for line in raw.lines() {
+        if line.starts_with("Pss:") {
+            let fields = split_ascii_fields(line[4..line.len()])
+            if !fields.is_empty() {
+                let v = std.num.parse_u64(fields[0]) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return 0u64
+                }
+                return v
+            }
+        }
+    }
+    0u64
+}
+
+priv fn read_le_word(bytes: [u8], off: u64, word_size: u64) -> u64 {
+    let acc: u64 = 0
+    for i in 0..word_size {
+        acc |= bytes[off + i].to_u64() << (i * 8u64)
+    }
+    acc
+}
+
+/// Parses Linux `/proc/self/auxv` little-endian `(key, val)` pairs of `word_size` (`4` or `8` bytes)
+/// for `AT_CLKTCK` (`17`), falling back to `100` when absent or outside `1..=10_000`.
+pub fn parse_auxv_clk_tck(bytes: [u8], word_size: u64) -> u64 {
+    if word_size != 4u64 && word_size != 8u64 {
+        return 100u64
+    }
+    let pair_len = word_size * 2u64
+    let n = bytes.len()
+    let i: u64 = 0
+    while i + pair_len <= n {
+        let key = read_le_word(bytes, i, word_size)
+        let val = read_le_word(bytes, i + word_size, word_size)
+        if key == 0u64 {
+            break
+        }
+        if key == 17u64 && val >= 1u64 && val <= 10_000u64 {
+            return val
+        }
+        i += pair_len
+    }
+    100u64
+}
+
+/// Classifies `/proc/meminfo` available-RAM pressure into tier `0` (>= 20% free),
+/// `1` (< 20% free), or `2` (< 10% free), matching system memory-pressure tiers.
+pub fn meminfo_pressure_tier(raw: str) -> u64 {
+    let total: u64 = 0
+    let avail: u64 = 0
+    for line in raw.lines() {
+        if line.starts_with("MemTotal:") {
+            let fields = split_ascii_fields(line[9..line.len()])
+            if !fields.is_empty() {
+                total = std.num.parse_u64(fields[0]) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0u64
+                }
+            }
+        } else if line.starts_with("MemAvailable:") {
+            let fields = split_ascii_fields(line[13..line.len()])
+            if !fields.is_empty() {
+                avail = std.num.parse_u64(fields[0]) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0u64
+                }
+            }
+        }
+    }
+    if total == 0u64 {
+        return 0u64
+    }
+    let avail_pct = if avail <= std.u64.MAX / 100u64 {
+        (avail * 100u64) / total
+    } else {
+        let denom = total / 100u64
+        if denom == 0u64 { 100u64 } else { avail / denom }
+    }
+    if avail_pct < 10u64 {
+        2u64
+    } else if avail_pct < 20u64 {
+        1u64
+    } else {
+        0u64
+    }
+}

@@ -2,7 +2,10 @@
 /// bare control characters, leading zeros, and trailing content under explicit resource caps.
 namespace bjson
 
-// blood-polyfill(0.0.26): rfc8259_strict_dup_keys -> retire when std.json adds strict duplicate-key rejection
+// blood-polyfill(0.0.28): rfc8259_strict_dup_keys -> retire when std.json adds strict duplicate-key rejection
+
+/// Maximum nested container depth accepted by `validate_no_duplicate_keys`.
+pub const MAX_STRICT_JSON_DEPTH: u64 = STRICT_DEFAULT_MAX_DEPTH
 
 priv const LINEAR_DUP_THRESHOLD: u64 = 32u64
 
@@ -45,6 +48,33 @@ pub fn parse_strict_raw_with_key(
 ) -> JValue fails { StrictJsonError } {
     let raw: [u8] = input
     parse_strict_impl(raw, limits, true, .Some(sip_key))?
+}
+
+/// Validates that `raw` is a single well-formed RFC 8259 JSON value with zero duplicate object keys
+/// (including unicode-escaped duplicates such as `{"a":1,"\u0061":2}`) at any nesting depth.
+pub fn validate_no_duplicate_keys(raw: [u8]) fails { StrictJsonError } {
+    let _ = parse_strict_bytes(raw, ParseLimits.default())?
+}
+
+/// Returns `true` iff `raw` is valid JSON containing at least one duplicate object key at any depth.
+pub fn has_duplicate_keys(raw: [u8]) -> bool {
+    try {
+        validate_no_duplicate_keys(raw)?
+        false
+    } catch {
+        StrictJsonError.DuplicateKey { .. } => true
+        StrictJsonError.SizeLimitExceeded { .. }
+        | StrictJsonError.DepthLimitExceeded { .. }
+        | StrictJsonError.ContainerLimitExceeded { .. }
+        | StrictJsonError.KeyLimitExceeded { .. }
+        | StrictJsonError.NonFiniteNumber { .. }
+        | StrictJsonError.InvalidSyntax { .. }
+        | StrictJsonError.InvalidEscape { .. }
+        | StrictJsonError.InvalidNumber { .. }
+        | StrictJsonError.InvalidUtf8 { .. }
+        | StrictJsonError.UnexpectedEof
+        | StrictJsonError.TrailingContent { .. } => false
+    }
 }
 
 priv fn parse_strict_impl(

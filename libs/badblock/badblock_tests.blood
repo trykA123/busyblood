@@ -1,0 +1,340 @@
+/// Comprehensive unit and WebKit ContentRuleList parity tests for `libs/badblock`.
+namespace badblock
+
+priv fn find_idx(items: Vec<str>, needle: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].contains(needle) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn count_containing(items: Vec<str>, needle: str) -> u64 {
+    let n: u64 = 0
+    for item in items {
+        if item.contains(needle) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn parse_json_str(rule_json: str, f1: str, f2: str) -> str fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(rule_json))
+    cur.field(f1)?.field(f2)?.as_str()?
+}
+
+priv fn parse_json_arr_strs(rule_json: str, f1: str, f2: str) -> Vec<str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(rule_json))
+    let arr = cur.field(f1)?.field(f2)?
+    let out: Vec<str> = []
+    loop {
+        match arr.next_elem()? {
+            .Some(elem) => out.push(elem.as_str()?)
+            .None => break
+        }
+    }
+    out
+}
+
+test "fallback built-in rules protect top-frame navigation and block third-party trackers" {
+    let .Ok(out) = compile("") else {
+        assert false
+        return
+    }
+    assert out.standard.len() >= 8
+    assert out.strict.len() == 3
+
+    let last = out.standard[out.standard.len() - 1]
+    assert parse_json_str(last, "action", "type")? == "ignore-previous-rules"
+    assert parse_json_str(last, "trigger", "url-filter")? == ".*"
+    let nav_ctx = parse_json_arr_strs(last, "trigger", "load-context")?
+    assert nav_ctx.len() == 1 && nav_ctx[0] == "top-frame"
+    let nav_res = parse_json_arr_strs(last, "trigger", "resource-type")?
+    assert nav_res.len() == 1 && nav_res[0] == "document"
+
+    for i in 0..(out.standard.len() - 1) {
+        let r = out.standard[i]
+        assert parse_json_str(r, "action", "type")? == "block"
+        let lt = parse_json_arr_strs(r, "trigger", "load-type")?
+        assert lt.len() == 1 && lt[0] == "third-party"
+        let uf = parse_json_str(r, "trigger", "url-filter")?
+        assert uf.ends_with("[/:]")
+        assert uf.starts_with("^https?://([^/:]+\\.)?")
+    }
+
+    for r in out.strict {
+        assert parse_json_str(r, "action", "type")? == "css-display-none"
+        let sel = parse_json_str(r, "action", "selector")?
+        assert !sel.is_empty()
+    }
+}
+
+test "ordered resource exceptions badfilter and important match webkit shield oracle" {
+    let src = r"
+! Comment line
+[Adblock Plus 2.0]
+@@||ad.example.test/ok.js$script
+||ad.example.test^$script,image
+||gone.example.test^$third-party,badfilter
+||gone.example.test^$third-party
+||also-gone.example.test^$script,3p
+||also-gone.example.test^$badfilter,third-party,script
+||force.example.test^$important
+"
+    let .Ok(out) = compile(src) else {
+        assert false
+        return
+    }
+    let .Some(i_block) = find_idx(out.standard, r"ad\\.example") else { assert false; return }
+    let .Some(i_allow) = find_idx(out.standard, r"ok\\.js") else { assert false; return }
+    let .Some(i_imp) = find_idx(out.standard, r"force\\.example") else { assert false; return }
+    assert i_block < i_allow && i_allow < i_imp
+
+    let rt = parse_json_arr_strs(out.standard[i_block], "trigger", "resource-type")?
+    assert rt.len() == 2 && rt[0] == "image" && rt[1] == "script"
+    assert parse_json_str(out.standard[i_allow], "action", "type")? == "ignore-previous-rules"
+    assert parse_json_str(out.standard[i_imp], "action", "type")? == "block"
+
+    // Badfiltered rules and badfilter directives themselves must never appear.
+    assert count_containing(out.standard, r"gone\\.example") == 0
+    assert count_containing(out.standard, "also-gone") == 0
+    assert out.stats.badfiltered == 4
+}
+
+test "generichide elemhide document page exceptions and cosmetic exemptions" {
+    let src = r"
+@@||exempt.example.test^$generichide
+@@$generichide,domain=dom-exempt.example.test
+@@||elem-only.example.test^$elemhide
+@@||full-doc.example.test^$document
+##.generic-slot
+exempt.example.test##.local-slot
+##.allowed
+exempt.example.test#@#.allowed
+##.globally-disabled
+#@#.globally-disabled
+"
+    let .Ok(out) = compile(src) else {
+        assert false
+        return
+    }
+    let .Some(i_gen) = find_idx(out.strict, ".generic-slot") else { assert false; return }
+    let .Some(i_gh) = find_idx(out.strict, r"exempt\\.example") else { assert false; return }
+    let .Some(i_scoped) = find_idx(out.strict, ".local-slot") else { assert false; return }
+    let .Some(i_doc_strict) = find_idx(out.strict, r"full-doc\\.example") else { assert false; return }
+    let .Some(i_elem_strict) = find_idx(out.strict, r"elem-only\\.example") else { assert false; return }
+
+    // Ordering: generic_css < generic_exceptions < scoped_css < page_exceptions
+    assert i_gen < i_gh && i_gh < i_scoped && i_scoped < i_doc_strict && i_scoped < i_elem_strict
+
+    // $document applies to BOTH standard and strict; $elemhide applies ONLY to strict.
+    assert count_containing(out.standard, r"full-doc\\.example") == 1
+    assert count_containing(out.strict, r"full-doc\\.example") == 1
+    assert count_containing(out.standard, r"elem-only\\.example") == 0
+    assert count_containing(out.strict, r"elem-only\\.example") == 1
+
+    // $generichide uses if-top-url with url-filter ".*"; domain variant uses if-domain.
+    assert parse_json_str(out.strict[i_gh], "trigger", "url-filter")? == ".*"
+    let top_urls = parse_json_arr_strs(out.strict[i_gh], "trigger", "if-top-url")?
+    assert top_urls.len() == 1
+    let .Some(i_dom_gh) = find_idx(out.strict, "dom-exempt.example.test") else { assert false; return }
+    let dom_if = parse_json_arr_strs(out.strict[i_dom_gh], "trigger", "if-domain")?
+    assert dom_if.len() == 1 && dom_if[0] == "*dom-exempt.example.test"
+
+    // Scoped hide uses if-domain; site exception attaches unless-domain; global unhide suppresses.
+    let scoped_if = parse_json_arr_strs(out.strict[i_scoped], "trigger", "if-domain")?
+    assert scoped_if.len() == 1 && scoped_if[0] == "*exempt.example.test"
+    let .Some(i_allowed) = find_idx(out.strict, ".allowed") else { assert false; return }
+    let allowed_un = parse_json_arr_strs(out.strict[i_allowed], "trigger", "unless-domain")?
+    assert allowed_un.len() == 1 && allowed_un[0] == "*exempt.example.test"
+    assert count_containing(out.strict, ".allowed") == 1
+    assert count_containing(out.strict, ".globally-disabled") == 0
+}
+
+test "url pattern translation regex validation resource mapping split-document and unsupported skips" {
+    assert translate_url_pattern("||ads.example.test^") == .Some("^https?://([^/:]+\\.)?ads\\.example\\.test[/:]")
+    assert translate_url_pattern("||ads.example.test/js/ad.js^") == .Some("^https?://([^/:]+\\.)?ads\\.example\\.test/js/ad\\.js[^a-zA-Z0-9._%-]")
+    assert translate_url_pattern("|https://track.test/a*b.js|") == .Some("^https://track\\.test/a.*b\\.js$")
+    assert translate_url_pattern("/ads[0-9]+\\.js/") == .Some("ads[0-9]+\\.js")
+    // Unsafe WebKit regex constructs must fail closed (None).
+    assert translate_url_pattern("/(ad|track)\\.js/") is .None
+    assert translate_url_pattern("/ad[0-9]{2,4}\\.js/") is .None
+    assert translate_url_pattern("/\\d+\\.js/") is .None
+    assert translate_url_pattern("/(?=ad)\\.js/") is .None
+    assert translate_url_pattern("/ad.*?\\.js/") is .None
+    assert translate_url_pattern("/*leading/") is .None
+    assert translate_url_pattern("|") is .None
+    assert translate_url_pattern("||^") is .None
+
+    let src = r"
+||multi.example.test^$script,stylesheet,xmlhttprequest,image,font,media,popup
+||split.example.test^$script,subdocument
+||fp.example.test^$1p,match-case
+||dom-if.example.test^$domain=news.test|blog.test
+||dom-mix.example.test^$domain=news.test|~sub.news.test
+||only.example.test^$document
+||other.example.test^$redirect=noopjs
+||ws-only.example.test^$websocket
+example.test##+js(noop)
+example.test##.ad:has-text(Sponsored)
+example.test#?#.ad:upward(2)
+"
+    let .Ok(out) = compile(src) else {
+        assert false
+        return
+    }
+    let .Some(i_multi) = find_idx(out.standard, r"multi\\.example") else { assert false; return }
+    let rt = parse_json_arr_strs(out.standard[i_multi], "trigger", "resource-type")?
+    assert rt.len() == 7
+    assert rt[0] == "font" && rt[1] == "image" && rt[2] == "media" && rt[3] == "popup" &&
+        rt[4] == "raw" && rt[5] == "script" && rt[6] == "style-sheet"
+
+    // SplitDocument emits two rules: non-document (script) + third-party document.
+    assert count_containing(out.standard, r"split\\.example") == 2
+
+    // $1p + $match-case
+    let .Some(i_fp) = find_idx(out.standard, r"fp\\.example") else { assert false; return }
+    let fp_lt = parse_json_arr_strs(out.standard[i_fp], "trigger", "load-type")?
+    assert fp_lt.len() == 1 && fp_lt[0] == "first-party"
+    let cur_fp = std.json.Cursor.new(std.bytes.of_str(out.standard[i_fp]))
+    assert cur_fp.field("trigger")?.field("url-filter-is-case-sensitive")?.as_bool()?
+
+    // $domain=news.test|blog.test sorted; mixed if+unless domain skipped cleanly.
+    let .Some(i_di) = find_idx(out.standard, r"dom-if\\.example") else { assert false; return }
+    let di = parse_json_arr_strs(out.standard[i_di], "trigger", "if-domain")?
+    assert di.len() == 2 && di[0] == "*blog.test" && di[1] == "*news.test"
+    assert count_containing(out.standard, "dom-mix") == 0
+
+    // Unsupported rules never become unrestricted blocks and are counted in skipped.
+    assert count_containing(out.standard, r"only\\.example") == 0
+    assert count_containing(out.standard, r"other\\.example") == 0
+    assert count_containing(out.standard, "ws-only") == 0
+    assert count_containing(out.strict, "+js") == 0
+    assert count_containing(out.strict, "Sponsored") == 0
+    assert out.stats.skipped >= 6
+}
+
+test "deterministic output caps json array emission and strict vs truncate cap modes" {
+    let input = "||a.example.test^$$script\n||a.example.test^$$script\n##.dup\n##.dup\n"
+    let .Ok(first) = compile(input) else { assert false; return }
+    let .Ok(second) = compile(input) else { assert false; return }
+    assert first.standard == second.standard
+    assert first.strict == second.strict
+    assert count_containing(first.strict, ".dup") == 1
+
+    let .Ok(std_json) = emit_json_array(first.standard, MAX_JSON_BYTES) else { assert false; return }
+    let .Ok(str_json) = emit_json_array(first.strict, MAX_JSON_BYTES) else { assert false; return }
+    let cur = std.json.Cursor.new(std.bytes.of_str(std_json))
+    assert cur.index(0)?.field("action")?.field("type")?.as_str()? == "block"
+    let cur2 = std.json.Cursor.new(std.bytes.of_str(str_json))
+    assert cur2.index(0)?.field("action")?.field("type")?.as_str()? == "css-display-none"
+
+    // Strict cap mode rejects lists exceeding max_rules or max_json_bytes.
+    let tight_fail = CompileOptions {
+        include_built_in: true,
+        max_rules: 3,
+        max_json_bytes: MAX_JSON_BYTES,
+        truncate_on_cap: false,
+    }
+    assert compile_with_options(input, tight_fail) is .Err(CompileError.RuleLimitExceeded)
+
+    let byte_fail = CompileOptions {
+        include_built_in: true,
+        max_rules: MAX_RULES_PER_LIST,
+        max_json_bytes: 64,
+        truncate_on_cap: false,
+    }
+    assert compile_with_options(input, byte_fail) is .Err(CompileError.JsonByteLimitExceeded)
+
+    // Truncate mode keeps <= max_rules, ALWAYS preserves top-frame nav bypass last, and reports truncated count.
+    let tight_trunc = CompileOptions {
+        include_built_in: true,
+        max_rules: 3,
+        max_json_bytes: MAX_JSON_BYTES,
+        truncate_on_cap: true,
+    }
+    let .Ok(trunc_out) = compile_with_options(input, tight_trunc) else { assert false; return }
+    assert trunc_out.standard.len() == 3
+    assert trunc_out.strict.len() == 3
+    assert trunc_out.stats.truncated >= 6
+    let trunc_last = trunc_out.standard[trunc_out.standard.len() - 1]
+    assert parse_json_str(trunc_last, "action", "type")? == "ignore-previous-rules"
+    let trunc_ctx = parse_json_arr_strs(trunc_last, "trigger", "load-context")?
+    assert trunc_ctx.len() == 1 && trunc_ctx[0] == "top-frame"
+
+    // Custom list without built-ins works when non-empty, and rejects empty strict list.
+    let no_builtin = CompileOptions {
+        include_built_in: false,
+        max_rules: MAX_RULES_PER_LIST,
+        max_json_bytes: MAX_JSON_BYTES,
+        truncate_on_cap: false,
+    }
+    assert compile_with_options("||only-net.test^$$script\n", no_builtin) is .Err(CompileError.EmptyRuleList)
+    let .Ok(custom) = compile_with_options("||only-net.test^$$script\n##.banner\n", no_builtin) else {
+        assert false
+        return
+    }
+    assert custom.standard.len() == 2 && custom.strict.len() == 1
+}
+
+test "runtime domain matcher and packed DomainIndex match desktop filters semantics" {
+    assert match_domain("ads.example.com", "example.com")
+    assert match_domain("EXAMPLE.COM.", "example.com")
+    assert !match_domain("notexample.com", "example.com")
+    assert !match_domain("example.com.evil.test", "example.com")
+
+    assert valid_host(std.bytes.of_str("sub.doubleclick.net"))
+    assert !valid_host(std.bytes.of_str(""))
+    assert !valid_host(std.bytes.of_str("bad..host"))
+    assert !valid_host(std.bytes.of_str("UPPER.test"))
+
+    let idx = DomainIndex.from_lists(
+        ["doubleclick.net", "tracker.example.test"],
+        ["ok.tracker.example.test"],
+    )
+    // Third-party tracker blocked; subdomain blocked; first-party never blocked; allow overrides block.
+    assert idx.should_block("doubleclick.net", "news.example.org")
+    assert idx.should_block("ad.doubleclick.net", "news.example.org")
+    assert !idx.should_block("ad.doubleclick.net", "doubleclick.net")
+    assert idx.should_block("sub.tracker.example.test", "news.example.org")
+    assert !idx.should_block("ok.tracker.example.test", "news.example.org")
+    assert !idx.should_block("a.ok.tracker.example.test", "news.example.org")
+    assert !idx.should_block("notdoubleclick.net", "news.example.org")
+
+    // Direct packed API rejects malformed offsets cleanly without trapping.
+    let bad_offsets: Vec<u32> = [0u32, 999u32]
+    assert should_block_host(
+        std.bytes.of_str("doubleclick.net"),
+        std.bytes.of_str("news.example.org"),
+        idx.data,
+        bad_offsets,
+    ) == 0
+}
+
+test "path-prefix rules starting with slash split options while regex filters preserve internal anchors" {
+    let .Some(path_rule) = parse_network_rule("/presslabs.js$$script,~third-party") else {
+        assert false
+        return
+    }
+    assert path_rule.raw_pattern == "/presslabs.js"
+    assert path_rule.url_filter == "/presslabs\\.js"
+    assert path_rule.load_type == LoadType.FirstParty
+    assert path_rule.resource_mask == RES_SCRIPT
+
+    let .Some(regex_only) = parse_network_rule("/^https?:\\/\\/ads\\.example\\.test\\/[0-9]+\\.js$$/") else {
+        assert false
+        return
+    }
+    assert regex_only.url_filter == "^https?:\\/\\/ads\\.example\\.test\\/[0-9]+\\.js$$"
+    assert regex_only.resource_mask == 0
+
+    let .Some(regex_opts) = parse_network_rule("/^https?:\\/\\/ads\\.example\\.test\\/[0-9]+\\.js$$/$$script,third-party") else {
+        assert false
+        return
+    }
+    assert regex_opts.url_filter == "^https?:\\/\\/ads\\.example\\.test\\/[0-9]+\\.js$$"
+    assert regex_opts.resource_mask == RES_SCRIPT
+    assert regex_opts.load_type == LoadType.ThirdParty
+}

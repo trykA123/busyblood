@@ -1,5 +1,5 @@
 /// Single-value linear reply channel (`OneshotTx<T>` / `OneshotRx<T>`) (`caps: [.Fs, .Scheduler]` package ceiling).
-// blood-polyfill(0.0.26): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.27+ lands
+// blood-polyfill(0.0.28): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.29+ lands
 namespace basync
 
 /// Error returned when receiving from an `OneshotRx<T>`.

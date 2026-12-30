@@ -1,0 +1,135 @@
+/// Pure Blood omnibox input classifier (`caps: []`).
+namespace burl
+
+/// Classification of raw omnibox text input.
+@derive(Eq, Show)
+pub enum OmniboxKind {
+    Url { canonical: str }
+    Search { query: str }
+    Rejected
+}
+
+/// Validates that `s` is non-empty, `<= MAX_URL_BYTES`, and contains no control or bidi-override characters.
+pub fn is_valid_input(s: str) -> bool {
+    !s.is_empty() && s.len() <= MAX_URL_BYTES && !has_forbidden_url_char(s)
+}
+
+/// Parses an explicit web URL (`http` or `https`, non-empty host, no credentials, no backslashes).
+pub fn parse_web_url(raw: str) -> Option<ParsedUrl> {
+    if !is_valid_input(raw) || raw.contains("\\") {
+        return .None
+    }
+    let .Ok(u) = parse_url(raw) else { return .None }
+    if (u.scheme == "https" || u.scheme == "http") && !u.has_credentials {
+        .Some(u)
+    } else {
+        .None
+    }
+}
+
+priv fn first_ws_token(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' {
+        i += 1
+    }
+    s[0..i].clone()
+}
+
+priv fn split_authority_prefix(raw: str) -> str {
+    let b: [u8] = raw
+    let i: u64 = 0
+    while i < b.len() && b[i] != '/' && b[i] != '?' && b[i] != '#' {
+        i += 1
+    }
+    raw[0..i].clone()
+}
+
+priv fn all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let b: [u8] = s
+    for c in b {
+        if !is_ascii_digit(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_ascii_ws(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+/// Classifies raw omnibox input into a canonical URL (auto-upgrading domains to `https://` and
+/// loopback hosts to `http://`), a web search query, or `Rejected` (for forbidden schemes,
+/// credentials, local paths, or bidi/control characters).
+pub fn classify_omnibox(input: str) -> OmniboxKind {
+    let text = input.trim()
+    if !is_valid_input(text) {
+        return .Rejected
+    }
+    if text.contains("://") {
+        return match parse_web_url(text) {
+            .Some(u) => .Url { canonical: u.to_str() }
+            .None => .Rejected
+        }
+    }
+
+    let authority = split_authority_prefix(text)
+    if !authority.contains("@") && !contains_ascii_ws(authority) && !all_ascii_digits(authority) {
+        if parse_web_url("https://${text}") is .Some(u) {
+            let local_opt: Option<bool> = match u.host {
+                .Ipv4 { a, .. } => .Some(a == 127u8)
+                .Ipv6 { .. } => .Some(is_loopback_host(u.host_str))
+                .Domain { name } => {
+                    if name == "localhost" {
+                        .Some(true)
+                    } else if name.contains(".") && !name.starts_with(".") && !name.contains("..") {
+                        .Some(false)
+                    } else {
+                        .None
+                    }
+                }
+            }
+            if local_opt is .Some(is_local) {
+                let final_u = u
+                if is_local {
+                    final_u.scheme = "http"
+                    if final_u.port == .Some(80u16) {
+                        final_u.port = .None
+                    }
+                }
+                return .Url { canonical: final_u.to_str() }
+            }
+        }
+    }
+
+    // Never leak rejected URLs, credentials, local paths, or unsupported schemes to search.
+    let first = first_ws_token(text)
+    if text.contains("://") ||
+        first.starts_with("//") ||
+        first.starts_with("/") ||
+        first.contains("\\") ||
+        has_scheme_prefix(first) ||
+        (first.contains("@") && first.contains(":")) {
+        return .Rejected
+    }
+    .Search { query: text.clone() }
+}
+
+/// Builds a search engine URL by appending `?q=<encoded>` (or `&q=<encoded>`) to `base_search_url`.
+pub fn build_search_url(base_search_url: str, query: str) -> Option<str> {
+    let .Some(u) = parse_web_url(base_search_url) else { return .None }
+    let encoded = percent_encode_query_component(query)
+    let sep = if u.query.is_some() { "&" } else { "?" }
+    let full = "${u.to_str()}${sep}q=${encoded}"
+    if full.len() <= MAX_URL_BYTES { .Some(full) } else { .None }
+}

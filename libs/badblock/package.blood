@@ -1,0 +1,8 @@
+/// badblock: pure Blood ABP/EasyList parser, WebKit ContentRuleList compiler, and domain matcher.
+Package {
+    name: "badblock"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+}

@@ -11,7 +11,7 @@
 
 <p>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square"></a>
-  <a href="https://blood-lang.org"><img alt="Blood v0.0.26" src="https://img.shields.io/badge/blood-v0.0.26-dc2626?style=flat-square"></a>
+  <a href="https://blood-lang.org"><img alt="Blood v0.0.28" src="https://img.shields.io/badge/blood-v0.0.28-dc2626?style=flat-square"></a>
   <img alt="100% Pure Blood" src="https://img.shields.io/badge/100%25-pure_Blood-dc2626?style=flat-square">
   <img alt="24 Native CLIs" src="https://img.shields.io/badge/tools-24_native_CLIs-18181b?style=flat-square">
   <a href="https://github.com/trykA123/bloodykit"><img alt="13 Backend Libs" src="https://img.shields.io/badge/libs-13_backend_%2B_bui__tokens-18181b?style=flat-square"></a>
@@ -25,7 +25,7 @@
 ---
 
 > [!NOTE]
-> Written for Blood `v0.0.26` (pre-alpha). All **24 binaries** (23 agent tools plus the `busyblood` meta-binary), **13 backend workspace libraries** (`bcore`, `bjson`, `bcrypto`, `bstats`, `bsched`, `bseed`, `bio`, `blex`, `bwalk`, `basync`, `bmotion`, `bnet`, `btest`), and companion UI token library (`libs-ui/bui_tokens`) contain zero `.c`/`.h` source files in the repository, zero `.Net` capabilities, and compile-time capability confinement on every package. Looking for just the reusable pure-Blood libraries (plus UI motion and FX packages)? See the standalone mirror [`trykA123/bloodykit`](https://github.com/trykA123/bloodykit).
+> Written for Blood `v0.0.28` (pre-alpha). All **24 binaries** (23 agent tools plus the `busyblood` meta-binary), **13 backend workspace libraries** (`bcore`, `bjson`, `bcrypto`, `bstats`, `bsched`, `bseed`, `bio`, `blex`, `bwalk`, `basync`, `bmotion`, `bnet`, `btest`), and companion UI token library (`libs-ui/bui_tokens`) contain zero `.c`/`.h` source files in the repository, zero `.Net` capabilities, and compile-time capability confinement on every package. Looking for just the reusable pure-Blood libraries (plus UI motion and FX packages)? See the standalone mirror [`trykA123/bloodykit`](https://github.com/trykA123/bloodykit).
 
 ## Why busyblood?
 
@@ -127,7 +127,7 @@ lines=501 non_empty=501 unique=3 errors=3 warns=18 reduction_pct=99%
 
 ```sh
 $ busyblood --version --json
-{"name":"busyblood","version":"0.3.0","blood":"0.0.26","impl":"blood","arch":"x86_64"}
+{"name":"busyblood","version":"0.3.0","blood":"0.0.28","impl":"blood","arch":"x86_64"}
 
 $ busyblood for .jsonl --json
 {"ok":true,"query":".jsonl","tool":"bjsonl","category":"data","summary":"Streaming bounded-memory JSONL/NDJSON schema, top values, slice, and transcript audit","subcommands":["schema","info","inspect","top","slice","audit"],"example":"bjsonl audit transcript.jsonl --json"}
@@ -138,7 +138,7 @@ $ bslot status --json
 
 ## Get started
 
-Requires [Blood `v0.0.26`](https://blood-lang.org) (zero runtime dependencies):
+Requires [Blood `v0.0.28`](https://blood-lang.org) (zero runtime dependencies):
 
 ```sh
 git clone https://github.com/trykA123/busyblood.git && cd busyblood
@@ -233,7 +233,7 @@ cargo check --message-format=json 2>&1 | ./bin/blog diagnostics --top 20 --json
 
 Every one of the 24 binaries enforces the same non-interactive contract:
 
-- **Version metadata:** `-V`, `--version`, and `--version --json` (`{"name":"...","version":"0.3.0","blood":"0.0.26","impl":"blood","arch":"..."}`)
+- **Version metadata:** `-V`, `--version`, and `--version --json` (`{"name":"...","version":"0.3.0","blood":"0.0.28","impl":"blood","arch":"..."}`)
 - **Output budgets:** `--lines N`, `--max-bytes N`, `--quiet` (note: `-q` in `bimg` remains `--quality`; `--quiet` is long-form everywhere), and explicit `"truncated": true|false` in JSON envelopes without slicing valid JSON mid-object
 - **Unified JSON errors:** single-line `{"ok":false,"code":"...","message":"...","path":...}` on `stdout` (keeping `stderr` empty) for CLI/usage/TTY/I-O/parse failures while preserving existing domain JSON reports (`benv`, `bdiff`, `bsql`, `barc`, `blog`)
 - **Option & stream hygiene:** uniform `--` option termination, `--json=true|false` validation, non-TTY stdin guards, `inspect`/`info` aliases (`bsql`, `bpdf`, `bparq`, `bimg`, `bgguf`, `bbin`, `barc`, `bjsonl`, `bdeps`), and clean `EPIPE` exit
@@ -311,7 +311,7 @@ Thirteen zero-FFI backend workspace libraries under [`libs/`](libs/) plus one pu
 | [`libs/btest`](libs/btest) | `[]` (`test_deps` only) | Deterministic `test_sip_key()`, `FailingRandom`, `TtyStdio` fakes (0 bytes in release binaries) |
 | [`libs-ui/bui_tokens`](libs-ui/bui_tokens) | `[]` (companion workspace) | Night/Day `Palette` (sRGB + IEC 61966-2-1 linear-light `RgbaLinear`), opaque dividers, WCAG `contrast_ratio`, 16-color `AnsiPalette`, spacing/radius/type scales, interruptible springs, zero-frames-at-rest `FrameClock` |
 
-See [`libs/INDEX.md`](libs/INDEX.md), [`libs-ui/INDEX.md`](libs-ui/INDEX.md), and [`libs/POLYFILLS.md`](libs/POLYFILLS.md) for API catalogs and Blood `0.0.26` polyfill graduation checklists.
+See [`libs/INDEX.md`](libs/INDEX.md), [`libs-ui/INDEX.md`](libs-ui/INDEX.md), and [`libs/POLYFILLS.md`](libs/POLYFILLS.md) for API catalogs and Blood `0.0.28` polyfill graduation checklists.
 
 ## Capability confinement
 
@@ -362,7 +362,7 @@ Full 37-workload suite, 25-workflow 4-axis scorecard, and methodology live in [B
 
 ## Limitations
 
-- **Blood `v0.0.26` target**: Blood is pre-alpha; future compiler releases may adjust standard library APIs.
+- **Blood `v0.0.28` target**: Blood is pre-alpha; future compiler releases may adjust standard library APIs.
 - **Read-only by design**: Inspection tools (`bsql`, `bgit`, `barc`, `benv`, `bbin`, `bjsonl`, `bdeps`, `bwatch`) never mutate target repositories, databases, lockfiles, or archives.
 
 ## License

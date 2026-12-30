@@ -1,0 +1,7 @@
+/// burl: pure Blood WHATWG URL parser, host/IDNA/IPv4/IPv6 canonicalizer, relative resolver, and omnibox classifier.
+Package {
+    name: "burl"
+    src: "."
+    caps: []
+    test_caps: []
+}
