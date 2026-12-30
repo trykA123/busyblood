@@ -24,7 +24,8 @@ if [ ! -s "$CORPUS_DIR/sample.parquet" ] || [ ! -s "$CORPUS_DIR/sample.gguf" ] |
    [ ! -s "$CORPUS_DIR/cargo-diag.ndjson" ] || [ ! -s "$CORPUS_DIR/sample.svg" ] || \
    [ ! -s "$CORPUS_DIR/compose-services.yml" ] || [ ! -s "$CORPUS_DIR/sample.env" ] || \
    [ ! -s "$CORPUS_DIR/sample-doc.md" ] || [ ! -s "$CORPUS_DIR/sample.tar.gz" ] || \
-   [ ! -s "$CORPUS_DIR/diff-old.txt" ] || [ ! -s "$CORPUS_DIR/bench.db" ]; then
+   [ ! -s "$CORPUS_DIR/diff-old.txt" ] || [ ! -s "$CORPUS_DIR/bench.db" ] || \
+   [ ! -d "$CORPUS_DIR/bmap-repo/.git" ]; then
   ORACLE_BIN="${ORACLE_BIN_DIR:-$BIN_DIR}" \
     "$SCRIPT_DIR/gen-corpus.sh" "$CORPUS_DIR"
 fi
@@ -110,6 +111,29 @@ const DIST_TOOLS = [...ALL_TOOLS, "bjsonl", "bpty", "bdeps", "bwatch", "busybloo
 function sha256Hex(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
+
+function probeVersionJson(dir: string): { toolkit_version: string | null; blood_version: string | null } {
+  if (!dir) return { toolkit_version: null, blood_version: null };
+  for (const name of ["busyblood", "blog"]) {
+    const binPath = join(dir, name);
+    if (!existsSync(binPath)) continue;
+    const r = spawnSync(binPath, ["--version", "--json"], { encoding: "utf8" });
+    if (!r.error && r.status === 0 && r.stdout) {
+      try {
+        const j = JSON.parse(r.stdout.trim());
+        const tv = typeof j.version === "string" && j.version.length > 0 ? j.version : null;
+        const bv = typeof j.blood === "string" && j.blood.length > 0 ? j.blood : null;
+        if (tv || bv) return { toolkit_version: tv, blood_version: bv };
+      } catch {
+        // try fallback binary
+      }
+    }
+  }
+  return { toolkit_version: null, blood_version: null };
+}
+
+const candMeta = probeVersionJson(binDir);
+const oracleMeta = probeVersionJson(oracleDir);
 
 for (const t of DIST_TOOLS) {
   const p = join(binDir, t);
@@ -411,6 +435,11 @@ const payload = {
   label,
   git_head: gitHead,
   blood_version: bloodVersion,
+  host_blood_version: bloodVersion,
+  candidate_toolkit_version: candMeta.toolkit_version,
+  candidate_blood_version: candMeta.blood_version,
+  oracle_toolkit_version: oracleMeta.toolkit_version,
+  oracle_blood_version: oracleMeta.blood_version,
   corpus_sha256: corpusSha256,
   bin_dir: binDir,
   oracle_bin_dir: oracleDir || null,
@@ -432,10 +461,11 @@ const mdLines: string[] = [
   `# Benchmark Results: ${label}`,
   ``,
   `- Git HEAD: \`${gitHead}\``,
-  `- Blood version: \`${bloodVersion}\``,
+  `- Candidate version: \`toolkit=${candMeta.toolkit_version ?? "unknown"}, blood=${candMeta.blood_version ?? "unknown"}\``,
+  `- Host Blood version: \`${bloodVersion}\``,
   `- Corpus SHA-256: \`${corpusSha256}\``,
   `- Bin dir: \`${binDir}\``,
-  `- Oracle: \`${oracleDir || "none"}\``,
+  `- Oracle: \`${oracleDir ? `${oracleDir} (toolkit=${oracleMeta.toolkit_version ?? "unknown"}, blood=${oracleMeta.blood_version ?? "unknown"})` : "none"}\``,
   `- Timestamp (UTC): \`${payload.timestamp_utc}\``,
   `- Summary: total=${results.length} failed=${execFailures} parity_failed=${parityFailures}`,
   ``,

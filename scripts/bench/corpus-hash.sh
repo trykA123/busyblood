@@ -93,6 +93,11 @@ const bmapRepo = join(corpusDir, "bmap-repo");
 if (!existsSync(join(bmapRepo, ".gitignore"))) {
   fail("missing bmap-repo/.gitignore");
 }
+const bmapGit = join(bmapRepo, ".git");
+if (!existsSync(bmapGit) || !statSync(bmapGit).isDirectory()) {
+  fail("missing bmap-repo/.git directory");
+}
+hasher.update("bmap-dir:bmap-repo/.git:dir\n");
 const bmapFiles = collectFiles(bmapRepo, true);
 if (bmapFiles.length < 200) {
   fail(`bmap-repo incomplete (${bmapFiles.length} files, expected >= 200)`);

@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 /**
- * Unified 16-tool + 4-extension 4-Axis Head-to-Head Scorecard for busyblood.
+ * Unified 25-workflow 4-Axis Head-to-Head Scorecard for busyblood.
  * Measures Speed (median/p95 ms, peak RSS KiB, speedup), Tokens (bytes & BPE vs raw & strong),
  * Accuracy/Recall (%), and Precision/Zero-Leak (%).
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { buildScorecardCases, type EvalResult } from "./scorecard-cases.ts";
@@ -89,6 +89,45 @@ function medianOrNull(xs: number[]): number | null {
 /// Heavy-payload workflows: raw verbose control emits at least 64 KiB of stdout.
 const HEAVY_RAW_BYTES = 65536;
 
+function isExecutable(p: string): boolean {
+  try {
+    accessSync(p, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ensureMeasureRss(corpusDir: string): string {
+  const measureRssBin = join(corpusDir, "measure_rss");
+  if (isExecutable(measureRssBin)) return measureRssBin;
+
+  const measureRssSrc = join(import.meta.dir, "measure_rss.c");
+  if (existsSync(measureRssSrc)) {
+    mkdirSync(corpusDir, { recursive: true });
+    const cc = spawnSync(
+      "clang",
+      ["-O2", "-Wall", "-Wextra", "-Werror", measureRssSrc, "-o", measureRssBin],
+      { encoding: "utf8" },
+    );
+    if (cc.error || cc.status !== 0 || !isExecutable(measureRssBin)) {
+      console.error(
+        `[scorecard] ERROR: failed to compile ${measureRssSrc} -> ${measureRssBin}: ${(cc.stderr ?? String(cc.error ?? `rc=${cc.status}`)).trim()}`,
+      );
+      process.exit(1);
+    }
+    return measureRssBin;
+  }
+
+  const measureRssSh = join(import.meta.dir, "measure-rss.sh");
+  if (isExecutable(measureRssSh)) return measureRssSh;
+
+  console.error(
+    `[scorecard] ERROR: executable RSS helper missing (${measureRssBin}, ${measureRssSrc}, ${measureRssSh})`,
+  );
+  process.exit(1);
+}
+
 function measureCommand(
   label: string,
   cmd: string,
@@ -115,15 +154,28 @@ function measureCommand(
     if (r === 0) firstOut = res.stdout ?? Buffer.alloc(0);
   }
 
+  rmSync(rssTmpPath, { force: true });
+  const rssRes = spawnSync(measureRssBin, ["--out", rssTmpPath, "--quiet", "--", "sh", "-c", cmd], {
+    stdio: ["ignore", "ignore", "pipe"],
+    encoding: "utf8",
+  });
   let peakRss = -1;
-  if (existsSync(measureRssBin)) {
-    spawnSync(measureRssBin, ["--out", rssTmpPath, "--quiet", "--", "sh", "-c", cmd], { stdio: "ignore" });
+  const rssExitOk = !rssRes.error && allowedExit.includes(rssRes.status ?? -1);
+  if (rssExitOk && existsSync(rssTmpPath)) {
     try {
       const rd = JSON.parse(readFileSync(rssTmpPath, "utf8"));
-      peakRss = Number(rd.max_rss_kib ?? -1);
+      if (typeof rd?.max_rss_kib === "number" && Number.isInteger(rd.max_rss_kib) && rd.max_rss_kib > 0) {
+        peakRss = rd.max_rss_kib;
+      }
     } catch {
       peakRss = -1;
     }
+  }
+  if (!rssExitOk || !Number.isInteger(peakRss) || peakRss <= 0) {
+    console.error(
+      `[scorecard] ERROR: failed to measure peak RSS for '${label}' via ${measureRssBin} (rc=${rssRes.status ?? "err"}, rss=${peakRss}): ${(rssRes.stderr ?? "").trim()}`,
+    );
+    process.exit(1);
   }
 
   const text = firstOut.toString("utf8");
@@ -161,14 +213,14 @@ function parseOpts(argv: string[]) {
     else if (a === "--out" && i + 1 < argv.length) opts.outJson = argv[++i];
     else if (a === "--md" && i + 1 < argv.length) opts.outMd = argv[++i];
   }
-  if (!opts.outJson) opts.outJson = join(opts.corpusDir, "scorecard-v030.json");
-  if (!opts.outMd) opts.outMd = join(opts.corpusDir, "scorecard-v030.md");
+  if (!opts.outJson) opts.outJson = join(opts.corpusDir, "scorecard-v040.json");
+  if (!opts.outMd) opts.outMd = join(opts.corpusDir, "scorecard-v040.md");
   return opts;
 }
 
 function main(): void {
   const opts = parseOpts(process.argv.slice(2));
-  const measureRssBin = join(import.meta.dir, "measure-rss.sh");
+  const measureRssBin = ensureMeasureRss(opts.corpusDir);
   const rssTmp = join(opts.corpusDir, "rss-scorecard-tmp.json");
   const cases = buildScorecardCases(opts.binDir, opts.corpusDir);
 

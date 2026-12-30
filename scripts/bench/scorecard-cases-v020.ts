@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { makeRes, q, runSh, withTempDir, type WorkflowCase } from "./scorecard-cases.ts";
 
@@ -107,11 +107,29 @@ export function buildScorecardCasesV020(binDir: string, corpusDir: string): Work
         ];
         return makeRes(checks.filter(Boolean).length, checks.length, "Interactive --send/--wait + VT500 ANSI strip verified");
       },
-      verifyPrecision: (_out, bdir) => {
-        const r = runSh(`${q(join(bdir, "bpty"))} run --timeout 150 --json -- /bin/sh -c "exec sleep 10"`);
-        const j = r.stdout ? JSON.parse(r.stdout) : null;
-        return makeRes(r.rc === 124 && j?.timed_out === true && j?.ok === false ? 1 : 0, 1, "Timeout exits 124 and kills child");
-      },
+      verifyPrecision: (_out, bdir) =>
+        withTempDir((d) => {
+          const pidFile = join(d, "child.pid");
+          const r = runSh(
+            `${q(join(bdir, "bpty"))} run --timeout 150 --json -- /bin/sh -c ${q(`echo $$ > ${q(pidFile)}; exec sleep 5`)}`,
+          );
+          const j = r.stdout ? JSON.parse(r.stdout) : null;
+          let pid = 0;
+          let childDead = false;
+          if (existsSync(pidFile)) {
+            pid = Number(readFileSync(pidFile, "utf8").trim());
+            if (Number.isInteger(pid) && pid > 1) {
+              try {
+                process.kill(pid, 0);
+                childDead = false;
+              } catch (e: any) {
+                childDead = e?.code === "ESRCH";
+              }
+            }
+          }
+          const ok = r.rc === 124 && j?.timed_out === true && j?.ok === false && pid > 1 && childDead;
+          return makeRes(ok ? 1 : 0, 1, "Timeout exits 124 and kills child (ESRCH verified, 0 orphans)");
+        }),
     },
     {
       id: "bdeps_why",

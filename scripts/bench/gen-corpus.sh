@@ -500,7 +500,8 @@ if (need(bm60)) {
 
 // --- 8. bmap 200-file 13-language repo ---
 const bmapRepo = join(corpusDir, "bmap-repo");
-if (force || !existsSync(join(bmapRepo, ".gitignore"))) {
+if (force || !existsSync(join(bmapRepo, ".gitignore")) || !existsSync(join(bmapRepo, ".git"))) {
+  mkdirSync(join(bmapRepo, ".git"), { recursive: true });
   mkdirSync(join(bmapRepo, "src"), { recursive: true });
   mkdirSync(join(bmapRepo, "target"), { recursive: true });
   writeFileSync(join(bmapRepo, ".gitignore"), "target/\n*.ignored\n");

@@ -34,25 +34,26 @@ Coding agents waste most of their context window dumping raw logs, multi-megabyt
 `busyblood` replaces those multi-command dumps with **24 single-shot, non-interactive, fail-closed native binaries** (including a read-only capability-confined MCP stdio server `bmcp` and parallel polyfill/parity/caps auditor `bpoly`). Every executable returns compact text or `--json` designed to answer the next engineering question in one call without flooding the prompt.
 
 ```text
-Workload                        Raw / classic CLI              busyblood (single shot)
-------------------------------------------------------------------------------------------------
-14 MiB ANSI + JSONL build log   cat / rg  (~3.8M tokens)       blog triage       -> 12 lines  (3.9 ms)
-401-line agent transcript JSONL cat / jq  (unbounded dump)     bjsonl audit      -> adoption % (1.1 ms)
-9.6 MiB XML document stats      xmllint   (156 ms, 112 MiB)    bxml stats --json -> 4.5 MiB   (7.4 ms)
-50k-row SQLite DB orientation   sqlite3 .schema + 4 queries    bsql snap --json  -> 1 call    (1.6 ms)
-64-pkg Cargo.lock why-chain     cat / python3 tomllib BFS      bdeps why --json  -> 11.8x     (1.1 ms)
-Interactive PTY + VT500 screen  python3 pty + regex strip      bpty run --wait   -> 0 orphans (4.3 ms)
+Workload                        Raw / classic CLI              busyblood (single shot, P-core 0)
+-------------------------------------------------------------------------------------------------
+14 MiB ANSI + JSONL build log   cat / rg  (~2.89M tokens)      blog triage       -> top 20    (32.0 ms)
+401-line agent transcript JSONL cat / jq  (unbounded dump)     bjsonl audit      -> adoption % (2.1 ms)
+9.6 MiB XML document stats      xmllint   (157 ms, 103.8 MiB)  bxml stats --json -> 4.4 MiB   (11.9 ms)
+50k-row SQLite DB orientation   sqlite3 .schema + 4 queries    bsql snap --json  -> 1 call     (2.5 ms)
+64-pkg Cargo.lock why-chain     cat / python3 tomllib BFS      bdeps why --json  -> 13.5x      (1.6 ms)
+Interactive PTY + VT500 screen  python3 pty + regex strip      bpty run --wait   -> 0 orphans  (2.9 ms)
 Multi-agent build admission     unbounded cargo/blood builds   bslot run -- cmd  -> PSI+RAM cap, 0 OOM
-202-service Docker Compose      cat / yq  (leaks env values)   byq services      -> top 20, 0 leaks (1.1 ms)
-80 MiB .zip security audit      unzip -l  (no Zip-Slip check)  barc audit --json -> 2.7 MiB   (1.2 ms)
-.env vs .env.example drift      diff -u   (leaks secrets!)     benv diff --json  -> 0 leaks   (0.9 ms)
+202-service Docker Compose      cat / yq  (leaks env values)   byq services      -> top 20, 0 leaks (1.8 ms)
+500-file .tar.gz audit/inspect  bsdtar -tvf (no Zip-Slip chk)  barc inspect      -> 4.4 MiB    (1.8 ms)
+.env vs .env.example drift      diff -u   (leaks secrets!)     benv check --json -> 0 leaks    (1.7 ms)
 Visual QA diff & contrast       magick compare + manual calc   bimg diff / contrast -> JSON bbox + WCAG
 ```
 
-Across **25 head-to-head agent workflows** (`scripts/bench/scorecard.ts`):
-- **99.84%** aggregate estimated BPE token reduction vs raw commands (**83.07%** aggregate reduction vs tuned shell pipelines)
-- **22.69x** aggregate speedup vs raw workflows (**14.06x** vs tuned shell pipelines)
+Across **25 head-to-head agent workflows** (`scripts/bench/scorecard.ts`, Blood `v0.0.28`, pinned to P-core 0 via `taskset -c 0`):
+- **99.84%** aggregate estimated BPE token reduction vs raw commands (**83.66%** aggregate reduction vs tuned shell pipelines)
+- **25.41x** aggregate speedup vs raw workflows (**15.19x** vs tuned shell pipelines)
 - **100%** ground-truth recall and **100%** zero-leak precision
+- **1.0157x** 37-workload geomean vs `v0.3.0` (`Blood v0.0.26`) on P-core 0 (`37/37` `ok=true`, `28` oracle comparisons (`exact`/`json_superset`) + `9` semantic `self_check` validators, `parity_failed=0`)
 - **30.1 MiB** (`31.6 MB`, `31,585,200 B`) combined disk footprint for all 24 release binaries (`385/385` root Blood tests + `7/7` `libs-ui` tests, `249/249` `verify-caps.sh` checks across `40/40` root manifests, `16/16` `.Git` libs, `248/248` ratchet checks, `281/281` conformance checks)
 
 ## Architecture
@@ -344,24 +345,24 @@ Blood lets every package declare exact compile-time capabilities. In `busyblood`
 
 ## Benchmarks
 
-Selected highlights measured on Intel Core Ultra 5 245K (`hyperfine 2.0.0` / `scorecard.ts`, Blood `v0.0.26`):
+Selected highlights measured on Intel Core Ultra 5 245K pinned to P-core 0 (`taskset -c 0`, `scorecard.ts` / `hyperfine 2.0.0`, Blood `v0.0.28` `#de7e0ab5`, store vintage `#b6a0044a`):
 
 | Workload | Tool | Median (ms) | p95 (ms) | Peak RSS | Notes |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| 14 MiB ANSI+JSONL log triage | `blog` | **3.90** | 4.18 | 18.8 MiB | 99.91% approx-BPE drop vs raw |
-| 401-line agent transcript audit | `bjsonl` | **1.10** | 1.21 | 4.4 MiB | 99.03% approx-BPE drop vs raw, bounded streaming |
-| 64-pkg Cargo.lock why-chain | `bdeps` | **1.11** | 1.27 | 4.6 MiB | **11.8x faster** than `python3 tomllib` BFS |
-| Interactive PTY + VT500 screen | `bpty` | **4.26** | 5.82 | 4.6 MiB | **3.2x faster** than `python3 pty`, 0 orphans |
-| 9.6 MiB XML element stats | `bxml` | **7.44** | 12.32 | 4.5 MiB | **14.6x faster** than raw `xmllint` |
-| 50k-row SQLite DB snapshot | `bsql` | **1.56** | 1.73 | 8.1 MiB | Header + schema + counts + samples in 1 call (0 FFI) |
-| 4 MiB unified diff stat | `bdiff` | **2.07** | 2.47 | 11.8 MiB | 99.78% approx-BPE drop vs `diff -u` |
-| 32 MiB GGUF model header | `bgguf` | **1.00** | 1.05 | 4.4 MiB | Zero-copy mmap metadata inspection |
-| 2.8 MiB Parquet footer stats | `bparq` | **0.94** | 1.04 | 4.5 MiB | Exact O(RG) footer fast-path |
-| 202-service Compose graph | `byq` | **1.10** | 1.18 | 4.5 MiB | 90.33% token drop vs `yq` pipeline, 0/0 secret leaks |
-| 200-page PDF SIMD grep | `bpdf` | **1.39** | 1.40 | 4.5 MiB | 37.1x faster than `pdftotext` |
-| ELF64/AR ABI & ISA check | `bbin` | **0.99** | 1.06 | 4.5 MiB | Full GLIBC/RELR/ISA audit |
+| 14 MiB ANSI+JSONL log triage | `blog` | **32.01** | 32.34 | 17.1 MiB | 99.91% approx-BPE drop vs raw (5.84x faster than tuned pipeline; single-core pinned) |
+| 401-line agent transcript audit | `bjsonl` | **2.05** | 2.11 | 4.5 MiB | 98.52% approx-BPE drop vs raw, bounded streaming |
+| 64-pkg Cargo.lock why-chain | `bdeps` | **1.63** | 1.67 | 4.4 MiB | **13.53x faster** than `python3 tomllib` BFS |
+| Interactive PTY + VT500 screen | `bpty` | **2.85** | 2.90 | 4.5 MiB | **7.71x faster** than `python3 pty`, 0 orphans (`ESRCH` verified) |
+| 9.6 MiB XML element stats | `bxml` | **11.92** | 12.27 | 4.4 MiB | **13.16x faster** than raw `xmllint` (76.68x faster than `xq`) |
+| 50k-row SQLite DB snapshot | `bsql` | **2.51** | 2.59 | 7.9 MiB | Header + schema + counts + samples in 1 call (0 FFI) |
+| 3.07 MiB (50k-line) file diff stat | `bdiff` | **2.81** | 3.01 | 9.7 MiB | 99.74% approx-BPE drop vs `diff -u` (4.70x faster) |
+| 32 MiB GGUF model header | `bgguf` | **1.56** | 1.75 | 4.5 MiB | Zero-copy mmap metadata inspection (98.09% token drop) |
+| 2.8 MiB Parquet footer stats | `bparq` | **1.55** | 1.60 | 4.4 MiB | Exact O(RG) footer fast-path (97.47% token drop) |
+| 202-service Compose graph | `byq` | **1.75** | 1.78 | 4.5 MiB | 90.33% token drop vs `yq` pipeline (32.81x faster), 0/0 secret leaks |
+| 200-page PDF SIMD grep | `bpdf` | **2.11** | 2.16 | 4.4 MiB | **41.45x faster** than `pdftotext` (99.97% token drop) |
+| ELF64/AR ABI & ISA check | `bbin` | **1.51** | 1.61 | 4.5 MiB | Full GLIBC/RELR/ISA audit (98.44% token drop vs `readelf -aW`) |
 
-Full 37-workload suite, 25-workflow 4-axis scorecard, and methodology live in [BENCHMARKS.md](BENCHMARKS.md), [DESIGN_PRINCIPLES.md](DESIGN_PRINCIPLES.md), and [PROJECT_GOALS.md](PROJECT_GOALS.md).
+Full 37-workload suite (`1.0157x` geomean vs `v0.3.0` Blood `0.0.26`), 25-workflow 4-axis scorecard (`25.41x` vs raw, `15.19x` vs strong, `99.84%` token drop, `100%` recall/precision), and methodology live in [BENCHMARKS.md](BENCHMARKS.md), [DESIGN_PRINCIPLES.md](DESIGN_PRINCIPLES.md), and [PROJECT_GOALS.md](PROJECT_GOALS.md).
 
 ## Limitations
 
