@@ -383,7 +383,7 @@ for tool in $ALL_TOOLS; do
         esac
     done
 done
-if bun -e 'const fs=require("fs"); for (const ln of fs.readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean)) { const [t,s]=ln.split("\t"); const j=JSON.parse(s); if (j.name!==t||!j.version||j.blood!=="0.0.28"||j.impl!=="blood"||!j.arch) throw new Error(t+":"+s); }' "$VERSIONS_FILE"; then ok; else fail "version_json_schema" "invalid --version --json schema"; fi
+if bun -e 'const fs=require("fs"); const ms=[...fs.readFileSync(process.argv[2],"utf8").matchAll(/^[ \t]*pub[ \t]+const[ \t]+TOOLKIT_VERSION:[ \t]*str[ \t]*=[ \t]*"([^"]+)"[ \t]*$/gm)]; if (ms.length!==1||!ms[0][1]) throw new Error("expected exactly 1 TOOLKIT_VERSION in " + process.argv[2] + " (found " + ms.length + ")"); const expectedVersion=ms[0][1]; for (const ln of fs.readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean)) { const [t,s]=ln.split("\t"); const j=JSON.parse(s); if (j.name!==t||j.version!==expectedVersion||j.blood!=="0.0.28"||j.impl!=="blood"||!j.arch) throw new Error(t+":"+s+" (expected version "+expectedVersion+")"); }' "$VERSIONS_FILE" "$REPO_ROOT/libs/bcore/version.blood"; then ok; else fail "version_json_schema" "invalid --version --json schema or version mismatch"; fi
 
 ELAPSED_MS=$(( $(now_ms) - T_START ))
 if [ "$FAIL" -eq 0 ]; then

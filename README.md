@@ -7,14 +7,14 @@
 </picture>
 
 **The BusyBox of native CLIs for AI agents.**<br>
-24 capability-confined binaries (23 agent CLIs + `busyblood`), 13 zero-FFI backend libraries, and 1 pure UI token/motion library (`bui_tokens`) written in **100% pure [Blood](https://blood-lang.org)** (`v0.3.0`).
+24 capability-confined binaries (23 agent CLIs + `busyblood`), 16 zero-FFI backend libraries, and 1 pure UI token/motion library (`bui_tokens`) written in **100% pure [Blood](https://blood-lang.org)** (`v0.4.0`).
 
 <p>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square"></a>
   <a href="https://blood-lang.org"><img alt="Blood v0.0.28" src="https://img.shields.io/badge/blood-v0.0.28-dc2626?style=flat-square"></a>
   <img alt="100% Pure Blood" src="https://img.shields.io/badge/100%25-pure_Blood-dc2626?style=flat-square">
   <img alt="24 Native CLIs" src="https://img.shields.io/badge/tools-24_native_CLIs-18181b?style=flat-square">
-  <a href="https://github.com/trykA123/bloodykit"><img alt="13 Backend Libs" src="https://img.shields.io/badge/libs-13_backend_%2B_bui__tokens-18181b?style=flat-square"></a>
+  <a href="https://github.com/trykA123/bloodykit"><img alt="16 Backend Libs" src="https://img.shields.io/badge/libs-16_backend_%2B_bui__tokens-18181b?style=flat-square"></a>
   <img alt="Zero Net Caps" src="https://img.shields.io/badge/caps-zero_.Net-18181b?style=flat-square">
 </p>
 
@@ -25,7 +25,7 @@
 ---
 
 > [!NOTE]
-> Written for Blood `v0.0.28` (pre-alpha). All **24 binaries** (23 agent tools plus the `busyblood` meta-binary), **13 backend workspace libraries** (`bcore`, `bjson`, `bcrypto`, `bstats`, `bsched`, `bseed`, `bio`, `blex`, `bwalk`, `basync`, `bmotion`, `bnet`, `btest`), and companion UI token library (`libs-ui/bui_tokens`) contain zero `.c`/`.h` source files in the repository, zero `.Net` capabilities, and compile-time capability confinement on every package. Looking for just the reusable pure-Blood libraries (plus UI motion and FX packages)? See the standalone mirror [`trykA123/bloodykit`](https://github.com/trykA123/bloodykit).
+> Written for Blood `v0.0.28` (pre-alpha). All **24 binaries** (23 agent tools plus the `busyblood` meta-binary), **16 backend workspace libraries** (`bcore`, `bjson`, `bcrypto`, `bstats`, `bsched`, `bseed`, `bio`, `blex`, `bwalk`, `basync`, `bmotion`, `bhtml`, `burl`, `bnet`, `badblock`, `btest`), and companion UI token library (`libs-ui/bui_tokens`) contain zero `.c`/`.h` source files in the repository, zero `.Net` capabilities, and compile-time capability confinement on every package. Looking for just the reusable pure-Blood libraries (plus UI motion and FX packages)? See the standalone mirror [`trykA123/bloodykit`](https://github.com/trykA123/bloodykit).
 
 ## Why busyblood?
 
@@ -53,7 +53,7 @@ Across **25 head-to-head agent workflows** (`scripts/bench/scorecard.ts`):
 - **99.84%** aggregate estimated BPE token reduction vs raw commands (**83.07%** aggregate reduction vs tuned shell pipelines)
 - **22.69x** aggregate speedup vs raw workflows (**14.06x** vs tuned shell pipelines)
 - **100%** ground-truth recall and **100%** zero-leak precision
-- **31.3 MB** (`31,288,800 B`) combined disk footprint for all 24 release binaries (`357/357` root Blood tests + `7/7` `libs-ui` tests, `238` `verify-caps.sh` checks across `37/37` root manifests, `248/248` ratchet checks, `281/281` conformance checks)
+- **30.1 MiB** (`31.6 MB`, `31,585,200 B`) combined disk footprint for all 24 release binaries (`385/385` root Blood tests + `7/7` `libs-ui` tests, `249/249` `verify-caps.sh` checks across `40/40` root manifests, `16/16` `.Git` libs, `248/248` ratchet checks, `281/281` conformance checks)
 
 ## Architecture
 
@@ -78,7 +78,7 @@ flowchart LR
         sched["PSI/RAM Build Admission (0 OOM, Adaptive Jobs, cgroup v2)"]
     end
 
-    kit["bloodykit (13 backend libs + bui_tokens)"]
+    kit["bloodykit (16 backend libs + bui_tokens)"]
 
     in_data --> inspect
     in_code --> inspect
@@ -127,7 +127,7 @@ lines=501 non_empty=501 unique=3 errors=3 warns=18 reduction_pct=99%
 
 ```sh
 $ busyblood --version --json
-{"name":"busyblood","version":"0.3.0","blood":"0.0.28","impl":"blood","arch":"x86_64"}
+{"name":"busyblood","version":"0.4.0","blood":"0.0.28","impl":"blood","arch":"x86_64"}
 
 $ busyblood for .jsonl --json
 {"ok":true,"query":".jsonl","tool":"bjsonl","category":"data","summary":"Streaming bounded-memory JSONL/NDJSON schema, top values, slice, and transcript audit","subcommands":["schema","info","inspect","top","slice","audit"],"example":"bjsonl audit transcript.jsonl --json"}
@@ -143,7 +143,7 @@ Requires [Blood `v0.0.28`](https://blood-lang.org) (zero runtime dependencies):
 ```sh
 git clone https://github.com/trykA123/busyblood.git && cd busyblood
 
-# 1. Type-check, lint, test (357 root + 7 libs-ui tests), verify caps (238 checks), and test 13 .Git libs
+# 1. Type-check, lint, test (385 root + 7 libs-ui tests), verify caps (249 checks across 40 manifests), and test 16 .Git libs
 blood --frozen check && blood lint && blood test
 (cd libs-ui && blood check && blood lint && blood test)
 sh scripts/verify-caps.sh
@@ -233,7 +233,7 @@ cargo check --message-format=json 2>&1 | ./bin/blog diagnostics --top 20 --json
 
 Every one of the 24 binaries enforces the same non-interactive contract:
 
-- **Version metadata:** `-V`, `--version`, and `--version --json` (`{"name":"...","version":"0.3.0","blood":"0.0.28","impl":"blood","arch":"..."}`)
+- **Version metadata:** `-V`, `--version`, and `--version --json` (`{"name":"...","version":"0.4.0","blood":"0.0.28","impl":"blood","arch":"..."}`)
 - **Output budgets:** `--lines N`, `--max-bytes N`, `--quiet` (note: `-q` in `bimg` remains `--quality`; `--quiet` is long-form everywhere), and explicit `"truncated": true|false` in JSON envelopes without slicing valid JSON mid-object
 - **Unified JSON errors:** single-line `{"ok":false,"code":"...","message":"...","path":...}` on `stdout` (keeping `stderr` empty) for CLI/usage/TTY/I-O/parse failures while preserving existing domain JSON reports (`benv`, `bdiff`, `bsql`, `barc`, `blog`)
 - **Option & stream hygiene:** uniform `--` option termination, `--json=true|false` validation, non-TTY stdin guards, `inspect`/`info` aliases (`bsql`, `bpdf`, `bparq`, `bimg`, `bgguf`, `bbin`, `barc`, `bjsonl`, `bdeps`), and clean `EPIPE` exit
@@ -245,54 +245,54 @@ All 24 binaries are standalone Blood executables (`0` `.Net` across all 24 binar
 ### Meta, MCP & Discovery
 | Binary | Size | Purpose | Subcommands / Flags |
 | :--- | ---: | :--- | :--- |
-| **`busyblood`** | 290 KB | Self-contained discovery, cheatsheet, and extension/topic router (`caps: [.Env, .Stdio]`) | `--cheatsheet`, `--list`, `for <ext\|topic>` |
-| **`bmcp`** | 7.54 MB | Read-only capability-confined pure-Blood MCP JSON-RPC 2.0 stdio server (`7` in-process tools, zero `.Net`/`.Process`) | `--root`, `--list-tools`, `--max-bytes` |
+| **`busyblood`** | 294 KB | Self-contained discovery, cheatsheet, and extension/topic router (`caps: [.Env, .Stdio]`) | `--cheatsheet`, `--list`, `for <ext\|topic>` |
+| **`bmcp`** | 7.57 MB | Read-only capability-confined pure-Blood MCP JSON-RPC 2.0 stdio server (`7` in-process tools, zero `.Net`/`.Process`) | `--root`, `--list-tools`, `--max-bytes` |
 
 ### Logs, Code, Dependencies & Git
 | Binary | Size | Purpose | Subcommands / Flags |
 | :--- | ---: | :--- | :--- |
-| **`blog`** | 882 KB | SIMD ANSI strip, log deduplication, Cargo + Blood NDJSON diagnostics | `triage`, `strip`, `diagnostics` |
-| **`bmap`** | 1.01 MB | Parallel 13-language `.gitignore`-aware skeleton, stats & symbol-scoped search | `[PATH]`, `--stats`, `--focus`, `--pub-only` |
-| **`bgit`** | 1.38 MB | Read-only fail-closed Git & worktree snapshotter (`--assert-clean`, `--changed-hunks`, `--porcelain`) | `snap`, `status`, `log`, `diff` |
-| **`bdiff`** | 403 KB | Mmap structured unified diff, JSON stats (`--stat`, `--porcelain`) & metadata-first check | `diff`, `stat`, `check` |
-| **`bdeps`** | 1.01 MB | Cargo/Blood/npm lockfile dependency graph, why-chain, blast radius, SemVer dups & Tarjan cycles | `summary`/`info`/`inspect`, `why`, `impact`, `dups`, `cycles` |
-| **`bpoly`** | 1.20 MB | Parallel Blood polyfill graduation auditor, offline library SHA-256 hash-parity verifier & workspace capability auditor | `scan`, `parity`, `caps` |
+| **`blog`** | 887 KB | SIMD ANSI strip, log deduplication, Cargo + Blood NDJSON diagnostics | `triage`, `strip`, `diagnostics` |
+| **`bmap`** | 1.08 MB | Parallel 13-language `.gitignore`-aware skeleton, stats & symbol-scoped search | `[PATH]`, `--stats`, `--focus`, `--pub-only` |
+| **`bgit`** | 1.36 MB | Read-only fail-closed Git & worktree snapshotter (`--assert-clean`, `--changed-hunks`, `--porcelain`) | `snap`, `status`, `log`, `diff` |
+| **`bdiff`** | 406 KB | Mmap structured unified diff, JSON stats (`--stat`, `--porcelain`) & metadata-first check | `diff`, `stat`, `check` |
+| **`bdeps`** | 997 KB | Cargo/Blood/npm lockfile dependency graph, why-chain, blast radius, SemVer dups & Tarjan cycles | `summary`/`info`/`inspect`, `why`, `impact`, `dups`, `cycles` |
+| **`bpoly`** | 1.16 MB | Parallel Blood polyfill graduation auditor, offline library SHA-256 hash-parity verifier & workspace capability auditor | `scan`, `parity`, `caps` |
 
 ### Structured Data & Databases
 | Binary | Size | Purpose | Subcommands / Flags |
 | :--- | ---: | :--- | :--- |
-| **`bjsonl`** | 586 KB | Streaming bounded-memory JSONL/NDJSON schema, top values, slice & transcript telemetry audit | `schema`/`info`/`inspect`, `top`, `slice`, `audit` |
-| **`bsql`** | 4.38 MB | Zero-FFI read-only SQLite 3 + WAL inspector, snapshot, schema/row diff & query | `info`/`inspect`, `snap`, `diff`, `tables`, `schema`, `query` |
-| **`byq`** | 647 KB | YAML 1.2.2 -> JSON, path queries, merge-bomb guard & Compose services (`--top 20`, `--only-issues`, `--all`) | `json`, `get`, `keys`, `docs`, `check`, `services` |
-| **`bxml`** | 443 KB | Streaming XML 1.0 (+ fragment) -> JSON, tag/path/attr query, text & stats | `json`, `query`, `text`, `stats` |
-| **`bparq`** | 869 KB | Zero-copy mmap Apache Parquet schema, footer O(RG) stats & 128-bit sum | `info`/`inspect`, `schema`, `rowgroups`, `stats`, `sum` |
-| **`bgguf`** | 448 KB | Single-pass mmap GGUF v2/v3 inspector & VRAM / KV-cache fit calculator | `info`/`inspect`, `kv`, `tensors` |
+| **`bjsonl`** | 652 KB | Streaming bounded-memory JSONL/NDJSON schema, top values, slice & transcript telemetry audit | `schema`/`info`/`inspect`, `top`, `slice`, `audit` |
+| **`bsql`** | 4.41 MB | Zero-FFI read-only SQLite 3 + WAL inspector, snapshot, schema/row diff & query | `info`/`inspect`, `snap`, `diff`, `tables`, `schema`, `query` |
+| **`byq`** | 651 KB | YAML 1.2.2 -> JSON, path queries, merge-bomb guard & Compose services (`--top 20`, `--only-issues`, `--all`) | `json`, `get`, `keys`, `docs`, `check`, `services` |
+| **`bxml`** | 420 KB | Streaming XML 1.0 (+ fragment) -> JSON, tag/path/attr query, text & stats | `json`, `query`, `text`, `stats` |
+| **`bparq`** | 871 KB | Zero-copy mmap Apache Parquet schema, footer O(RG) stats & 128-bit sum | `info`/`inspect`, `schema`, `rowgroups`, `stats`, `sum` |
+| **`bgguf`** | 433 KB | Single-pass mmap GGUF v2/v3 inspector & VRAM / KV-cache fit calculator | `info`/`inspect`, `kv`, `tensors` |
 
 ### Interactive Automation, Watching & Scheduling
 | Binary | Size | Purpose | Subcommands / Flags |
 | :--- | ---: | :--- | :--- |
-| **`bpty`** | 1.46 MB | Headless PTY + VT500 runner with hard 60s timeout ceiling, ANSI sanitization & zero orphans | `run`, `--timeout`, `--send`, `--wait`, `--propagate-exit` |
-| **`bwatch`** | 653 KB | Bounded one-shot filesystem waiter with debounce coalescing, `.gitignore` & overflow reporting | `--once`, `--timeout`, `--debounce`, `--ignore`, `--no-gitignore` |
-| **`bslot`** | 919 KB | Adaptive Linux PSI/RAM-aware bucketed build slot scheduler & drop-in `cargo-slot` v2 (`systemd-run` cgroup v2 + fallback reaper) | `status`, `run`, `<CMD> [ARGS...]`, `--bucket`, `--ram-mb`, `--jobs` |
+| **`bpty`** | 1.44 MB | Headless PTY + VT500 runner with hard 60s timeout ceiling, ANSI sanitization & zero orphans | `run`, `--timeout`, `--send`, `--wait`, `--propagate-exit` |
+| **`bwatch`** | 652 KB | Bounded one-shot filesystem waiter with debounce coalescing, `.gitignore` & overflow reporting | `--once`, `--timeout`, `--debounce`, `--ignore`, `--no-gitignore` |
+| **`bslot`** | 935 KB | Adaptive Linux PSI/RAM-aware bucketed build slot scheduler & drop-in `cargo-slot` v2 (`systemd-run` cgroup v2 + fallback reaper) | `status`, `run`, `<CMD> [ARGS...]`, `--bucket`, `--ram-mb`, `--jobs` |
 
 ### Security, Binaries & Archives
 | Binary | Size | Purpose | Subcommands / Flags |
 | :--- | ---: | :--- | :--- |
-| **`benv`** | 796 KB | Zero-leak `.env` & TOML schema/shape/drift auditor (`--top 20`, `--only-issues`, `--all`) | `check`, `diff`, `layers` |
-| **`barc`** | 824 KB | Read-only streaming `tar`/`tar.gz`/`tar.zst`/`zip` inspector, security audit & bounded `cat` | `inspect`/`info`, `audit`, `cat` |
-| **`bbin`** | 566 KB | Zero-FFI ELF64 / PE32+ / Mach-O 64 / AR ABI, GLIBC, RELR & ISA auditor | `inspect`/`info`, `check`, `compare` |
+| **`benv`** | 843 KB | Zero-leak `.env` & TOML schema/shape/drift auditor (`--top 20`, `--only-issues`, `--all`) | `check`, `diff`, `layers` |
+| **`barc`** | 828 KB | Read-only streaming `tar`/`tar.gz`/`tar.zst`/`zip` inspector, security audit & bounded `cat` | `inspect`/`info`, `audit`, `cat` |
+| **`bbin`** | 557 KB | Zero-FFI ELF64 / PE32+ / Mach-O 64 / AR ABI, GLIBC, RELR & ISA auditor | `inspect`/`info`, `check`, `compare` |
 
 ### Docs, Diagrams & Media
 | Binary | Size | Purpose | Subcommands / Flags |
 | :--- | ---: | :--- | :--- |
-| **`bdoc`** | 685 KB | GFM Markdown TOC, surgical section slicer, table extractor & offline link check | `toc`, `slice`, `tables`, `check` |
-| **`bpdf`** | 615 KB | Mmap PDF metadata, page-range text, SIMD grep, split & merge | `info`/`inspect`, `text`, `grep`, `split`, `merge` |
-| **`bmermaid`** | 1.45 MB | Parallel Mermaid flowchart/sequence/state -> static SVG 1.1 renderer (`--deterministic`) | `check`, `render`, `extract-md` |
-| **`bimg`** | 2.23 MB | Mmap image `info`/`dims`, pixel `diff`, `sheet`, WCAG `contrast`, `resize`, `convert` (`--deterministic`) | `info`/`inspect`, `dims`, `diff`, `sheet`, `contrast`, `resize`, `convert` |
+| **`bdoc`** | 702 KB | GFM Markdown TOC, surgical section slicer, table extractor & offline link check | `toc`, `slice`, `tables`, `check` |
+| **`bpdf`** | 620 KB | Mmap PDF metadata, page-range text, SIMD grep, split & merge | `info`/`inspect`, `text`, `grep`, `split`, `merge` |
+| **`bmermaid`** | 1.59 MB | Parallel Mermaid flowchart/sequence/state -> static SVG 1.1 renderer (`--deterministic`) | `check`, `render`, `extract-md` |
+| **`bimg`** | 2.24 MB | Mmap image `info`/`dims`, pixel `diff`, `sheet`, WCAG `contrast`, `resize`, `convert` (`--deterministic`) | `info`/`inspect`, `dims`, `diff`, `sheet`, `contrast`, `resize`, `convert` |
 
 ## Libraries
 
-Thirteen zero-FFI backend workspace libraries under [`libs/`](libs/) plus one pure UI token and motion library under the separate zero-GPU workspace [`libs-ui/`](libs-ui/) - also published standalone (alongside `bui_motion` and `bui_fx`) with copy-pasteable `.Git` recipes at **[`trykA123/bloodykit`](https://github.com/trykA123/bloodykit)**. All 13 backend packages are `.Git`-importable and verified end-to-end by [`scripts/test-git-libs.sh`](scripts/test-git-libs.sh):
+Sixteen zero-FFI backend workspace libraries under [`libs/`](libs/) plus one pure UI token and motion library under the separate zero-GPU workspace [`libs-ui/`](libs-ui/) - also published standalone (alongside `bui_motion` and `bui_fx`) with copy-pasteable `.Git` recipes at **[`trykA123/bloodykit`](https://github.com/trykA123/bloodykit)**. All 16 backend packages are `.Git`-importable and verified end-to-end by [`scripts/test-git-libs.sh`](scripts/test-git-libs.sh):
 
 | Package | `caps` | What it provides |
 | :--- | :--- | :--- |
@@ -307,7 +307,10 @@ Thirteen zero-FFI backend workspace libraries under [`libs/`](libs/) plus one pu
 | [`libs/bwalk`](libs/bwalk) | `[.Fs]` | Deterministic sorted symlink-safe repo walker, `resolve_confined`, linear-time fnmatch globs, language/test classifiers, `O_NOFOLLOW` bounded reads |
 | [`libs/basync`](libs/basync) | `[.Fs, .Scheduler]` | Tokio-style `Notify`, `Oneshot`, `Watch`, `Broadcast`, writer-preferring `RwLock`, `Gate`, `OnceCell`, and ABA-safe non-blocking `Poll` + `Waker` + `TimerHeap` `Reactor` |
 | [`libs/bmotion`](libs/bmotion) | `[]` | Fixed-substep spring physics, liquid springs with capped overshoot and exact zero-frame rest snap, motion presets, reduced-motion snap, gooey bridges |
-| [`libs/bnet`](libs/bnet) | `[]` | Fail-closed public hostname and IPv4/IPv6 SSRF guards, raster magic validation rejecting SVG/HTML/XML/polyglots, bounded 16 KiB `<head>` icon href extraction |
+| [`libs/bhtml`](libs/bhtml) | `[]` | Bounded HTML entity decoding (named/decimal/hex rejecting NUL/surrogates/out-of-range) and bounded tag/attribute scanning with comment/script/style skipping |
+| [`libs/burl`](libs/burl) | `[]` | WHATWG URL parsing, IPv4/IPv6 canonicalization, RFC 3492 IDNA Punycode, dot-segment normalization, relative URL resolution, tuple `Origin`, percent codecs, and omnibox classification |
+| [`libs/bnet`](libs/bnet) | `[]` | Fail-closed public hostname and IPv4/IPv6 SSRF guards, raster magic validation rejecting SVG/HTML/XML/polyglots, bounded 16 KiB `<head>` icon href extraction, HTTP/1.1 + chunked parsing, and SSRF-safe redirect-hop validation |
+| [`libs/badblock`](libs/badblock) | `[]` | Pure ABP/EasyList parsing, WebKit `ContentRuleList` JSON compilation with regex safety checks, and fast domain-index host matching |
 | [`libs/btest`](libs/btest) | `[]` (`test_deps` only) | Deterministic `test_sip_key()`, `FailingRandom`, `TtyStdio` fakes (0 bytes in release binaries) |
 | [`libs-ui/bui_tokens`](libs-ui/bui_tokens) | `[]` (companion workspace) | Night/Day `Palette` (sRGB + IEC 61966-2-1 linear-light `RgbaLinear`), opaque dividers, WCAG `contrast_ratio`, 16-color `AnsiPalette`, spacing/radius/type scales, interruptible springs, zero-frames-at-rest `FrameClock` |
 
@@ -317,24 +320,24 @@ See [`libs/INDEX.md`](libs/INDEX.md), [`libs-ui/INDEX.md`](libs-ui/INDEX.md), an
 
 Blood lets every package declare exact compile-time capabilities. In `busyblood`:
 
-- **37 / 37** root workspace manifests (`24` tools + `13` backend libs) plus `libs-ui/bui_tokens` declare exact single `caps: [...]` and narrow `Dep.caps` subset ceilings
+- **40 / 40** root workspace manifests (`24` tools + `16` backend libs) plus `libs-ui/bui_tokens` declare exact single `caps: [...]` and narrow `Dep.caps` subset ceilings
 - **`busyblood`** itself is confined to `caps: [.Env, .Stdio]` (zero `.Fs`, zero `.Net`, zero `.Process`)
-- **0** packages grant `.Net` across all 24 binaries and 14 workspace libraries
+- **0** packages grant `.Net` across all 24 binaries and 17 workspace libraries
 - **`.Process`** is permitted strictly on `tools/bpty` and `tools/bslot` (zero other tools or libs)
 - **`.Clock`** is permitted strictly on `tools/bpty`, `tools/bslot`, `tools/bwatch`, `tools/bsql`, and `tools/bmcp`
 - **FFI hygiene**: zero `ffi:`/`allow_ffi` in `libs/*` or `libs-ui/*`; zero C source files in `busyblood`; at most empty `ffi: Ffi {}` on `bpty`/`bwatch` for `std.os.Libc`; `allow_ffi: true` strictly allowlisted to locked upstream `.Blood` packages (`diff`, `walk`, `git`, `pty`, `watch`)
 - **0** production files call `provide { std.sys.Host }`
 
 <details>
-<summary>Verification & ratchet proof summary (364 tests, 238 cap checks, 248 ratchet checks, 281 conformance checks)</summary>
+<summary>Verification & ratchet proof summary (392 tests, 249 cap checks, 16/16 .Git libs, 248 ratchet checks, 281 conformance checks)</summary>
 
 | Gate | Command | Verified Result |
 | :--- | :--- | :--- |
-| **Root Type-check, Lint & Tests** | `blood --frozen check && blood lint && blood test` | `357 / 357` passed, `0` lint findings |
+| **Root Type-check, Lint & Tests** | `blood --frozen check && blood lint && blood test` | `385 / 385` passed, `0` lint findings |
 | **UI Companion Workspace** | `(cd libs-ui && blood check && blood lint && blood test)` | `7 / 7` passed, `0` lint findings |
-| **Capability & Negative Proofs** | `sh scripts/verify-caps.sh` | `238` checks across `37 / 37` manifests, including negative `blood check` rejections of `.Fs`, `.Net`, `.Process` |
-| **External `.Git` Library Proof** | `sh scripts/test-git-libs.sh` | `13 / 13` backend `.Git` deps + standalone transitive `bio` & `bstats` lock, check, lint (`0`), and test |
-| **Binary Ratchet Gate** | `sh scripts/bench/ratchet-check.sh ./bin` | `248 / 248` checks (`31.3 MB` combined footprint, `--version --json`, security & adversarial vectors) |
+| **Capability & Negative Proofs** | `sh scripts/verify-caps.sh` | `249 / 249` checks across `40 / 40` manifests, including negative `blood check` rejections of `.Fs`, `.Net`, `.Process` |
+| **External `.Git` Library Proof** | `sh scripts/test-git-libs.sh` | `16 / 16` backend `.Git` deps + standalone transitive `bio`, `bstats`, & `bnet` lock, check, lint (`0`), and test |
+| **Binary Ratchet Gate** | `sh scripts/bench/ratchet-check.sh ./bin` | `248 / 248` checks (`30.1 MiB` / `31.6 MB` combined footprint, `--version --json`, security & adversarial vectors) |
 | **CLI Conformance Suite** | `sh scripts/conformance-check.sh ./bin` | `281 / 281` checks across all 24 binaries |
 
 </details>

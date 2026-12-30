@@ -30,7 +30,7 @@ Companion catalogs:
 ### Import Constraints (`.Path` Local vs `.Git` Public)
 
 - **Inside this workspace (`tools/*`):** use relative `.Path` imports (`../../libs/<pkg>` from `tools/<tool>/package.blood`) with explicit narrow `caps` matching the table above.
-- **External repos via `.Git` (`v0.3.0+`):** ALL 16 libraries (`bcore`, `bjson`, `bcrypto`, `bstats`, `bsched`, `bseed`, `bio`, `blex`, `bwalk`, `basync`, `bmotion`, `bhtml`, `burl`, `bnet`, `badblock`, `btest`) are 100% `.Git`-importable using `source: .Git { url: "https://github.com/trykA123/busyblood.git", tag: "v0.3.0", path: "libs/<pkg>" }` (or `rev: "<commit-sha>"`). Importing `bio`, `bsched`, `bstats`, or `bnet` automatically resolves transitive workspace siblings (`bcore`, `bjson`, `bcrypto`, `bhtml`, `burl`) at the same commit. External local repos on the same host can also use `.Path` (relative path or checkout pointed to by `$BLOOD_LIBS`).
+- **External repos via `.Git` (`v0.4.0+`):** ALL 16 libraries (`bcore`, `bjson`, `bcrypto`, `bstats`, `bsched`, `bseed`, `bio`, `blex`, `bwalk`, `basync`, `bmotion`, `bhtml`, `burl`, `bnet`, `badblock`, `btest`) are 100% `.Git`-importable using `source: .Git { url: "https://github.com/trykA123/busyblood.git", tag: "v0.4.0", path: "libs/<pkg>" }` (or `rev: "<commit-sha>"`). Importing `bio`, `bsched`, `bstats`, or `bnet` automatically resolves transitive workspace siblings (`bcore`, `bjson`, `bcrypto`, `bhtml`, `burl`) at the same commit. External local repos on the same host can also use `.Path` (relative path or checkout pointed to by `$BLOOD_LIBS`).
 - **Blood `v0.0.28` `.Git` Library Authoring Rules (MANDATORY for `libs/*`):**
   1. **No ambient machine probes in `libs/*`:** Blood `v0.0.28` rejects ambient `std.os.host_arch_raw()` / `host_cpu` calls at `service_wiring` inside `.Git` dependencies. Pass host-probed values in explicitly (for example, pure `cpu_arch_name(Option<std.os.CpuArch>)` + `arch: str` parameter in `bcore/version.blood`) so pure libs stay 100% `caps: []`.
   2. **Bare sibling `Dep` declarations in `libs/*/package.blood`:** never use relative `source: .Path { path: "../..." }` inside `libs/*/package.blood` (`deps` or `test_deps`), because `blood pkg lock` rejects relative `.Path` deps inside external `.Git` packages (`external package dependencies must use locked names, not paths`). Use bare `Dep { name: "bcore", caps: [] }` so both local workspaces and external `.Git` consumers lock cleanly.
@@ -49,7 +49,7 @@ Before writing any utility function or CLI helper in a Blood tool, check in stri
    - FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, `ct_eq`, SplitMix64 / Xoshiro256** PRNG -> use `bcrypto`
    - Lanczos `ln_gamma`, Lentz incomplete beta, Clopper-Pearson upper bound, paired task-cluster bootstrap, exact/MC sign-flip test, Holm-Bonferroni step-down -> use `bstats`
    - `CliErrorJson` / `ErrorJson` -> use `bjson` (and `bio.emit_cli_error`)
-   - `--version` / `-V` / `--version --json` version structs (`"blood":"0.0.26"`) -> use `bcore.format_version_output` + `bcore.scan_version_flag`
+   - `--version` / `-V` / `--version --json` version structs (`"blood":"0.0.28"`) -> use `bcore.format_version_output` + `bcore.scan_version_flag`
    - OS-seeded SipHash keys / `SecureMap` wrappers (`os_sip_key`, `secure_map_seeded`) -> use `bseed`
    - `ArgCursor`, `OutputBudget`, `cap_utf8`, `ScanStatus` -> use `bcore`
    - bounded mmap / 0-byte `/proc/*` probing / broken-pipe-safe stdout / non-TTY stdin -> use `bio`
@@ -67,7 +67,7 @@ Before writing any utility function or CLI helper in a Blood tool, check in stri
 
 **Trigger:** promote a helper or contract primitive into `libs/*` whenever either:
 - It is reused (or needed) across `>= 2` Blood tools or repos, OR
-- It establishes a new Blood `v0.0.26` safety or CLI contract primitive (for example: uniform `--version --json`, `CliErrorJson`, `OutputBudget`, fail-closed OS entropy, or bounded `/proc/*` probing).
+- It establishes a new Blood `v0.0.28` safety or CLI contract primitive (for example: uniform `--version --json`, `CliErrorJson`, `OutputBudget`, fail-closed OS entropy, or bounded `/proc/*` probing).
 
 **Extraction steps:**
 1. Add the primitive to the narrowest matching library under `libs/<pkg>/`, preserving zero FFI and minimal `caps` (`[]` for `bcore`/`bjson`/`bcrypto`/`bstats`/`bsched`/`blex`/`bmotion`/`bhtml`/`burl`/`bnet`/`badblock`/`btest`, `[.Random]` for `bseed`, `[.Fs]` for `bwalk`, `[.Fs, .Stdio]` for `bio`, `[.Fs, .Scheduler]` for `basync`).
