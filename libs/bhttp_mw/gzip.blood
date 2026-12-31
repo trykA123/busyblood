@@ -1,0 +1,267 @@
+/// Pure Blood `Accept-Encoding: gzip` negotiation and response compression helper (`std.compress.gzip`, `caps: []`).
+namespace bhttp_mw
+
+/// Policy bounds for HTTP response gzip compression.
+@derive(Copy, Eq, Show)
+pub struct GzipOptions {
+    pub min_bytes: u64
+    pub level: u8
+    pub max_input_bytes: u64
+    pub max_output_bytes: u64
+}
+
+/// Default gzip compression options (min 256 B, level 4, max 16 MiB in/out).
+pub fn GzipOptions.default() -> GzipOptions {
+    GzipOptions {
+        min_bytes: 256u64,
+        level: 4u8,
+        max_input_bytes: 16777216u64,
+        max_output_bytes: 16777216u64,
+    }
+}
+
+/// Result of attempting to gzip-compress an HTTP response body.
+@derive(Eq, Show)
+pub struct GzipOutcome {
+    pub body: Vec<u8>
+    pub compressed: bool
+    pub content_encoding: Option<str>
+    pub vary_accept_encoding: bool
+}
+
+priv fn parse_q_positive(raw: [u8]) -> Option<bool> {
+    let s: u64 = 0
+    let e = raw.len()
+    while s < e && is_ows(raw[s]) { s += 1 }
+    while e > s && is_ows(raw[e - 1]) { e -= 1 }
+    if e <= s {
+        return .None
+    }
+    if raw[s] == '1' {
+        if s + 1 == e {
+            return .Some(true)
+        }
+        if raw[s + 1] != '.' || e - s > 5 {
+            return .None
+        }
+        for k in (s + 2)..e {
+            if raw[k] != '0' {
+                return .None
+            }
+        }
+        return .Some(true)
+    }
+    if raw[s] == '0' {
+        if s + 1 == e {
+            return .Some(false)
+        }
+        if raw[s + 1] != '.' || e - s > 5 {
+            return .None
+        }
+        let nonzero = false
+        for k in (s + 2)..e {
+            let c = raw[k]
+            if c < '0' || c > '9' {
+                return .None
+            }
+            if c != '0' {
+                nonzero = true
+            }
+        }
+        return .Some(nonzero)
+    }
+    .None
+}
+
+priv fn parse_item_positive(params: [u8]) -> bool {
+    if params.is_empty() {
+        return false
+    }
+    let saw_q = false
+    let i: u64 = 0
+    while true {
+        let semi = i
+        while semi < params.len() && params[semi] != ';' {
+            semi += 1
+        }
+        if semi == i {
+            return false
+        }
+        let eq: Option<u64> = .None
+        for k in i..semi {
+            if params[k] == '=' {
+                eq = .Some(k)
+                break
+            }
+        }
+        let .Some(ep) = eq else {
+            return false
+        }
+        let ks = i
+        let ke = ep
+        while ks < ke && is_ows(params[ks]) { ks += 1 }
+        while ke > ks && is_ows(params[ke - 1]) { ke -= 1 }
+        if !ascii_eq_ci(params[ks..ke], "q") || saw_q {
+            return false
+        }
+        saw_q = true
+        let q_ok = parse_q_positive(params[(ep + 1)..semi]) ?? false
+        if !q_ok {
+            return false
+        }
+        if semi >= params.len() {
+            break
+        }
+        i = semi + 1
+        if i >= params.len() {
+            return false
+        }
+    }
+    saw_q
+}
+
+/// Parses an RFC 9110 `Accept-Encoding` header and returns true when `gzip` is acceptable (`q > 0`).
+/// An explicit `gzip;q=0` overrides both `*` and any duplicate `gzip` token.
+pub fn accepts_gzip(accept_encoding: str) -> bool {
+    let b: [u8] = accept_encoding
+    let explicit: Option<bool> = .None
+    let saw_zero_explicit = false
+    let wildcard: Option<bool> = .None
+    let i: u64 = 0
+    while i < b.len() {
+        let comma = i
+        while comma < b.len() && b[comma] != ',' {
+            comma += 1
+        }
+        let semi = i
+        while semi < comma && b[semi] != ';' {
+            semi += 1
+        }
+        let ns = i
+        let ne = semi
+        while ns < ne && is_ows(b[ns]) { ns += 1 }
+        while ne > ns && is_ows(b[ne - 1]) { ne -= 1 }
+        if ne > ns {
+            let ok = if semi < comma { parse_item_positive(b[(semi + 1)..comma]) } else { true }
+            if ascii_eq_ci(b[ns..ne], "gzip") {
+                if !ok {
+                    saw_zero_explicit = true
+                }
+                explicit = .Some(ok)
+            } else if b[ns..ne].len() == 1 && b[ns] == '*' {
+                wildcard = .Some(ok)
+            }
+        }
+        i = if comma < b.len() { comma + 1 } else { b.len() }
+    }
+    if saw_zero_explicit {
+        return false
+    }
+    match explicit {
+        .Some(v) => v
+        .None => wildcard ?? false
+    }
+}
+
+priv fn ends_with_ci(bytes: [u8], suffix: str) -> bool {
+    let sb: [u8] = suffix
+    if bytes.len() < sb.len() {
+        return false
+    }
+    ascii_eq_ci(bytes[(bytes.len() - sb.len())..bytes.len()], suffix)
+}
+
+priv fn starts_with_ci(bytes: [u8], prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if bytes.len() < pb.len() {
+        return false
+    }
+    ascii_eq_ci(bytes[0..pb.len()], prefix)
+}
+
+/// Returns true for text/JSON/XML/JS/SVG/subtitle MIME types that benefit from gzip compression.
+pub fn is_compressible_content_type(content_type: str) -> bool {
+    let b: [u8] = content_type
+    let end = b.len()
+    for k in 0..b.len() {
+        if b[k] == ';' {
+            end = k
+            break
+        }
+    }
+    let s: u64 = 0
+    while s < end && is_ows(b[s]) { s += 1 }
+    while end > s && is_ows(b[end - 1]) { end -= 1 }
+    let mime = b[s..end]
+    if mime.is_empty() {
+        return false
+    }
+    if starts_with_ci(mime, "text/") {
+        return true
+    }
+    if ascii_eq_ci(mime, "application/json") ||
+        ascii_eq_ci(mime, "application/xml") ||
+        ascii_eq_ci(mime, "application/javascript") ||
+        ascii_eq_ci(mime, "application/x-www-form-urlencoded") ||
+        ascii_eq_ci(mime, "application/x-subrip") ||
+        ascii_eq_ci(mime, "image/svg+xml") {
+        return true
+    }
+    starts_with_ci(mime, "application/") && (ends_with_ci(mime, "+json") || ends_with_ci(mime, "+xml"))
+}
+
+/// Compresses `body` with `std.compress.gzip.compress_level` when negotiated, compressible, within bounds,
+/// and strictly smaller than the uncompressed payload.
+pub fn maybe_gzip_response(
+    accept_encoding: str,
+    content_type: str,
+    body: [u8],
+    opts: GzipOptions,
+) -> GzipOutcome {
+    let compressible = is_compressible_content_type(content_type)
+    let eligible_size = body.len() >= opts.min_bytes && body.len() <= opts.max_input_bytes
+    if !compressible || !eligible_size {
+        return GzipOutcome {
+            body: body.to_vec(),
+            compressed: false,
+            content_encoding: .None,
+            vary_accept_encoding: false,
+        }
+    }
+    if !accepts_gzip(accept_encoding) {
+        return GzipOutcome {
+            body: body.to_vec(),
+            compressed: false,
+            content_encoding: .None,
+            vary_accept_encoding: true,
+        }
+    }
+    let gz = std.compress.gzip.compress_level(body, opts.level)
+    if gz.len() < body.len() && gz.len() <= opts.max_output_bytes {
+        GzipOutcome {
+            body: gz,
+            compressed: true,
+            content_encoding: .Some("gzip"),
+            vary_accept_encoding: true,
+        }
+    } else {
+        GzipOutcome {
+            body: body.to_vec(),
+            compressed: false,
+            content_encoding: .None,
+            vary_accept_encoding: true,
+        }
+    }
+}
+
+/// Bounded gzip decompression helper over `std.compress.gzip.decompress`.
+pub fn decompress_gzip_bounded(input: [u8], max_out: u64) -> Option<Vec<u8>> {
+    let out = std.compress.gzip.decompress(input, max_out) catch {
+        std.compress.gzip.Error.BadMagic |
+        std.compress.gzip.Error.Corrupt |
+        std.compress.gzip.Error.Truncated |
+        std.compress.gzip.Error.ChecksumMismatch |
+        std.compress.gzip.Error.OutputTooLarge => return .None
+    }
+    .Some(out)
+}

@@ -1,0 +1,10 @@
+/// bproxy: pure Blood sans-I/O SOCKS5h (RFC 1928/1929), HTTP CONNECT framing/parser, proxy URL parser, and NO_PROXY matcher.
+Package {
+    name: "bproxy"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "burl", caps: [] }
+    ]
+}

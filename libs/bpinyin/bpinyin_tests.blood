@@ -1,0 +1,48 @@
+/// Unit tests for `libs/bpinyin` (`caps: []`).
+namespace bpinyin
+
+test "lookup_pinyin, to_pinyin, and to_pinyin_initials transliterate media titles" {
+    assert table_len() >= 300u64
+    assert lookup_pinyin(0x661Fu32) == .Some("xing")
+    assert lookup_pinyin(0x9645u32) == .Some("ji")
+    assert lookup_pinyin(0x7A7Fu32) == .Some("chuan")
+    assert lookup_pinyin(0x8D8Au32) == .Some("yue")
+    assert lookup_pinyin(0x4E00u32) == .Some("yi")
+    assert lookup_pinyin(0x0041u32) == .None
+
+    assert has_cjk("星际穿越")
+    assert !has_cjk("Interstellar")
+
+    assert to_pinyin("星际穿越") == "xing ji chuan yue"
+    assert to_pinyin_initials("星际穿越") == "xjcy"
+    assert to_pinyin("电影 2024") == "dian ying 2024"
+    assert to_pinyin_initials("星际穿越 4K") == "xjcy4"
+    assert to_pinyin("黑") == "黑"
+}
+
+test "fold_latin and search_fold normalize European accents, fullwidth, and CJK punctuation" {
+    assert search_fold("Amélie") == "amelie"
+    assert search_fold("Ame\u{0301}lie") == "amelie"
+    assert matches_pinyin_query("Ame\u{0301}lie", "Amélie")
+    assert search_fold("女") == search_fold("nü")
+    assert search_fold("nǚ") == "nu"
+    assert matches_pinyin_query("女", "nǚ")
+    assert search_fold("ǎěǐǒǔǜ") == "aeiouu"
+    assert matches_pinyin_query("旅", "lü")
+    assert search_fold("Café \u{2014} Über\u{00A0}Straße") == "cafe uber strasse"
+    assert search_fold("Ｎｅｏ：星际穿越！") == "neo xing ji chuan yue"
+    assert search_fold("  The   Matrix：Reloaded  ") == "the matrix reloaded"
+    assert search_fold("Léon: The Professional") == "leon the professional"
+}
+
+test "matches_pinyin_query matches direct, folded, compact pinyin, and initials" {
+    assert matches_pinyin_query("星际穿越", "xingji")
+    assert matches_pinyin_query("星际穿越", "xing ji")
+    assert matches_pinyin_query("星际穿越", "xjcy")
+    assert matches_pinyin_query("星际穿越", "星际")
+    assert !matches_pinyin_query("星际穿越", "liulang")
+    assert matches_pinyin_query("Amélie", "amelie")
+    assert matches_pinyin_query("《盗梦空间》", "dmkj")
+    assert matches_pinyin_query("《盗梦空间》", "daomeng")
+    assert matches_pinyin_query("anything", "   ")
+}

@@ -1,0 +1,245 @@
+/// Pure Blood CORS origin/method/header policy evaluator and preflight header generator (`caps: []`).
+namespace bhttp_mw
+
+/// Single HTTP response header emitted by CORS middleware.
+@derive(Eq, Show)
+pub struct CorsHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Configurable CORS policy (never emits `*` together with `Access-Control-Allow-Credentials: true`).
+@derive(Eq, Show)
+pub struct CorsPolicy {
+    pub allowed_origins: Vec<str>
+    pub allow_any_origin: bool
+    pub allowed_methods: Vec<str>
+    pub allowed_headers: Vec<str>
+    pub exposed_headers: Vec<str>
+    pub allow_credentials: bool
+    pub max_age_secs: Option<u64>
+}
+
+/// Result of evaluating a CORS actual or preflight request.
+@derive(Eq, Show)
+pub enum CorsDecision {
+    Allow { headers: Vec<CorsHeader> }
+    Deny
+}
+
+/// Returns a restrictive same-origin-only CORS policy.
+pub fn CorsPolicy.restrictive() -> CorsPolicy {
+    CorsPolicy {
+        allowed_origins: [],
+        allow_any_origin: false,
+        allowed_methods: ["GET", "HEAD", "POST", "OPTIONS"],
+        allowed_headers: ["Content-Type"],
+        exposed_headers: [],
+        allow_credentials: false,
+        max_age_secs: .Some(600u64),
+    }
+}
+
+/// Returns a permissive credential-free CORS policy (`*`).
+pub fn CorsPolicy.permissive() -> CorsPolicy {
+    CorsPolicy {
+        allowed_origins: [],
+        allow_any_origin: true,
+        allowed_methods: ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+        allowed_headers: ["Content-Type", "Authorization", "Accept"],
+        exposed_headers: [],
+        allow_credentials: false,
+        max_age_secs: .Some(600u64),
+    }
+}
+
+priv fn ascii_lower_b(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_eq_ci(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len() != bb.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_b(a[i]) != ascii_lower_b(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn has_ctl(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates that `origin` has no CR/LF/controls/whitespace and uses `http://` or `https://`.
+pub fn is_valid_origin(origin: str) -> bool {
+    let b: [u8] = origin
+    if b.is_empty() || b.len() > 1024 {
+        return false
+    }
+    for c in b {
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+    }
+    origin.starts_with("http://") || origin.starts_with("https://")
+}
+
+/// Returns true if `policy` allows the supplied `Origin` header value.
+/// When `allow_credentials` is true, `allow_any_origin` is ignored so arbitrary origins
+/// are never reflected with credentials.
+pub fn policy_allows_origin(policy: CorsPolicy, origin: str) -> bool {
+    if !is_valid_origin(origin) {
+        return false
+    }
+    if policy.allow_any_origin && !policy.allow_credentials {
+        return true
+    }
+    for allowed in policy.allowed_origins.view_of() {
+        if allowed == origin {
+            return true
+        }
+    }
+    false
+}
+
+priv fn allow_origin_value(policy: CorsPolicy, origin: str) -> (str, bool) {
+    if policy.allow_any_origin && !policy.allow_credentials {
+        ("*", false)
+    } else {
+        (origin.clone(), true)
+    }
+}
+
+priv fn join_str_list(items: [str]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn method_allowed(policy: CorsPolicy, method: str) -> bool {
+    if method.is_empty() || has_ctl(method) {
+        return false
+    }
+    for m in policy.allowed_methods.view_of() {
+        if m == method {
+            return true
+        }
+    }
+    false
+}
+
+priv fn header_allowed(policy: CorsPolicy, name: [u8]) -> bool {
+    if name.is_empty() || has_ctl(name) {
+        return false
+    }
+    for h in policy.allowed_headers.view_of() {
+        if h == "*" && !policy.allow_credentials {
+            return true
+        }
+        if ascii_eq_ci(name, h) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates an actual (non-OPTIONS preflight) CORS request.
+pub fn evaluate_cors_request(policy: CorsPolicy, origin: str) -> CorsDecision {
+    if !policy_allows_origin(policy, origin) {
+        return .Deny
+    }
+    let (acao, vary_origin) = allow_origin_value(policy, origin)
+    let headers: Vec<CorsHeader> = []
+    headers.push(CorsHeader { name: "Access-Control-Allow-Origin", value: acao })
+    if vary_origin {
+        headers.push(CorsHeader { name: "Vary", value: "Origin" })
+    }
+    if policy.allow_credentials {
+        headers.push(CorsHeader { name: "Access-Control-Allow-Credentials", value: "true" })
+    }
+    if !policy.exposed_headers.is_empty() {
+        headers.push(CorsHeader {
+            name: "Access-Control-Expose-Headers",
+            value: join_str_list(policy.exposed_headers.view_of()),
+        })
+    }
+    .Allow { headers }
+}
+
+/// Evaluates a CORS `OPTIONS` preflight request and generates response headers on allow.
+pub fn evaluate_cors_preflight(
+    policy: CorsPolicy,
+    origin: str,
+    req_method: str,
+    req_headers: str,
+) -> CorsDecision {
+    if !policy_allows_origin(policy, origin) {
+        return .Deny
+    }
+    if !method_allowed(policy, req_method) {
+        return .Deny
+    }
+    let hb: [u8] = req_headers
+    if has_ctl(hb) {
+        return .Deny
+    }
+    let i: u64 = 0
+    while i < hb.len() {
+        let comma = i
+        while comma < hb.len() && hb[comma] != ',' {
+            comma += 1
+        }
+        let s = i
+        let e = comma
+        while s < e && is_ows(hb[s]) { s += 1 }
+        while e > s && is_ows(hb[e - 1]) { e -= 1 }
+        if e > s && !header_allowed(policy, hb[s..e]) {
+            return .Deny
+        }
+        i = if comma < hb.len() { comma + 1 } else { hb.len() }
+    }
+    let (acao, _) = allow_origin_value(policy, origin)
+    let headers: Vec<CorsHeader> = []
+    headers.push(CorsHeader { name: "Access-Control-Allow-Origin", value: acao })
+    headers.push(CorsHeader {
+        name: "Access-Control-Allow-Methods",
+        value: join_str_list(policy.allowed_methods.view_of()),
+    })
+    if !policy.allowed_headers.is_empty() {
+        headers.push(CorsHeader {
+            name: "Access-Control-Allow-Headers",
+            value: join_str_list(policy.allowed_headers.view_of()),
+        })
+    }
+    if policy.allow_credentials {
+        headers.push(CorsHeader { name: "Access-Control-Allow-Credentials", value: "true" })
+    }
+    if policy.max_age_secs is .Some(age) {
+        let age_s = ""
+        std.text.push_u64(mut age_s, age)
+        headers.push(CorsHeader { name: "Access-Control-Max-Age", value: age_s })
+    }
+    headers.push(CorsHeader {
+        name: "Vary",
+        value: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+    })
+    .Allow { headers }
+}

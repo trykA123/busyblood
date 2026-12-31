@@ -1,0 +1,285 @@
+/// Pure Blood proxy URL parser (`socks5h://`, `http://`) and `NO_PROXY` suffix/CIDR matcher (`caps: []`).
+namespace bproxy
+
+/// Maximum accepted proxy URL length in bytes.
+pub const MAX_PROXY_URL_BYTES: u64 = 2048
+
+/// Maximum RFC 1929 username or password length in bytes.
+pub const MAX_CRED_BYTES: u64 = 255
+
+/// Default TCP port for `socks5h://` proxies.
+pub const DEFAULT_SOCKS5H_PORT: u16 = 1080u16
+
+/// Default TCP port for `http://` proxies.
+pub const DEFAULT_HTTP_PROXY_PORT: u16 = 80u16
+
+/// Error returned by proxy URL, SOCKS5h, and HTTP CONNECT helpers.
+@derive(Copy, Eq, Show)
+pub enum ProxyError {
+    Empty
+    TooLong
+    InvalidScheme
+    MissingHost
+    InvalidHost
+    InvalidPort
+    ForbiddenChar
+    InvalidCredentials
+    CredentialsTooLong
+    HostTooLong
+    ProtocolError
+    AuthFailed
+    BadStatus
+}
+
+/// Supported proxy transport schemes (`socks5h` enforces remote DNS resolution; plain `socks5` is rejected).
+@derive(Copy, Eq, Show)
+pub enum ProxyScheme {
+    Socks5h
+    Http
+}
+
+/// Parsed proxy configuration without performing any DNS lookup or socket I/O.
+/// Intentionally omits `Show` so credentials cannot leak via formatting; use `redacted_url()`.
+@derive(Eq)
+pub struct ProxyConfig {
+    pub scheme: ProxyScheme
+    pub host: str
+    pub port: u16
+    pub username: Option<str>
+    pub password: Option<str>
+}
+
+/// Returns true when the proxy configuration carries a username.
+pub fn ProxyConfig.has_auth(cfg: ProxyConfig) -> bool {
+    cfg.username.is_some()
+}
+
+/// Formats the proxy `host:port` authority, preserving brackets on IPv6 literals.
+pub fn ProxyConfig.endpoint(cfg: ProxyConfig) -> str {
+    "${cfg.host}:${cfg.port}"
+}
+
+/// Returns a redacted representation that never exposes credentials.
+pub fn ProxyConfig.redacted_url(cfg: ProxyConfig) -> str {
+    let scheme = match cfg.scheme {
+        .Socks5h => "socks5h"
+        .Http => "http"
+    }
+    if cfg.username.is_some() {
+        "${scheme}://***@${cfg.host}:${cfg.port}"
+    } else {
+        "${scheme}://${cfg.host}:${cfg.port}"
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn has_ctl_or_space(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_ctl(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ascii_eq_ci_str(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len() != bb.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_port_strict(raw: str) -> Result<u16, ProxyError> {
+    if raw.is_empty() || raw.len() > 5 {
+        return .Err(.InvalidPort)
+    }
+    let bytes: [u8] = raw
+    for b in bytes {
+        if !is_ascii_digit(b) {
+            return .Err(.InvalidPort)
+        }
+    }
+    let v = std.num.parse_u64(raw) catch { _ => return .Err(.InvalidPort) }
+    if v == 0u64 || v > 65535u64 {
+        return .Err(.InvalidPort)
+    }
+    .Ok(v.to_u16())
+}
+
+priv fn decode_cred(raw: str) -> Result<str, ProxyError> {
+    let bytes = match burl.percent_decode(raw) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.InvalidCredentials)
+    }
+    if bytes.len() > MAX_CRED_BYTES {
+        return .Err(.CredentialsTooLong)
+    }
+    if has_ctl(bytes.view_of()) {
+        return .Err(.ForbiddenChar)
+    }
+    let s = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .Err(.InvalidCredentials) }
+    .Ok(s)
+}
+
+/// Parses a `socks5h://[user[:pass]@]host[:port]` or `http://[user[:pass]@]host[:port]` proxy URL.
+/// Plain `socks5://` is rejected to guarantee zero client-side DNS leaks.
+pub fn parse_proxy_url(raw: str) -> Result<ProxyConfig, ProxyError> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(.Empty)
+    }
+    if trimmed.len() > MAX_PROXY_URL_BYTES {
+        return .Err(.TooLong)
+    }
+    let b: [u8] = trimmed
+    if has_ctl_or_space(b) {
+        return .Err(.ForbiddenChar)
+    }
+    let sep: Option<u64> = .None
+    let i: u64 = 0
+    while i + 2 < b.len() {
+        if b[i] == ':' && b[i + 1] == '/' && b[i + 2] == '/' {
+            sep = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(spos) = sep else {
+        return .Err(.InvalidScheme)
+    }
+    let scheme: ProxyScheme = if ascii_eq_ci_str(b[0..spos], "socks5h") {
+        .Socks5h
+    } else if ascii_eq_ci_str(b[0..spos], "http") {
+        .Http
+    } else {
+        return .Err(.InvalidScheme)
+    }
+    let rest_start = spos + 3
+    let auth_end = rest_start
+    while auth_end < b.len() && b[auth_end] != '/' && b[auth_end] != '?' && b[auth_end] != '#' {
+        if b[auth_end] == '\\' {
+            return .Err(.InvalidHost)
+        }
+        auth_end += 1
+    }
+    // Reject non-trivial path/query/fragment on a proxy endpoint URL.
+    if auth_end < b.len() {
+        if b[auth_end] == '/' && auth_end + 1 == b.len() {
+            // Trailing slash permitted.
+        } else {
+            return .Err(.InvalidHost)
+        }
+    }
+    let auth = trimmed[rest_start..auth_end]
+    if auth.is_empty() {
+        return .Err(.MissingHost)
+    }
+    let ab: [u8] = auth
+    let at_pos: Option<u64> = .None
+    for k in 0..ab.len() {
+        if ab[k] == '@' {
+            at_pos = .Some(k)
+        }
+    }
+    let username: Option<str> = .None
+    let password: Option<str> = .None
+    let hostport = auth
+    if at_pos is .Some(ap) {
+        let userinfo = auth[0..ap]
+        hostport = auth[(ap + 1)..auth.len()]
+        let ub: [u8] = userinfo
+        let colon_pos: Option<u64> = .None
+        for k in 0..ub.len() {
+            if ub[k] == ':' {
+                colon_pos = .Some(k)
+                break
+            }
+        }
+        if colon_pos is .Some(cp) {
+            let u = decode_cred(userinfo[0..cp])?
+            let p = decode_cred(userinfo[(cp + 1)..userinfo.len()])?
+            username = .Some(u)
+            password = .Some(p)
+        } else {
+            let u = decode_cred(userinfo)?
+            username = .Some(u)
+            password = .Some("")
+        }
+    }
+    if hostport.is_empty() {
+        return .Err(.MissingHost)
+    }
+    let hb: [u8] = hostport
+    let host_raw = hostport
+    let port: u16 = match scheme {
+        .Socks5h => DEFAULT_SOCKS5H_PORT
+        .Http => DEFAULT_HTTP_PROXY_PORT
+    }
+    if hb[0] == '[' {
+        let close_pos: Option<u64> = .None
+        for k in 1..hb.len() {
+            if hb[k] == ']' {
+                close_pos = .Some(k)
+                break
+            }
+        }
+        let .Some(cp) = close_pos else { return .Err(.InvalidHost) }
+        host_raw = hostport[0..(cp + 1)]
+        if cp + 1 < hb.len() {
+            if hb[cp + 1] != ':' {
+                return .Err(.InvalidPort)
+            }
+            port = parse_port_strict(hostport[(cp + 2)..hostport.len()])?
+        }
+    } else {
+        let colon_pos: Option<u64> = .None
+        for k in 0..hb.len() {
+            if hb[k] == ':' {
+                if colon_pos.is_some() {
+                    return .Err(.InvalidHost)
+                }
+                colon_pos = .Some(k)
+            }
+        }
+        if colon_pos is .Some(cp) {
+            host_raw = hostport[0..cp]
+            port = parse_port_strict(hostport[(cp + 1)..hostport.len()])?
+        }
+    }
+    if host_raw.is_empty() {
+        return .Err(.MissingHost)
+    }
+    let parsed_host = match burl.parse_host(host_raw) {
+        .Ok(h) => h
+        .Err(_) => return .Err(.InvalidHost)
+    }
+    .Ok(ProxyConfig {
+        scheme,
+        host: parsed_host.serialized,
+        port,
+        username,
+        password,
+    })
+}

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# End-to-end regression test proving all 16 busyblood libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, btest)
+# End-to-end regression test proving all 20 busyblood libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, bproxy, bhttp_mw, bpinyin, bthumbhash, btest)
 # lock, type-check, lint (0 findings), and pass tests when imported as external `.Git` dependencies.
 #
 # Usage:
@@ -63,7 +63,7 @@ CONSUMER="$TMP_WORK/consumer"
 mkdir -p "$CONSUMER"
 
 cat > "$CONSUMER/package.blood" <<EOF
-/// Standalone external .Git consumer regression package for all 16 busyblood libraries.
+/// Standalone external .Git consumer regression package for all 20 busyblood libraries.
 Package {
     name: "consumer"
     src: "."
@@ -86,6 +86,10 @@ Package {
         Dep { name: "burl", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/burl" }, caps: [] }
         Dep { name: "bnet", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bnet" }, caps: [] }
         Dep { name: "badblock", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/badblock" }, caps: [] }
+        Dep { name: "bproxy", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bproxy" }, caps: [] }
+        Dep { name: "bhttp_mw", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bhttp_mw" }, caps: [] }
+        Dep { name: "bpinyin", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bpinyin" }, caps: [] }
+        Dep { name: "bthumbhash", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bthumbhash" }, caps: [] }
     ]
     test_deps: [
         Dep { name: "btest", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/btest" }, caps: [] }
@@ -131,13 +135,18 @@ pub fn main() -> u8 {
             !bnet.is_public_ipv4(127, 0, 0, 1)
         let ab_ok = badblock.match_domain("ads.tracker.example", "tracker.example") &&
             badblock.compile("||tracker.example^\n") is .Ok(_)
+        let proxy_ok = bproxy.parse_proxy_url("socks5h://127.0.0.1:1080") is .Ok(_) &&
+            bproxy.should_bypass_proxy("10.0.0.0/8", "10.1.2.3", .None)
+        let mw_ok = bhttp_mw.accepts_gzip("gzip, deflate") && !bhttp_mw.accepts_gzip("gzip;q=0")
+        let py_ok = bpinyin.to_pinyin_initials("星际穿越") == "xjcy"
+        let th_ok = bthumbhash.Orientation.Rotate90.swaps_dimensions()
         let key_ok = try {
             let _ = bseed.random_sip_key()?
             true
         } catch {
             std.os.Errno { .. } => false,
         }
-        if !key_ok || err_line.is_empty() || !strict_ok || !crypto_ok || !stats_ok || !(bkt is .Heavy) || nbnc != 1 || !lang_ok || !async_ok || !spring_ok || !html_ok || !url_ok || !net_ok || !ab_ok {
+        if !key_ok || err_line.is_empty() || !strict_ok || !crypto_ok || !stats_ok || !(bkt is .Heavy) || nbnc != 1 || !lang_ok || !async_ok || !spring_ok || !html_ok || !url_ok || !net_ok || !ab_ok || !proxy_ok || !mw_ok || !py_ok || !th_ok {
             return 1u8
         }
         bio.write_stdout("consumer", ver)
@@ -234,6 +243,15 @@ test "external .Git imports work across all 16 busyblood libraries" {
     assert badblock.match_domain("sub.doubleclick.net", "doubleclick.net")
     assert badblock.compile("||ads.example.org^\n") is .Ok(_)
 
+    assert bproxy.encode_socks5h_connect("example.com", 443u16) is .Ok(_)
+    assert bproxy.parse_proxy_url("socks5://127.0.0.1:1080") == .Err(.InvalidScheme)
+    assert bhttp_mw.accepts_gzip("gzip")
+    assert bhttp_mw.is_compressible_content_type("application/json")
+    assert bpinyin.matches_pinyin_query("星际穿越", "xjcy")
+    assert bpinyin.search_fold("Amélie") == "amelie"
+    assert bthumbhash.Orientation.from_u16(6u16) == .Some(.Rotate90)
+    assert bthumbhash.rgba_to_thumb_hash(0u32, 1u32, []) == .Err(.InvalidDimensions)
+
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/r/src")?
         std.sys.write_text("/r/src/a.rs", "fn a() {}\n")?
@@ -313,7 +331,7 @@ echo "test-git-libs: repo=$REPO rev=$REV"
 (
     cd "$CONSUMER"
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/consumer" blood pkg lock
-    for dep in bcore bjson bcrypto bstats bsched bseed bio blex bwalk basync bmotion bhtml burl bnet badblock btest; do
+    for dep in bcore bjson bcrypto bstats bsched bseed bio blex bwalk basync bmotion bhtml burl bnet badblock bproxy bhttp_mw bpinyin bthumbhash btest; do
         if ! grep -Fq "name: \"$dep\"" package.lock; then
             echo "FAIL [test-git-libs]: package.lock missing locked dep '$dep'" >&2
             exit 1
@@ -440,7 +458,6 @@ Package {
     caps: []
     deps: [
         Dep { name: "bnet", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bnet" }, caps: [] }
-        Dep { name: "badblock", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/badblock" }, caps: [] }
     ]
 }
 EOF
@@ -471,4 +488,48 @@ EOF
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bnet-only" blood check
 )
 
-echo "test-git-libs: PASS (16/16 .Git deps + standalone bio, bstats, & bnet transitive lock, check, lint=0, and test)"
+# Also verify standalone transitive resolution when importing only bproxy via .Git
+BPROXY_ONLY="$TMP_WORK/bproxy-only"
+mkdir -p "$BPROXY_ONLY"
+
+cat > "$BPROXY_ONLY/package.blood" <<EOF
+/// Transitive .Git consumer importing only bproxy (must lock burl automatically).
+Package {
+    name: "bproxy_only"
+    src: "."
+    entry: "bproxy_only.main"
+    caps: []
+    deps: [
+        Dep { name: "bproxy", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bproxy" }, caps: [] }
+    ]
+}
+EOF
+
+cat > "$BPROXY_ONLY/main.blood" <<'EOF'
+/// Verifies bproxy works standalone via .Git without an explicit burl dep.
+namespace bproxy_only
+
+/// Parses a SOCKS5h proxy URL using only a direct bproxy .Git dependency.
+pub fn main() -> u8 {
+    if bproxy.parse_proxy_url("socks5h://127.0.0.1:1080") is .Ok(_) &&
+        !bproxy.should_bypass_proxy("0.2.1", "192.0.2.1", .None) {
+        0u8
+    } else {
+        1u8
+    }
+}
+EOF
+
+(
+    cd "$BPROXY_ONLY"
+    BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bproxy-only" blood pkg lock
+    for dep in bproxy burl; do
+        if ! grep -Fq "name: \"$dep\"" package.lock; then
+            echo "FAIL [test-git-libs]: bproxy-only package.lock missing transitive dep '$dep'" >&2
+            exit 1
+        fi
+    done
+    BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bproxy-only" blood check
+)
+
+echo "test-git-libs: PASS (20/20 .Git deps + standalone bio, bstats, bnet, & bproxy transitive lock, check, lint=0, and test)"

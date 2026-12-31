@@ -1,0 +1,8 @@
+/// bpinyin: pure Blood CJK Unified Ideographs to ASCII Pinyin transliteration and search-folding helper.
+Package {
+    name: "bpinyin"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+}

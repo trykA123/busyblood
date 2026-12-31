@@ -1,0 +1,8 @@
+/// bhttp_mw: pure Blood CORS policy/preflight headers, gzip response negotiation (via std.compress.gzip), and bounded multipart/form-data codec.
+Package {
+    name: "bhttp_mw"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+}

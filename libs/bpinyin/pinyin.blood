@@ -1,0 +1,227 @@
+/// Pure Blood CJK Unified Ideographs Pinyin transliteration and search-folding API (`caps: []`).
+namespace bpinyin
+
+/// Looks up the toneless lowercase ASCII Pinyin syllable for a CJK Unified Ideograph codepoint.
+pub fn lookup_pinyin(cp: u32) -> Option<str> {
+    if cp < 0x4E00u32 || cp > 0x9FFFu32 {
+        return .None
+    }
+    if cp < 0x5F50u32 {
+        lookup_cjk_low(cp)
+    } else {
+        lookup_cjk_high(cp)
+    }
+}
+
+/// Returns the number of curated CJK ideographs in the built-in Pinyin tables.
+pub fn table_len() -> u64 {
+    CJK_LOW_COUNT + CJK_HIGH_COUNT
+}
+
+priv fn push_ascii_lower(mut out: std.bytes.Bytes, cp: u32) {
+    let b = cp.to_u8()
+    let lower = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+    out.push_byte(lower)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn ends_with_space(out: std.bytes.Bytes) -> bool {
+    let v = out.view_of()
+    !v.is_empty() && v[v.len() - 1] == ' '
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Transliterates mapped CJK characters into space-separated toneless ASCII Pinyin.
+/// Unmapped characters pass through verbatim (with Latin diacritics folded to ASCII).
+pub fn to_pinyin(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len() + 16)
+    let prev_was_pinyin = false
+    for c in input.chars() {
+        let cp: u32 = c
+        if is_combining_mark(cp) {
+            continue
+        }
+        if lookup_pinyin(cp) is .Some(py) {
+            if !out.is_empty() && !ends_with_space(out) {
+                out.push_byte(' ')
+            }
+            out.push_str(py)
+            prev_was_pinyin = true
+        } else if cp < 0x80u32 {
+            let b = cp.to_u8()
+            if prev_was_pinyin && is_ascii_alnum(b) && !ends_with_space(out) {
+                out.push_byte(' ')
+            }
+            push_ascii_lower(mut out, cp)
+            prev_was_pinyin = false
+        } else if fold_latin(cp) is .Some(folded) {
+            if prev_was_pinyin && folded != " " && !ends_with_space(out) {
+                out.push_byte(' ')
+            }
+            out.push_str(folded)
+            prev_was_pinyin = false
+        } else {
+            push_utf8_cp(mut out, cp)
+            prev_was_pinyin = false
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Extracts Pinyin/ASCII word initials for compact CJK media title search (e.g. `"星际穿越"` -> `"xjcy"`).
+pub fn to_pinyin_initials(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let at_word_start = true
+    for c in input.chars() {
+        let cp: u32 = c
+        if is_combining_mark(cp) {
+            continue
+        }
+        if lookup_pinyin(cp) is .Some(py) {
+            let pb: [u8] = py
+            if !pb.is_empty() {
+                out.push_byte(pb[0])
+            }
+            at_word_start = true
+        } else if cp < 0x80u32 {
+            let b = cp.to_u8()
+            if is_ascii_alnum(b) {
+                if at_word_start {
+                    push_ascii_lower(mut out, cp)
+                    at_word_start = false
+                }
+            } else {
+                at_word_start = true
+            }
+        } else if fold_latin(cp) is .Some(folded) {
+            let fb: [u8] = folded
+            if !fb.is_empty() && is_ascii_alnum(fb[0]) {
+                if at_word_start {
+                    out.push_byte(fb[0])
+                    at_word_start = false
+                }
+            } else {
+                at_word_start = true
+            }
+        } else {
+            at_word_start = true
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Produces a normalized lowercase search key: folds Latin diacritics, fullwidth ASCII,
+/// and CJK punctuation; transliterates mapped CJK characters to Pinyin; collapses spaces.
+pub fn search_fold(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len() + 16)
+    let prev_was_space = true
+    let prev_was_pinyin = false
+    for c in input.chars() {
+        let cp: u32 = c
+        if is_combining_mark(cp) {
+            continue
+        }
+        if lookup_pinyin(cp) is .Some(py) {
+            if !prev_was_space {
+                out.push_byte(' ')
+            }
+            out.push_str(py)
+            prev_was_space = false
+            prev_was_pinyin = true
+        } else if cp < 0x80u32 {
+            let b = cp.to_u8()
+            if is_ascii_alnum(b) {
+                if prev_was_pinyin && !prev_was_space {
+                    out.push_byte(' ')
+                }
+                push_ascii_lower(mut out, cp)
+                prev_was_space = false
+                prev_was_pinyin = false
+            } else if !prev_was_space {
+                out.push_byte(' ')
+                prev_was_space = true
+                prev_was_pinyin = false
+            }
+        } else if fold_latin(cp) is .Some(folded) {
+            for fi in 0..folded.len() {
+                let fb = folded.byte(fi)
+                if is_ascii_alnum(fb) {
+                    if prev_was_pinyin && !prev_was_space {
+                        out.push_byte(' ')
+                    }
+                    out.push_byte(if fb >= 'A' && fb <= 'Z' { fb + 32u8 } else { fb })
+                    prev_was_space = false
+                    prev_was_pinyin = false
+                } else if !prev_was_space {
+                    out.push_byte(' ')
+                    prev_was_space = true
+                    prev_was_pinyin = false
+                }
+            }
+        } else {
+            push_utf8_cp(mut out, cp)
+            prev_was_space = false
+            prev_was_pinyin = false
+        }
+    }
+    let view = out.view_of()
+    let end = view.len()
+    while end > 0 && view[end - 1] == ' ' {
+        end -= 1
+    }
+    std.text.from_utf8_lossy(view[0..end])
+}
+
+priv fn strip_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != ' ' {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns true when `query` matches `title` directly, by folded Pinyin substring (with or without
+/// spaces), or by Pinyin initials.
+pub fn matches_pinyin_query(title: str, query: str) -> bool {
+    let q_fold = search_fold(query)
+    if q_fold.is_empty() {
+        return true
+    }
+    let t_fold = search_fold(title)
+    if t_fold.contains(q_fold) {
+        return true
+    }
+    let q_compact = strip_spaces(q_fold)
+    if q_compact.is_empty() {
+        return true
+    }
+    let t_compact = strip_spaces(t_fold)
+    if t_compact.contains(q_compact) {
+        return true
+    }
+    let t_init = to_pinyin_initials(title)
+    t_init.contains(q_compact)
+}

@@ -1,0 +1,280 @@
+/// Pure Blood `NO_PROXY` wildcard, suffix, port, and IPv4/IPv6 CIDR matcher (`caps: []`).
+namespace bproxy
+
+priv fn strip_trailing_dot(s: str) -> str {
+    let b: [u8] = s
+    if !b.is_empty() && b[b.len() - 1] == '.' {
+        s[0..(b.len() - 1)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn strip_brackets(s: str) -> str {
+    let b: [u8] = s
+    if b.len() >= 2 && b[0] == '[' && b[b.len() - 1] == ']' {
+        s[1..(b.len() - 1)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn parse_prefix_len(raw: str, max_bits: u64) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 3 {
+        return .None
+    }
+    let bytes: [u8] = raw
+    for b in bytes {
+        if !is_ascii_digit(b) {
+            return .None
+        }
+    }
+    let v = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if v <= max_bits { .Some(v) } else { .None }
+}
+
+priv fn ipv4_match_cidr(addr: [u8; 4], net: [u8; 4], prefix: u64) -> bool {
+    let a = (addr[0].to_u32() << 24u32) | (addr[1].to_u32() << 16u32) | (addr[2].to_u32() << 8u32) | addr[3].to_u32()
+    let n = (net[0].to_u32() << 24u32) | (net[1].to_u32() << 16u32) | (net[2].to_u32() << 8u32) | net[3].to_u32()
+    if prefix == 0u64 {
+        return true
+    }
+    let mask = 0xFFFFFFFFu32 << (32u64 - prefix).to_u32()
+    (a & mask) == (n & mask)
+}
+
+priv fn ipv6_match_cidr(addr: [u8; 16], net: [u8; 16], prefix: u64) -> bool {
+    let full = prefix / 8u64
+    let rem = prefix % 8u64
+    for i in 0..full {
+        if addr[i] != net[i] {
+            return false
+        }
+    }
+    if rem > 0u64 {
+        let mask = (0xFFu8 << (8u64 - rem).to_u8())
+        if (addr[full] & mask) != (net[full] & mask) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_host_port_entry(entry: str) -> Option<(str, Option<u16>)> {
+    let b: [u8] = entry
+    if b.is_empty() {
+        return .None
+    }
+    if b[0] == '[' {
+        for k in 1..b.len() {
+            if b[k] == ']' {
+                let inner = entry[1..k].clone()
+                if parse_ip_host(entry[0..(k + 1)]) is .None {
+                    return .None
+                }
+                if k + 1 == b.len() {
+                    return .Some((inner, .None))
+                }
+                if b[k + 1] == ':' {
+                    let p = match parse_port_strict(entry[(k + 2)..b.len()]) {
+                        .Ok(v) => v
+                        .Err(_) => return .None
+                    }
+                    return .Some((inner, .Some(p)))
+                }
+                return .None
+            }
+        }
+        return .None
+    }
+    let colons: u64 = 0
+    let last_colon: u64 = 0
+    for k in 0..b.len() {
+        if b[k] == ':' {
+            colons += 1
+            last_colon = k
+        }
+    }
+    if colons == 1 {
+        let p = match parse_port_strict(entry[(last_colon + 1)..b.len()]) {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+        return .Some((entry[0..last_colon].clone(), .Some(p)))
+    }
+    .Some((entry.clone(), .None))
+}
+
+priv fn validate_host_brackets(raw: str) -> Option<str> {
+    let b: [u8] = raw
+    if b.is_empty() {
+        return .None
+    }
+    if b[0] == '[' {
+        if b.len() < 3 || b[b.len() - 1] != ']' {
+            return .None
+        }
+        for k in 1..(b.len() - 1) {
+            if b[k] == '[' || b[k] == ']' {
+                return .None
+            }
+        }
+        return .Some(raw[1..(b.len() - 1)].clone())
+    }
+    for k in 0..b.len() {
+        if b[k] == '[' || b[k] == ']' {
+            return .None
+        }
+    }
+    .Some(raw.clone())
+}
+
+priv fn parse_ip_host(raw: str) -> Option<burl.Host> {
+    let trimmed = raw.trim()
+    let .Some(unbracketed) = validate_host_brackets(trimmed) else {
+        return .None
+    }
+    let was_bracketed = trimmed.starts_with("[")
+    let s = if was_bracketed { unbracketed } else { strip_trailing_dot(unbracketed) }
+    if s.is_empty() {
+        return .None
+    }
+    let b: [u8] = s
+    let has_colon = for c in b { if c == ':' { break true } } else { false }
+    if has_colon && !was_bracketed && trimmed.ends_with(".") {
+        return .None
+    }
+    let candidate = if has_colon { "[${s}]" } else { s }
+    let ph = match burl.parse_host(candidate) {
+        .Ok(h) => h
+        .Err(_) => return .None
+    }
+    match ph.host {
+        .Ipv6 { .. } => .Some(ph.host)
+        .Ipv4 { .. } => if was_bracketed { .None } else { .Some(ph.host) }
+        .Domain { .. } => .None
+    }
+}
+
+priv fn domain_suffix_match(host_lower: str, pat_lower: str) -> bool {
+    let pat = strip_trailing_dot(pat_lower)
+    if pat.is_empty() {
+        return false
+    }
+    let pb: [u8] = pat
+    let dot_pat = if pb[0] == '.' { pat[1..pb.len()].clone() } else { pat.clone() }
+    if dot_pat.is_empty() {
+        return false
+    }
+    let hb: [u8] = host_lower
+    let db: [u8] = dot_pat
+    if hb.len() == db.len() {
+        return host_lower == dot_pat
+    }
+    if hb.len() < db.len() + 1 {
+        return false
+    }
+    let start = hb.len() - db.len()
+    hb[start - 1] == '.' && host_lower[start..hb.len()] == dot_pat
+}
+
+/// Returns true if `host` (with optional `port`) matches any entry in a comma/whitespace-separated
+/// `NO_PROXY` list (supporting `*`, exact hosts, domain suffixes, optional `:port`, and IPv4/IPv6 CIDR).
+pub fn should_bypass_proxy(no_proxy: str, host: str, port: Option<u16>) -> bool {
+    let h_trimmed = host.trim()
+    if h_trimmed.is_empty() || no_proxy.trim().is_empty() {
+        return false
+    }
+    let .Some(h_unbracketed) = validate_host_brackets(h_trimmed) else {
+        return false
+    }
+    let h_clean = if h_trimmed.starts_with("[") { h_unbracketed } else { strip_trailing_dot(h_unbracketed) }
+    if h_clean.is_empty() {
+        return false
+    }
+    let h_lower = std.text.ascii_lower_str(h_clean)
+    let target_ip = parse_ip_host(h_trimmed)
+    // Bracketed host syntax is valid only for IPv6 literals (reject `[192.0.2.1]`, `[example.com]`).
+    if h_trimmed.starts_with("[") && !(target_ip is .Some(.Ipv6 { .. })) {
+        return false
+    }
+    let nb: [u8] = no_proxy
+    let i: u64 = 0
+    while i < nb.len() {
+        while i < nb.len() && (nb[i] == ',' || nb[i] == ' ' || nb[i] == '\t' || nb[i] == '\r' || nb[i] == '\n') {
+            i += 1
+        }
+        let start = i
+        while i < nb.len() && nb[i] != ',' && nb[i] != ' ' && nb[i] != '\t' && nb[i] != '\r' && nb[i] != '\n' {
+            i += 1
+        }
+        if i <= start {
+            continue
+        }
+        let entry = no_proxy[start..i].clone()
+        if entry == "*" {
+            return true
+        }
+        let eb: [u8] = entry
+        let slash_pos: Option<u64> = .None
+        for k in 0..eb.len() {
+            if eb[k] == '/' {
+                slash_pos = .Some(k)
+                break
+            }
+        }
+        if slash_pos is .Some(sp) {
+            let ip_part = entry[0..sp]
+            let bits_part = entry[(sp + 1)..eb.len()]
+            let net_opt = parse_ip_host(ip_part)
+            if net_opt is .Some(net) && target_ip is .Some(tip) {
+                match (tip, net) {
+                    (.Ipv4 { a: a0, b: a1, c: a2, d: a3 }, .Ipv4 { a: n0, b: n1, c: n2, d: n3 }) => {
+                        if parse_prefix_len(bits_part, 32u64) is .Some(pfx) {
+                            if ipv4_match_cidr([a0, a1, a2, a3], [n0, n1, n2, n3], pfx) {
+                                return true
+                            }
+                        }
+                    }
+                    (.Ipv6 { bytes: ab }, .Ipv6 { bytes: nbytes }) => {
+                        if parse_prefix_len(bits_part, 128u64) is .Some(pfx) {
+                            if ipv6_match_cidr(ab, nbytes, pfx) {
+                                return true
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue
+        }
+        let .Some((pat_host, pat_port)) = split_host_port_entry(entry) else {
+            continue
+        }
+        if pat_port is .Some(pp) {
+            match port {
+                .Some(tp) if tp == pp => {}
+                _ => continue
+            }
+        }
+        // Classify rule and target before matching: IP literals only match canonical IPs/CIDRs,
+        // never textual domain suffixes (so `0.2.1` never matches `192.0.2.1`).
+        let pat_ip = parse_ip_host(pat_host)
+        if pat_ip is .Some(pip) {
+            if target_ip is .Some(tip) && tip == pip {
+                return true
+            }
+            continue
+        }
+        if target_ip.is_some() {
+            continue
+        }
+        let pat_lower = std.text.ascii_lower_str(strip_brackets(pat_host))
+        if domain_suffix_match(h_lower, pat_lower) {
+            return true
+        }
+    }
+    false
+}

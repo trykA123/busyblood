@@ -1,0 +1,194 @@
+/// Pure Blood sans-I/O RFC 1928/1929 SOCKS5h framing and reply parsers (`ATYP=0x03`, zero DNS leak, `caps: []`).
+namespace bproxy
+
+/// SOCKS5 protocol version byte.
+pub const SOCKS5_VERSION: u8 = 0x05u8
+
+/// RFC 1929 username/password subnegotiation version byte.
+pub const RFC1929_VERSION: u8 = 0x01u8
+
+/// SOCKS5 auth method: no authentication required.
+pub const SOCKS5_AUTH_NONE: u8 = 0x00u8
+
+/// SOCKS5 auth method: username/password (RFC 1929).
+pub const SOCKS5_AUTH_USERPASS: u8 = 0x02u8
+
+/// SOCKS5 auth method reply: no acceptable methods.
+pub const SOCKS5_AUTH_NO_ACCEPTABLE: u8 = 0xFFu8
+
+/// SOCKS5 command: TCP CONNECT.
+pub const SOCKS5_CMD_CONNECT: u8 = 0x01u8
+
+/// SOCKS5 address type: IPv4 (4 bytes).
+pub const SOCKS5_ATYP_IPV4: u8 = 0x01u8
+
+/// SOCKS5 address type: domain name (1-byte length + bytes; used by SOCKS5h to prevent DNS leak).
+pub const SOCKS5_ATYP_DOMAIN: u8 = 0x03u8
+
+/// SOCKS5 address type: IPv6 (16 bytes).
+pub const SOCKS5_ATYP_IPV6: u8 = 0x04u8
+
+/// Typed RFC 1928 CONNECT reply code.
+@derive(Copy, Eq, Show)
+pub enum Socks5Reply {
+    Succeeded
+    GeneralFailure
+    NotAllowed
+    NetworkUnreachable
+    HostUnreachable
+    ConnectionRefused
+    TtlExpired
+    CommandNotSupported
+    AddressTypeNotSupported
+    Other { code: u8 }
+}
+
+/// Converts a raw RFC 1928 `REP` byte into a typed `Socks5Reply`.
+pub fn socks5_reply_from_byte(code: u8) -> Socks5Reply {
+    match code {
+        0x00u8 => .Succeeded
+        0x01u8 => .GeneralFailure
+        0x02u8 => .NotAllowed
+        0x03u8 => .NetworkUnreachable
+        0x04u8 => .HostUnreachable
+        0x05u8 => .ConnectionRefused
+        0x06u8 => .TtlExpired
+        0x07u8 => .CommandNotSupported
+        0x08u8 => .AddressTypeNotSupported
+        _ => .Other { code }
+    }
+}
+
+/// Parsed complete SOCKS5 CONNECT reply frame and exact consumed byte count.
+@derive(Copy, Eq, Show)
+pub struct Socks5ConnectResult {
+    pub consumed: u64
+    pub reply: Socks5Reply
+}
+
+/// Encodes the RFC 1928 client method-selection greeting.
+/// Offers `[USERPASS, NONE]` when credentials are available, or `[NONE]` otherwise.
+pub fn encode_socks5_greeting(has_auth: bool) -> Vec<u8> {
+    if has_auth {
+        [SOCKS5_VERSION, 0x02u8, SOCKS5_AUTH_USERPASS, SOCKS5_AUTH_NONE]
+    } else {
+        [SOCKS5_VERSION, 0x01u8, SOCKS5_AUTH_NONE]
+    }
+}
+
+/// Parses the 2-byte RFC 1928 server method-selection reply.
+/// Returns `.Ok(.None)` when fewer than 2 bytes are buffered.
+pub fn parse_socks5_method_choice(buf: [u8]) -> Result<Option<u8>, ProxyError> {
+    if buf.len() < 2 {
+        return .Ok(.None)
+    }
+    if buf[0] != SOCKS5_VERSION {
+        return .Err(.ProtocolError)
+    }
+    let method = buf[1]
+    if method == SOCKS5_AUTH_NO_ACCEPTABLE {
+        return .Err(.AuthFailed)
+    }
+    if method != SOCKS5_AUTH_NONE && method != SOCKS5_AUTH_USERPASS {
+        return .Err(.ProtocolError)
+    }
+    .Ok(.Some(method))
+}
+
+/// Encodes an RFC 1929 username/password authentication request (`1..=255` bytes each).
+pub fn encode_socks5_auth(username: str, password: str) -> Result<Vec<u8>, ProxyError> {
+    let ub: [u8] = username
+    let pb: [u8] = password
+    if ub.is_empty() || pb.is_empty() {
+        return .Err(.InvalidCredentials)
+    }
+    if ub.len() > MAX_CRED_BYTES || pb.len() > MAX_CRED_BYTES {
+        return .Err(.CredentialsTooLong)
+    }
+    if has_ctl(ub) || has_ctl(pb) {
+        return .Err(.ForbiddenChar)
+    }
+    let out = std.bytes.Bytes.with_capacity(3 + ub.len() + pb.len())
+    out.push_byte(RFC1929_VERSION)
+    out.push_byte(ub.len().to_u8())
+    out.push_bytes(ub)
+    out.push_byte(pb.len().to_u8())
+    out.push_bytes(pb)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Parses the 2-byte RFC 1929 server authentication reply.
+/// Returns `.Ok(.None)` when fewer than 2 bytes are buffered.
+pub fn parse_socks5_auth_reply(buf: [u8]) -> Result<Option<()>, ProxyError> {
+    if buf.len() < 2 {
+        return .Ok(.None)
+    }
+    if buf[0] != RFC1929_VERSION {
+        return .Err(.ProtocolError)
+    }
+    if buf[1] != 0x00u8 {
+        return .Err(.AuthFailed)
+    }
+    .Ok(.Some(()))
+}
+
+/// Encodes an RFC 1928 SOCKS5h CONNECT request strictly using `ATYP=0x03` (domain name)
+/// so the proxy performs all DNS resolution and the client never leaks DNS queries.
+pub fn encode_socks5h_connect(host: str, port: u16) -> Result<Vec<u8>, ProxyError> {
+    if port == 0u16 {
+        return .Err(.InvalidPort)
+    }
+    let clean = strip_brackets(host.trim())
+    let hb: [u8] = clean
+    if hb.is_empty() {
+        return .Err(.MissingHost)
+    }
+    if hb.len() > 255u64 {
+        return .Err(.HostTooLong)
+    }
+    for b in hb {
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '[' || b == ']' {
+            return .Err(.InvalidHost)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(7 + hb.len())
+    out.push_byte(SOCKS5_VERSION)
+    out.push_byte(SOCKS5_CMD_CONNECT)
+    out.push_byte(0x00u8)
+    out.push_byte(SOCKS5_ATYP_DOMAIN)
+    out.push_byte(hb.len().to_u8())
+    out.push_bytes(hb)
+    out.push_u16_be(port)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Parses an RFC 1928 SOCKS5 CONNECT reply frame.
+/// Returns `.Ok(.None)` when more bytes are needed; validates `VER=0x05`, `RSV=0x00`, and `ATYP`.
+pub fn parse_socks5_connect_reply(buf: [u8]) -> Result<Option<Socks5ConnectResult>, ProxyError> {
+    if buf.len() < 4 {
+        return .Ok(.None)
+    }
+    if buf[0] != SOCKS5_VERSION || buf[2] != 0x00u8 {
+        return .Err(.ProtocolError)
+    }
+    let rep = socks5_reply_from_byte(buf[1])
+    let atyp = buf[3]
+    let total_len: u64 = match atyp {
+        0x01u8 => 4 + 4 + 2
+        0x04u8 => 4 + 16 + 2
+        0x03u8 => {
+            if buf.len() < 5 {
+                return .Ok(.None)
+            }
+            if buf[4] == 0u8 {
+                return .Err(.ProtocolError)
+            }
+            4 + 1 + buf[4].to_u64() + 2
+        }
+        _ => return .Err(.ProtocolError)
+    }
+    if buf.len() < total_len {
+        return .Ok(.None)
+    }
+    .Ok(.Some(Socks5ConnectResult { consumed: total_len, reply: rep }))
+}

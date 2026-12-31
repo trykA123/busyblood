@@ -1,0 +1,8 @@
+/// bthumbhash: pure Blood Evan Wallace ThumbHash RGBA encoder/decoder and fail-closed JPEG/WebP EXIF orientation reader.
+Package {
+    name: "bthumbhash"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+}

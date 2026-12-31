@@ -1,0 +1,203 @@
+/// Unit tests for `libs/bhttp_mw` (`caps: []`).
+namespace bhttp_mw
+
+priv fn find_header(headers: [CorsHeader], name: str) -> Option<str> {
+    for h in headers {
+        if h.name == name {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+test "CORS policy enforces allowlist, credentials safety, and preflight checks" {
+    let pol = CorsPolicy {
+        allowed_origins: ["https://silo.local"],
+        allow_any_origin: false,
+        allowed_methods: ["GET", "POST", "OPTIONS"],
+        allowed_headers: ["Content-Type", "X-Token"],
+        exposed_headers: ["X-Request-Id"],
+        allow_credentials: true,
+        max_age_secs: .Some(300u64),
+    }
+
+    let ok_req = evaluate_cors_request(pol, "https://silo.local")
+    match ok_req {
+        .Allow { headers } => {
+            assert find_header(headers.view_of(), "Access-Control-Allow-Origin") == .Some("https://silo.local")
+            assert find_header(headers.view_of(), "Access-Control-Allow-Credentials") == .Some("true")
+            assert find_header(headers.view_of(), "Vary") == .Some("Origin")
+            assert find_header(headers.view_of(), "Access-Control-Expose-Headers") == .Some("X-Request-Id")
+        }
+        .Deny => assert false
+    }
+
+    assert evaluate_cors_request(pol, "https://evil.example") == .Deny
+    assert evaluate_cors_request(pol, "https://silo.local\r\nX: 1") == .Deny
+
+    // Preflight checks method & headers (case-insensitive).
+    let pre = evaluate_cors_preflight(pol, "https://silo.local", "POST", "content-type, x-token")
+    match pre {
+        .Allow { headers } => {
+            assert find_header(headers.view_of(), "Access-Control-Allow-Origin") == .Some("https://silo.local")
+            assert find_header(headers.view_of(), "Access-Control-Max-Age") == .Some("300")
+            assert find_header(headers.view_of(), "Access-Control-Allow-Credentials") == .Some("true")
+        }
+        .Deny => assert false
+    }
+    assert evaluate_cors_preflight(pol, "https://silo.local", "DELETE", "") == .Deny
+    assert evaluate_cors_preflight(pol, "https://silo.local", "POST", "X-Evil") == .Deny
+
+    // Permissive + allow_credentials MUST fail closed (never reflect arbitrary origins).
+    let wild_cred = CorsPolicy {
+        allowed_origins: [],
+        allow_any_origin: true,
+        allowed_methods: ["GET"],
+        allowed_headers: [],
+        exposed_headers: [],
+        allow_credentials: true,
+        max_age_secs: .None,
+    }
+    assert evaluate_cors_request(wild_cred, "https://app.example") == .Deny
+    assert evaluate_cors_preflight(wild_cred, "https://app.example", "GET", "") == .Deny
+
+    // Explicit allowlist still works even if allow_any_origin is also set with allow_credentials.
+    let wild_cred_explicit = CorsPolicy {
+        allowed_origins: ["https://trusted.example"],
+        allow_any_origin: true,
+        allowed_methods: ["GET"],
+        allowed_headers: [],
+        exposed_headers: [],
+        allow_credentials: true,
+        max_age_secs: .None,
+    }
+    assert evaluate_cors_request(wild_cred_explicit, "https://evil.example") == .Deny
+    match evaluate_cors_request(wild_cred_explicit, "https://trusted.example") {
+        .Allow { headers } => {
+            assert find_header(headers.view_of(), "Access-Control-Allow-Origin") == .Some("https://trusted.example")
+            assert find_header(headers.view_of(), "Access-Control-Allow-Credentials") == .Some("true")
+        }
+        .Deny => assert false
+    }
+    let perm = CorsPolicy.permissive()
+    match evaluate_cors_request(perm, "https://any.example") {
+        .Allow { headers } => {
+            assert find_header(headers.view_of(), "Access-Control-Allow-Origin") == .Some("*")
+        }
+        .Deny => assert false
+    }
+}
+
+test "accepts_gzip and maybe_gzip_response respect q=0, MIME types, and min_bytes" {
+    assert accepts_gzip("gzip, deflate, br")
+    assert accepts_gzip("br, gzip;q=0.5")
+    assert !accepts_gzip("gzip;q=0")
+    assert !accepts_gzip("gzip;q=0.000, *;q=1")
+    assert !accepts_gzip("gzip;q")
+    assert !accepts_gzip("gzip;q=0, gzip")
+    assert !accepts_gzip("gzip, gzip;q=0")
+    assert !accepts_gzip("gzip;q=0.000, gzip;q=1.0")
+    assert !accepts_gzip("gzip;")
+    assert !accepts_gzip("gzip;q=1;")
+    assert !accepts_gzip("gzip;q=1;q=0.5")
+    assert !accepts_gzip("gzip;q=0.8;q=0.9")
+    assert accepts_gzip("deflate, *;q=0.8")
+    assert !accepts_gzip("br, deflate")
+
+    assert is_compressible_content_type("application/json; charset=utf-8")
+    assert is_compressible_content_type("text/html")
+    assert is_compressible_content_type("application/vnd.api+json")
+    assert is_compressible_content_type("image/svg+xml")
+    assert !is_compressible_content_type("image/png")
+    assert !is_compressible_content_type("video/mp4")
+    assert !is_compressible_content_type("application/x-bittorrent")
+
+    let big = ""
+    for _ in 0..40 {
+        big.push("hello silo streaming gzip payload ")
+    }
+    let res = maybe_gzip_response("gzip", "application/json; charset=utf-8", big, GzipOptions.default())
+    assert res.compressed
+    assert res.content_encoding == .Some("gzip")
+    assert res.vary_accept_encoding
+    assert res.body.len() < big.len()
+    let dec = decompress_gzip_bounded(res.body.view_of(), 10000u64)
+    assert dec == .Some(std.bytes.of_str(big))
+
+    let no_gz = maybe_gzip_response("br", "text/plain", big, GzipOptions.default())
+    assert !no_gz.compressed
+    assert no_gz.vary_accept_encoding
+
+    let small = maybe_gzip_response("gzip", "text/plain", "tiny", GzipOptions.default())
+    assert !small.compressed
+    assert !small.vary_accept_encoding
+
+    let img = maybe_gzip_response("gzip", "image/webp", big, GzipOptions.default())
+    assert !img.compressed
+    assert !img.vary_accept_encoding
+}
+
+test "multipart encode and bounded zero-copy parse roundtrip uploads" {
+    let boundary = "silo-test-boundary-42"
+    let parts: Vec<MultipartPart> = [
+        MultipartPart {
+            name: "title",
+            filename: .None,
+            content_type: .None,
+            data: std.bytes.of_str("Interstellar"),
+        },
+        MultipartPart {
+            name: "torrent",
+            filename: .Some("movie.torrent"),
+            content_type: .Some("application/x-bittorrent"),
+            data: [0x64u8, 0x38u8, 0x3Au8, 0x61u8, 0x6Eu8, 0x6Eu8, 0x6Fu8, 0x75u8, 0x6Eu8, 0x63u8, 0x65u8, 0x65u8],
+        },
+    ]
+    let encoded = encode_multipart(boundary, parts.view_of())?
+    let ct = "multipart/form-data; boundary=\"${boundary}\""
+    let parsed = parse_multipart(ct, encoded.view_of(), MultipartLimits.default())?
+    assert parsed.len() == 2
+    assert parsed[0].name == "title"
+    assert parsed[0].filename == .None
+    assert std.text.from_utf8(parsed[0].data.clone())? == "Interstellar"
+    assert parsed[1].name == "torrent"
+    assert parsed[1].filename == .Some("movie.torrent")
+    assert parsed[1].content_type == .Some("application/x-bittorrent")
+    assert parsed[1].data.len() == 12
+
+    // Filename traversal and Windows drive/ADS ':' rejected.
+    assert sanitize_upload_filename("../../etc/sub.srt") == .Some("sub.srt")
+    assert sanitize_upload_filename("..") == .None
+    assert sanitize_upload_filename("bad\r\n.srt") == .None
+    assert sanitize_upload_filename("sub.srt:Zone.Identifier") == .None
+    assert sanitize_upload_filename("C:sub.srt") == .None
+
+    // RFC 2046 section 5.1.1: mid-line preamble boundary ignored; closing delimiter garbage rejected.
+    let preamble_body = "note --${boundary} mid-line\r\n--${boundary} \t\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n--${boundary}-- \t\r\nepilogue"
+    let prem_parsed = parse_multipart(ct, preamble_body, MultipartLimits.default())?
+    assert prem_parsed.len() == 1 && prem_parsed[0].name == "k"
+    assert std.text.from_utf8(prem_parsed[0].data.clone())? == "v"
+
+    let bad_close = "--${boundary}\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n--${boundary}--garbage"
+    assert parse_multipart_spans(ct, bad_close, MultipartLimits.default()) == .Err(.MalformedPart)
+    let no_close = "--${boundary}\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n"
+    assert parse_multipart_spans(ct, no_close, MultipartLimits.default()) == .Err(.MissingEndBoundary)
+    // Closing delimiter alone (zero parts) must be rejected per RFC 2046 section 5.1.1.
+    assert parse_multipart_spans(ct, "--${boundary}--", MultipartLimits.default()) == .Err(.MalformedPart)
+    assert parse_multipart_spans(ct, "--${boundary}--\r\n", MultipartLimits.default()) == .Err(.MalformedPart)
+    assert encode_multipart("b", []) == .Err(.MalformedPart)
+
+    // Boundary collision rejected on encode.
+    let evil: Vec<MultipartPart> = [
+        MultipartPart { name: "x", filename: .None, content_type: .None, data: std.bytes.of_str("--${boundary}") },
+    ]
+    assert encode_multipart(boundary, evil.view_of()) == .Err(.BoundaryCollision)
+
+    // Limits fail closed.
+    let tight = MultipartLimits { max_body_bytes: 16u64, max_parts: 1u64, max_part_header_bytes: 256u64 }
+    assert parse_multipart_spans(ct, encoded.view_of(), tight) == .Err(.BodyTooLarge)
+    let one_part = MultipartLimits { max_body_bytes: 4096u64, max_parts: 1u64, max_part_header_bytes: 256u64 }
+    assert parse_multipart_spans(ct, encoded.view_of(), one_part) == .Err(.TooManyParts)
+    assert extract_multipart_boundary("text/plain") == .Err(.MissingBoundary)
+    assert extract_multipart_boundary("multipart/form-data; boundary=bad@val") == .Err(.BadBoundary)
+}

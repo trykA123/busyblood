@@ -1,0 +1,180 @@
+/// Unit tests for `libs/bthumbhash` (`caps: []`).
+namespace bthumbhash
+
+priv fn make_tiff_orientation(le: bool, field_type: u16, count: u32, val: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(26)
+    if le {
+        b.push_str("II")
+        b.push_u16_le(42u16)
+        b.push_u32_le(8u32)
+        b.push_u16_le(1u16)
+        b.push_u16_le(0x0112u16)
+        b.push_u16_le(field_type)
+        b.push_u32_le(count)
+        b.push_u16_le(val)
+        b.push_u16_le(0u16)
+        b.push_u32_le(0u32)
+    } else {
+        b.push_str("MM")
+        b.push_u16_be(42u16)
+        b.push_u32_be(8u32)
+        b.push_u16_be(1u16)
+        b.push_u16_be(0x0112u16)
+        b.push_u16_be(field_type)
+        b.push_u32_be(count)
+        b.push_u16_be(val)
+        b.push_u16_be(0u16)
+        b.push_u32_be(0u32)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_jpeg_with_exif(tiff: [u8]) -> Vec<u8> {
+    let app1_len = (2 + 6 + tiff.len()).to_u16()
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_bytes([0xFFu8, 0xD8u8, 0xFFu8, 0xE1u8])
+    b.push_u16_be(app1_len)
+    b.push_str("Exif")
+    b.push_bytes([0u8, 0u8])
+    b.push_bytes(tiff)
+    b.push_bytes([0xFFu8, 0xD9u8])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_webp_with_exif(exif_payload: [u8]) -> Vec<u8> {
+    let pad: u64 = exif_payload.len() & 1u64
+    let riff_size = (4 + 8 + exif_payload.len() + pad).to_u32()
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WEBP")
+    b.push_str("EXIF")
+    b.push_u32_le(exif_payload.len().to_u32())
+    b.push_bytes(exif_payload)
+    if pad == 1u64 {
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "thumbhash roundtrips opaque and alpha gradients and rejects bad inputs" {
+    // 8x4 gradient RGBA image (opaque)
+    let w: u32 = 8u32
+    let h: u32 = 4u32
+    let rgba: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            rgba.push((x * 32u32).to_u8())
+            rgba.push((y * 64u32).to_u8())
+            rgba.push((255u32 - x * 24u32).to_u8())
+            rgba.push(255u8)
+        }
+    }
+    let hash = rgba_to_thumb_hash(w, h, rgba.view_of())?
+    // Exact byte-for-byte parity with Evan Wallace's reference ThumbHash encoder.
+    assert std.enc.hex_str(hash.view_of()) == "df150a849a768777807878878777807508f788"
+    let ratio = thumb_hash_to_approximate_aspect_ratio(hash.view_of())?
+    assert ratio > 1.5 && ratio < 2.5
+
+    let avg = thumb_hash_to_average_rgba(hash.view_of())?
+    assert avg == RgbaColor { r: 108u8, g: 96u8, b: 171u8, a: 255u8 }
+
+    let dec = thumb_hash_to_rgba(hash.view_of())?
+    // 8x4 quantizes to lx=7, ly=4 -> ratio=1.75 -> 32 x round(32/1.75) = 32x18 per ThumbHash spec.
+    assert dec.width == 32u32
+    assert dec.height == 18u32
+    assert dec.rgba.len() == (dec.width.to_u64() * dec.height.to_u64() * 4u64)
+    // Exact byte-for-byte parity with Evan Wallace JS reference Uint8Array truncation.
+    assert dec.rgba[0] == 0u8 && dec.rgba[1] == 0u8 && dec.rgba[2] == 255u8 && dec.rgba[3] == 255u8
+    let last = dec.rgba.len() - 4u64
+    assert dec.rgba[last] == 214u8 && dec.rgba[last + 1u64] == 193u8 && dec.rgba[last + 2u64] == 47u8 && dec.rgba[last + 3u64] == 255u8
+
+    // Semi-transparent 4x4 image sets alpha bit and decodes alpha < 255.
+    let alpha_rgba: Vec<u8> = []
+    for _ in 0..16 {
+        alpha_rgba.push(200u8)
+        alpha_rgba.push(100u8)
+        alpha_rgba.push(50u8)
+        alpha_rgba.push(128u8)
+    }
+    let ahash = rgba_to_thumb_hash(4u32, 4u32, alpha_rgba.view_of())?
+    assert (ahash[2] & 0x80u8) != 0u8
+    let aavg = thumb_hash_to_average_rgba(ahash.view_of())?
+    assert aavg.a >= 115u8 && aavg.a <= 140u8
+    let adec = thumb_hash_to_rgba(ahash.view_of())?
+    assert adec.width == 32u32 && adec.height == 32u32
+
+    // Invalid inputs fail closed.
+    assert rgba_to_thumb_hash(0u32, 4u32, []) == .Err(.InvalidDimensions)
+    assert rgba_to_thumb_hash(101u32, 4u32, []) == .Err(.InvalidDimensions)
+    assert rgba_to_thumb_hash(2u32, 2u32, [0u8, 0u8, 0u8]) == .Err(.BufferMismatch)
+    assert thumb_hash_to_rgba([1u8, 2u8]) == .Err(.TooShort)
+    assert thumb_hash_to_rgba(hash.view_of()[0..6]) == .Err(.Truncated)
+    // Alpha ThumbHash with short-side > 5 is impossible per spec and must fail closed.
+    assert thumb_hash_to_rgba([0u8, 0u8, 0x80u8, 6u8, 0u8, 0u8]) == .Err(.Truncated)
+    assert thumb_hash_to_approximate_aspect_ratio([0u8, 0u8, 0x80u8, 6u8, 0u8]) == .Err(.Truncated)
+}
+
+test "exif orientation reads JPEG and WebP LE/BE tags and fails closed" {
+    for v in 1u16..=8u16 {
+        let t_le = make_tiff_orientation(true, 3u16, 1u32, v)
+        let t_be = make_tiff_orientation(false, 3u16, 1u32, v)
+        let jpg_le = make_jpeg_with_exif(t_le.view_of())
+        let jpg_be = make_jpeg_with_exif(t_be.view_of())
+        assert read_jpeg_exif_orientation(jpg_le.view_of()) == .Some(v.to_u8())
+        assert read_jpeg_exif_orientation(jpg_be.view_of()) == .Some(v.to_u8())
+        assert read_exif_orientation(jpg_le.view_of()) == .Some(v.to_u8())
+
+        let wp_raw = make_webp_with_exif(t_le.view_of())
+        assert read_webp_exif_orientation(wp_raw.view_of()) == .Some(v.to_u8())
+        assert read_exif_orientation(wp_raw.view_of()) == .Some(v.to_u8())
+
+        let with_hdr = std.bytes.Bytes.with_capacity(32)
+        with_hdr.push_str("Exif")
+        with_hdr.push_bytes([0u8, 0u8])
+        with_hdr.push_bytes(t_be.view_of())
+        let wp_hdr = make_webp_with_exif(with_hdr.view_of())
+        assert read_webp_exif_orientation(wp_hdr.view_of()) == .Some(v.to_u8())
+
+        let o = Orientation.from_u16(v)
+        assert o is .Some(ori) && ori.to_u16() == v
+    }
+
+    assert Orientation.Rotate90.swaps_dimensions()
+    assert !Orientation.Rotate180.swaps_dimensions()
+    assert Orientation.from_u16(0u16) == .None
+    assert Orientation.from_u16(9u16) == .None
+
+    // Malformed / out-of-range / wrong type/count must fail closed.
+    let bad_val = make_tiff_orientation(true, 3u16, 1u32, 9u16)
+    assert read_tiff_exif_orientation(bad_val.view_of()) == .None
+    let zero_val = make_tiff_orientation(true, 3u16, 1u32, 0u16)
+    assert read_tiff_exif_orientation(zero_val.view_of()) == .None
+    let bad_type = make_tiff_orientation(true, 4u16, 1u32, 6u16)
+    assert read_tiff_exif_orientation(bad_type.view_of()) == .None
+    let bad_count = make_tiff_orientation(true, 3u16, 2u32, 6u16)
+    assert read_tiff_exif_orientation(bad_count.view_of()) == .None
+    let truncated = make_jpeg_with_exif(make_tiff_orientation(true, 3u16, 1u32, 6u16).view_of())
+    assert read_jpeg_exif_orientation(truncated.view_of()[0..14]) == .None
+    // Missing 4-byte trailing next_ifd offset in TIFF IFD0 must fail closed.
+    let no_next_ifd = make_tiff_orientation(true, 3u16, 1u32, 6u16)
+    assert read_tiff_exif_orientation(no_next_ifd.view_of()[0..22]) == .None
+    // Odd-sized WebP EXIF chunk missing its RIFF pad byte INSIDE declared RIFF size must fail closed.
+    let odd_tiff = std.bytes.Bytes.with_capacity(32)
+    odd_tiff.push_bytes(make_tiff_orientation(true, 3u16, 1u32, 6u16).view_of())
+    odd_tiff.push_byte(0u8)
+    let odd_no_pad = std.bytes.Bytes.with_capacity(64)
+    odd_no_pad.push_str("RIFF")
+    odd_no_pad.push_u32_le((4 + 8 + odd_tiff.len()).to_u32())
+    odd_no_pad.push_str("WEBP")
+    odd_no_pad.push_str("EXIF")
+    odd_no_pad.push_u32_le(odd_tiff.len().to_u32())
+    odd_no_pad.push_bytes(odd_tiff.view_of())
+    assert read_webp_exif_orientation(odd_no_pad.view_of()) == .None
+    // Odd-sized WebP EXIF chunk with non-zero pad byte must fail closed (RFC 9649 section 2.3).
+    let odd_bad_pad = make_webp_with_exif(odd_tiff.view_of())
+    let pad_idx = odd_bad_pad.len() - 1
+    odd_bad_pad[pad_idx] = 0xFFu8
+    assert read_webp_exif_orientation(odd_bad_pad.view_of()) == .None
+    assert read_exif_orientation("not an image") == .None
+}

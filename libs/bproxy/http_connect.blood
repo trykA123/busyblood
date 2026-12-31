@@ -1,0 +1,148 @@
+/// Pure Blood sans-I/O HTTP `CONNECT` request encoder and status parser (`caps: []`).
+namespace bproxy
+
+/// Maximum accepted HTTP `CONNECT` response header block in bytes (16 KiB).
+pub const MAX_CONNECT_HEADER_BYTES: u64 = 16384
+
+/// Parsed HTTP `CONNECT` response status line and header length.
+@derive(Copy, Eq, Show)
+pub struct HttpConnectReply {
+    pub status: u16
+    pub head_len: u64
+    pub ok: bool
+}
+
+priv fn format_connect_authority(host: str, port: u16) -> Result<str, ProxyError> {
+    if port == 0u16 {
+        return .Err(.InvalidPort)
+    }
+    let clean = host.trim()
+    let hb: [u8] = clean
+    if hb.is_empty() {
+        return .Err(.MissingHost)
+    }
+    if has_ctl_or_space(hb) {
+        return .Err(.InvalidHost)
+    }
+    for b in hb {
+        if b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' {
+            return .Err(.InvalidHost)
+        }
+    }
+    let has_colon = for b in hb { if b == ':' { break true } } else { false }
+    if has_colon && hb[0] != '[' {
+        .Ok("[${clean}]:${port}")
+    } else {
+        .Ok("${clean}:${port}")
+    }
+}
+
+/// Encodes an HTTP/1.1 `CONNECT <host>:<port> HTTP/1.1` request with optional Basic `Proxy-Authorization`.
+/// Rejects CR/LF/control bytes in host and credentials to prevent header injection.
+pub fn encode_http_connect(
+    host: str,
+    port: u16,
+    username: Option<str>,
+    password: Option<str>,
+) -> Result<Vec<u8>, ProxyError> {
+    let authority = format_connect_authority(host, port)?
+    let out = std.bytes.Bytes.with_capacity(128 + authority.len() * 2)
+    out.push_str("CONNECT ")
+    out.push_str(authority)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(authority)
+    out.push_str("\r\n")
+    if username is .Some(u) {
+        let p = password ?? ""
+        let ub: [u8] = u
+        let pb: [u8] = p
+        if has_ctl(ub) || has_ctl(pb) {
+            return .Err(.ForbiddenChar)
+        }
+        // RFC 7617 section 2: HTTP Basic userid must not contain ':'.
+        for c in ub {
+            if c == ':' {
+                return .Err(.InvalidCredentials)
+            }
+        }
+        let creds = std.bytes.Bytes.with_capacity(ub.len() + 1 + pb.len())
+        creds.push_bytes(ub)
+        creds.push_byte(':')
+        creds.push_bytes(pb)
+        let b64 = std.enc.base64_str(creds.view_of(), .Standard)
+        out.push_str("Proxy-Authorization: Basic ")
+        out.push_str(b64)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn find_header_end(buf: [u8], max_bytes: u64) -> Result<Option<u64>, ProxyError> {
+    let n = buf.len()
+    let scan_limit = std.num.min(n, max_bytes + 4)
+    if scan_limit >= 4 {
+        let i: u64 = 0
+        while i + 3 < scan_limit {
+            if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+                return if i <= max_bytes { .Ok(.Some(i)) } else { .Err(.TooLong) }
+            }
+            i += 1
+        }
+    }
+    if n > max_bytes + 4 {
+        return .Err(.TooLong)
+    }
+    .Ok(.None)
+}
+
+/// Parses the response head of an HTTP `CONNECT` tunnel request.
+/// Returns `.Ok(.None)` when the `\r\n\r\n` terminator has not yet arrived within `MAX_CONNECT_HEADER_BYTES`.
+pub fn parse_http_connect_reply(buf: [u8]) -> Result<Option<HttpConnectReply>, ProxyError> {
+    let .Some(split) = find_header_end(buf, MAX_CONNECT_HEADER_BYTES)? else {
+        return .Ok(.None)
+    }
+    let head = buf[0..split]
+    let status_end = head.len()
+    let i: u64 = 0
+    while i < head.len() {
+        if head[i] == '\r' {
+            if i + 1 >= head.len() || head[i + 1] != '\n' {
+                return .Err(.BadStatus)
+            }
+            if status_end == head.len() {
+                status_end = i
+            }
+            i += 2
+            continue
+        }
+        if head[i] == '\n' {
+            return .Err(.BadStatus)
+        }
+        i += 1
+    }
+    let line = head[0..status_end]
+    if line.len() < 12 {
+        return .Err(.BadStatus)
+    }
+    if line[0] != 'H' || line[1] != 'T' || line[2] != 'T' || line[3] != 'P' ||
+        line[4] != '/' || line[5] != '1' || line[6] != '.' ||
+        (line[7] != '0' && line[7] != '1') || line[8] != ' ' {
+        return .Err(.BadStatus)
+    }
+    let d0 = line[9]
+    let d1 = line[10]
+    let d2 = line[11]
+    if d0 < '1' || d0 > '5' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+        return .Err(.BadStatus)
+    }
+    if line.len() > 12 && line[12] != ' ' {
+        return .Err(.BadStatus)
+    }
+    let status = ((d0 - '0').to_u16() * 100u16) + ((d1 - '0').to_u16() * 10u16) + (d2 - '0').to_u16()
+    .Ok(.Some(HttpConnectReply {
+        status,
+        head_len: split + 4,
+        ok: status >= 200u16 && status < 300u16,
+    }))
+}

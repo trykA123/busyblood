@@ -1,0 +1,94 @@
+/// Pure Blood ASCII, Latin-1, Latin Extended-A, fullwidth, and CJK punctuation folding (`caps: []`).
+namespace bpinyin
+
+/// Returns true when `cp` is a Unicode Combining Diacritical Mark (`U+0300..=U+036F`).
+pub fn is_combining_mark(cp: u32) -> bool {
+    cp >= 0x0300u32 && cp <= 0x036Fu32
+}
+
+/// Returns true when `cp` falls in the CJK Unified Ideographs or Extension A blocks.
+pub fn is_cjk_ideograph(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FFFu32) || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+}
+
+/// Returns true if `input` contains at least one CJK Unified Ideograph.
+pub fn has_cjk(input: str) -> bool {
+    for c in input.chars() {
+        let cp: u32 = c
+        if is_cjk_ideograph(cp) {
+            return true
+        }
+    }
+    false
+}
+
+/// Folds Latin-1 Supplement, Latin Extended-A, fullwidth ASCII, and common punctuation to ASCII.
+/// Returns `.None` for codepoints without a Latin/punctuation fold rule.
+pub fn fold_latin(cp: u32) -> Option<str> {
+    if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+        let ascii = (cp - 0xFEE0u32).to_u8()
+        let lower = if ascii >= 'A' && ascii <= 'Z' { ascii + 32u8 } else { ascii }
+        let out = std.bytes.Bytes.with_capacity(1)
+        out.push_byte(lower)
+        return .Some(std.text.from_utf8_lossy(out.view_of()))
+    }
+    match cp {
+        // Spaces and CJK/typographic punctuation
+        0x00A0u32 | 0x3000u32 | 0x00B7u32 | 0x2022u32 | 0x2027u32 => .Some(" ")
+        0x2010u32 | 0x2011u32 | 0x2012u32 | 0x2013u32 | 0x2014u32 | 0x2212u32 => .Some("-")
+        0x2018u32 | 0x2019u32 => .Some("'")
+        0x201Cu32 | 0x201Du32 => .Some("\"")
+        0x3001u32 | 0x3002u32 | 0xFF0Cu32 | 0xFF0Eu32 => .Some(" ")
+        0x3008u32 | 0x3009u32 | 0x300Au32 | 0x300Bu32 => .Some(" ")
+        0x300Cu32 | 0x300Du32 | 0x300Eu32 | 0x300Fu32 => .Some(" ")
+        0x3010u32 | 0x3011u32 | 0xFF08u32 | 0xFF09u32 => .Some(" ")
+        0xFF1Au32 | 0xFF1Bu32 | 0xFF01u32 | 0xFF1Fu32 => .Some(" ")
+        // Latin-1 Supplement (U+00C0..=U+00FF)
+        0x00C0u32 | 0x00C1u32 | 0x00C2u32 | 0x00C3u32 | 0x00C4u32 | 0x00C5u32 |
+        0x00E0u32 | 0x00E1u32 | 0x00E2u32 | 0x00E3u32 | 0x00E4u32 | 0x00E5u32 => .Some("a")
+        0x00C6u32 | 0x00E6u32 => .Some("ae")
+        0x00C7u32 | 0x00E7u32 => .Some("c")
+        0x00C8u32 | 0x00C9u32 | 0x00CAu32 | 0x00CBu32 |
+        0x00E8u32 | 0x00E9u32 | 0x00EAu32 | 0x00EBu32 => .Some("e")
+        0x00CCu32 | 0x00CDu32 | 0x00CEu32 | 0x00CFu32 |
+        0x00ECu32 | 0x00EDu32 | 0x00EEu32 | 0x00EFu32 => .Some("i")
+        0x00D0u32 | 0x00F0u32 => .Some("d")
+        0x00D1u32 | 0x00F1u32 => .Some("n")
+        0x00D2u32 | 0x00D3u32 | 0x00D4u32 | 0x00D5u32 | 0x00D6u32 | 0x00D8u32 |
+        0x00F2u32 | 0x00F3u32 | 0x00F4u32 | 0x00F5u32 | 0x00F6u32 | 0x00F8u32 => .Some("o")
+        0x00D9u32 | 0x00DAu32 | 0x00DBu32 | 0x00DCu32 |
+        0x00F9u32 | 0x00FAu32 | 0x00FBu32 | 0x00FCu32 => .Some("u")
+        0x00DDu32 | 0x00FDu32 | 0x00FFu32 => .Some("y")
+        0x00DEu32 | 0x00FEu32 => .Some("th")
+        0x00DFu32 => .Some("ss")
+        // Latin Extended-A (U+0100..=U+017F)
+        x if x >= 0x0100u32 && x <= 0x0105u32 => .Some("a")
+        x if x >= 0x0106u32 && x <= 0x010Du32 => .Some("c")
+        x if x >= 0x010Eu32 && x <= 0x0111u32 => .Some("d")
+        x if x >= 0x0112u32 && x <= 0x011Bu32 => .Some("e")
+        x if x >= 0x011Cu32 && x <= 0x0123u32 => .Some("g")
+        x if x >= 0x0124u32 && x <= 0x0127u32 => .Some("h")
+        x if x >= 0x0128u32 && x <= 0x0131u32 => .Some("i")
+        0x0132u32 | 0x0133u32 => .Some("ij")
+        0x0134u32 | 0x0135u32 => .Some("j")
+        0x0136u32 | 0x0137u32 | 0x0138u32 => .Some("k")
+        x if x >= 0x0139u32 && x <= 0x0142u32 => .Some("l")
+        x if x >= 0x0143u32 && x <= 0x014Bu32 => .Some("n")
+        x if x >= 0x014Cu32 && x <= 0x0151u32 => .Some("o")
+        0x0152u32 | 0x0153u32 => .Some("oe")
+        x if x >= 0x0154u32 && x <= 0x0159u32 => .Some("r")
+        x if x >= 0x015Au32 && x <= 0x0161u32 => .Some("s")
+        x if x >= 0x0162u32 && x <= 0x0167u32 => .Some("t")
+        x if x >= 0x0168u32 && x <= 0x0173u32 => .Some("u")
+        0x0174u32 | 0x0175u32 => .Some("w")
+        x if x >= 0x0176u32 && x <= 0x0178u32 => .Some("y")
+        x if x >= 0x0179u32 && x <= 0x017Eu32 => .Some("z")
+        0x017Fu32 => .Some("s")
+        // Precomposed Pinyin caron/diaeresis-tone vowels (U+01CD..=U+01DC)
+        0x01CDu32 | 0x01CEu32 => .Some("a")
+        0x01CFu32 | 0x01D0u32 => .Some("i")
+        0x01D1u32 | 0x01D2u32 => .Some("o")
+        x if x >= 0x01D3u32 && x <= 0x01DCu32 => .Some("u")
+        _ => .None
+    }
+}

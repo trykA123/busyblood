@@ -1,0 +1,400 @@
+/// Pure Blood Evan Wallace ThumbHash RGBA encoder and decoder (`caps: []`).
+/// Matches the reference specification (<= 100x100 RGBA input, LPQA DCT quantization).
+namespace bthumbhash
+
+/// Maximum accepted encoder image width or height per ThumbHash spec.
+pub const MAX_THUMB_DIM: u32 = 100u32
+
+/// Errors returned by ThumbHash encoding or decoding.
+@derive(Copy, Eq, Show)
+pub enum ThumbHashError {
+    InvalidDimensions
+    BufferMismatch
+    TooShort
+    Truncated
+}
+
+/// RGBA8 color value (`4` bytes).
+@derive(Copy, Eq, Show)
+pub struct RgbaColor {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// Decoded RGBA8 image buffer produced by `thumb_hash_to_rgba`.
+@derive(Eq, Show)
+pub struct DecodedImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+@derive(Eq)
+priv struct ChannelCoeffs {
+    pub dc: f64
+    pub ac: Vec<f64>
+    pub scale: f64
+}
+
+priv fn clamp_to_u8(v: f64) -> u8 {
+    // Match Evan Wallace JS reference Uint8Array truncation toward zero after clamping to [0, 255].
+    if v <= 0.0 { 0u8 } else if v >= 255.0 { 255u8 } else { std.f64.floor(v).to_u8() }
+}
+
+priv fn encode_channel(channel: [f64], w: u64, h: u64, nx: u64, ny: u64) -> ChannelCoeffs {
+    let dc: f64 = 0.0
+    let ac: Vec<f64> = []
+    let scale: f64 = 0.0
+    let fx: Vec<f64> = Vec.filled(w, 0.0)
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let cy: u64 = 0
+    while cy < ny {
+        let cx: u64 = 0
+        while cx * ny < nx * (ny - cy) {
+            let f: f64 = 0.0
+            for x in 0..w {
+                fx[x] = std.f64.cos((std.f64.PI / wf) * cx.to_f64() * (x.to_f64() + 0.5))
+            }
+            for y in 0..h {
+                let fy = std.f64.cos((std.f64.PI / hf) * cy.to_f64() * (y.to_f64() + 0.5))
+                let row = y * w
+                for x in 0..w {
+                    f += channel[row + x] * fx[x] * fy
+                }
+            }
+            f /= wf * hf
+            if cx > 0 || cy > 0 {
+                ac.push(f)
+                let af = if f < 0.0 { -f } else { f }
+                if af > scale {
+                    scale = af
+                }
+            } else {
+                dc = f
+            }
+            cx += 1
+        }
+        cy += 1
+    }
+    if scale > 0.0 {
+        for i in 0..ac.len() {
+            ac[i] = 0.5 + (0.5 / scale) * ac[i]
+        }
+    }
+    ChannelCoeffs { dc, ac, scale }
+}
+
+priv fn encode_ac_nibble(ac: [f64], mut is_odd: bool, mut hash: Vec<u8>) {
+    for f in ac {
+        let q = std.f64.round(15.0 * f)
+        let nib = if q <= 0.0 { 0u8 } else if q >= 15.0 { 15u8 } else { q.to_u8() }
+        if is_odd {
+            let last = hash.len() - 1
+            hash[last] = hash[last] | (nib << 4u8)
+        } else {
+            hash.push(nib)
+        }
+        is_odd = !is_odd
+    }
+}
+
+/// Encodes an RGBA8 image (`1..=100` in each dimension) into a compact ThumbHash byte vector.
+pub fn rgba_to_thumb_hash(width: u32, height: u32, rgba: [u8]) -> Result<Vec<u8>, ThumbHashError> {
+    if width == 0u32 || height == 0u32 || width > MAX_THUMB_DIM || height > MAX_THUMB_DIM {
+        return .Err(.InvalidDimensions)
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let px_count = w * h
+    if rgba.len() != px_count * 4u64 {
+        return .Err(.BufferMismatch)
+    }
+
+    // Average color weighted by alpha.
+    let avg_r: f64 = 0.0
+    let avg_g: f64 = 0.0
+    let avg_b: f64 = 0.0
+    let avg_a: f64 = 0.0
+    for i in 0..px_count {
+        let o = i * 4u64
+        let alpha = rgba[o + 3u64].to_f64() / 255.0
+        avg_r += (alpha / 255.0) * rgba[o].to_f64()
+        avg_g += (alpha / 255.0) * rgba[o + 1u64].to_f64()
+        avg_b += (alpha / 255.0) * rgba[o + 2u64].to_f64()
+        avg_a += alpha
+    }
+    if avg_a > 0.0 {
+        avg_r /= avg_a
+        avg_g /= avg_a
+        avg_b /= avg_a
+    }
+
+    let has_alpha = avg_a < px_count.to_f64()
+    let l_limit: u64 = if has_alpha { 5u64 } else { 7u64 }
+    let max_wh = if w > h { w } else { h }
+    let lx_raw = std.f64.round((l_limit.to_f64() * w.to_f64()) / max_wh.to_f64())
+    let ly_raw = std.f64.round((l_limit.to_f64() * h.to_f64()) / max_wh.to_f64())
+    let lx = if lx_raw < 1.0 { 1u64 } else { lx_raw.to_u64() }
+    let ly = if ly_raw < 1.0 { 1u64 } else { ly_raw.to_u64() }
+
+    let l_ch: Vec<f64> = Vec.filled(px_count, 0.0)
+    let p_ch: Vec<f64> = Vec.filled(px_count, 0.0)
+    let q_ch: Vec<f64> = Vec.filled(px_count, 0.0)
+    let a_ch: Vec<f64> = Vec.filled(px_count, 0.0)
+
+    for i in 0..px_count {
+        let o = i * 4u64
+        let alpha = rgba[o + 3u64].to_f64() / 255.0
+        let r = avg_r * (1.0 - alpha) + (alpha / 255.0) * rgba[o].to_f64()
+        let g = avg_g * (1.0 - alpha) + (alpha / 255.0) * rgba[o + 1u64].to_f64()
+        let b = avg_b * (1.0 - alpha) + (alpha / 255.0) * rgba[o + 2u64].to_f64()
+        l_ch[i] = (r + g + b) / 3.0
+        p_ch[i] = (r + g) / 2.0 - b
+        q_ch[i] = r - g
+        a_ch[i] = alpha
+    }
+
+    let l_enc = encode_channel(l_ch.view_of(), w, h, if lx < 3u64 { 3u64 } else { lx }, if ly < 3u64 { 3u64 } else { ly })
+    let p_enc = encode_channel(p_ch.view_of(), w, h, 3u64, 3u64)
+    let q_enc = encode_channel(q_ch.view_of(), w, h, 3u64, 3u64)
+    let a_enc = if has_alpha {
+        encode_channel(a_ch.view_of(), w, h, 5u64, 5u64)
+    } else {
+        ChannelCoeffs { dc: 0.0, ac: [], scale: 0.0 }
+    }
+
+    let is_landscape = w > h
+    let header24: u32 =
+        std.f64.round(63.0 * l_enc.dc).to_u32() |
+        (std.f64.round(31.5 + 31.5 * p_enc.dc).to_u32() << 6u32) |
+        (std.f64.round(31.5 + 31.5 * q_enc.dc).to_u32() << 12u32) |
+        (std.f64.round(31.0 * l_enc.scale).to_u32() << 18u32) |
+        (if has_alpha { 1u32 << 23u32 } else { 0u32 })
+
+    let l_dim_field = if is_landscape { ly } else { lx }
+    let header16: u16 =
+        l_dim_field.to_u16() |
+        (std.f64.round(63.0 * p_enc.scale).to_u16() << 3u16) |
+        (std.f64.round(63.0 * q_enc.scale).to_u16() << 9u16) |
+        (if is_landscape { 1u16 << 15u16 } else { 0u16 })
+
+    let hash: Vec<u8> = [
+        (header24 & 0xFFu32).to_u8(),
+        ((header24 >> 8u32) & 0xFFu32).to_u8(),
+        ((header24 >> 16u32) & 0xFFu32).to_u8(),
+        (header16 & 0xFFu16).to_u8(),
+        ((header16 >> 8u16) & 0xFFu16).to_u8(),
+    ]
+
+    let is_odd = false
+    if has_alpha {
+        let adc = std.f64.round(15.0 * a_enc.dc).to_u8()
+        let asc = std.f64.round(15.0 * a_enc.scale).to_u8()
+        hash.push(adc | (asc << 4u8))
+    }
+
+    encode_ac_nibble(l_enc.ac.view_of(), mut is_odd, mut hash)
+    encode_ac_nibble(p_enc.ac.view_of(), mut is_odd, mut hash)
+    encode_ac_nibble(q_enc.ac.view_of(), mut is_odd, mut hash)
+    if has_alpha {
+        encode_ac_nibble(a_enc.ac.view_of(), mut is_odd, mut hash)
+    }
+    .Ok(hash)
+}
+
+priv fn ac_count(nx: u64, ny: u64) -> u64 {
+    let n: u64 = 0
+    for cy in 0..ny {
+        let cx: u64 = if cy > 0 { 0u64 } else { 1u64 }
+        while cx * ny < nx * (ny - cy) {
+            n += 1
+            cx += 1
+        }
+    }
+    n
+}
+
+priv fn decode_ac_channel(
+    hash: [u8],
+    header_offset: u64,
+    mut ac_index: u64,
+    nx: u64,
+    ny: u64,
+    scale: f64,
+) -> Result<Vec<f64>, ThumbHashError> {
+    let count = ac_count(nx, ny)
+    let ac: Vec<f64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let byte_idx = header_offset + (ac_index >> 1u64)
+        if byte_idx >= hash.len() {
+            return .Err(.Truncated)
+        }
+        let nib = (hash[byte_idx] >> ((ac_index & 1u64).to_u8() << 2u8)) & 15u8
+        ac.push(((nib.to_f64() / 7.5) - 1.0) * scale)
+        ac_index += 1
+    }
+    .Ok(ac)
+}
+
+priv fn parse_header(hash: [u8]) -> Result<(f64, f64, f64, f64, u64, u64, bool, f64, f64, f64, f64, u64), ThumbHashError> {
+    if hash.len() < 5 {
+        return .Err(.TooShort)
+    }
+    let header24 = hash[0].to_u32() | (hash[1].to_u32() << 8u32) | (hash[2].to_u32() << 16u32)
+    let header16 = hash[3].to_u16() | (hash[4].to_u16() << 8u16)
+    let l_dc = (header24 & 63u32).to_f64() / 63.0
+    let p_dc = ((header24 >> 6u32) & 63u32).to_f64() / 31.5 - 1.0
+    let q_dc = ((header24 >> 12u32) & 63u32).to_f64() / 31.5 - 1.0
+    let l_scale = ((header24 >> 18u32) & 31u32).to_f64() / 31.0
+    let has_alpha = (header24 >> 23u32) != 0u32
+    let p_scale = ((header16 >> 3u16) & 63u16).to_f64() / 63.0
+    let q_scale = ((header16 >> 9u16) & 63u16).to_f64() / 63.0
+    let is_landscape = (header16 >> 15u16) != 0u16
+    let l_max: u64 = if has_alpha { 5u64 } else { 7u64 }
+    let l_other = (header16 & 7u16).to_u64()
+    if l_other == 0u64 || l_other > l_max {
+        return .Err(.Truncated)
+    }
+    let lx = if is_landscape { l_max } else { l_other }
+    let ly = if is_landscape { l_other } else { l_max }
+    if lx < 3u64 { lx = 3u64 }
+    if ly < 3u64 { ly = 3u64 }
+    let a_dc = 1.0
+    let a_scale = 0.0
+    let ac_start: u64 = 5u64
+    if has_alpha {
+        if hash.len() < 6 {
+            return .Err(.Truncated)
+        }
+        a_dc = (hash[5] & 15u8).to_f64() / 15.0
+        a_scale = (hash[5] >> 4u8).to_f64() / 15.0
+        ac_start = 6u64
+    }
+    .Ok((l_dc, p_dc, q_dc, l_scale, lx, ly, has_alpha, p_scale, q_scale, a_dc, a_scale, ac_start))
+}
+
+/// Returns the approximate width / height aspect ratio encoded in a ThumbHash.
+pub fn thumb_hash_to_approximate_aspect_ratio(hash: [u8]) -> Result<f64, ThumbHashError> {
+    if hash.len() < 5 {
+        return .Err(.TooShort)
+    }
+    let header = hash[3]
+    let has_alpha = (hash[2] & 0x80u8) != 0u8
+    let is_landscape = (hash[4] & 0x80u8) != 0u8
+    let lx = if is_landscape { if has_alpha { 5u8 } else { 7u8 } } else { header & 7u8 }
+    let ly = if is_landscape { header & 7u8 } else { if has_alpha { 5u8 } else { 7u8 } }
+    let l_max: u8 = if has_alpha { 5u8 } else { 7u8 }
+    let l_other = header & 7u8
+    if l_other == 0u8 || l_other > l_max {
+        return .Err(.Truncated)
+    }
+    .Ok(lx.to_f64() / ly.to_f64())
+}
+
+/// Returns the average RGBA8 color encoded in a ThumbHash.
+pub fn thumb_hash_to_average_rgba(hash: [u8]) -> Result<RgbaColor, ThumbHashError> {
+    let (l_dc, p_dc, q_dc, _, _, _, _, _, _, a_dc, _, _) = parse_header(hash)?
+    let b = l_dc - (2.0 / 3.0) * p_dc
+    let r = (3.0 * l_dc - b + q_dc) / 2.0
+    let g = r - q_dc
+    .Ok(RgbaColor {
+        r: clamp_to_u8(255.0 * r),
+        g: clamp_to_u8(255.0 * g),
+        b: clamp_to_u8(255.0 * b),
+        a: clamp_to_u8(255.0 * a_dc),
+    })
+}
+
+/// Decodes a ThumbHash back into an RGBA8 image (`max(width, height) <= 32`).
+pub fn thumb_hash_to_rgba(hash: [u8]) -> Result<DecodedImage, ThumbHashError> {
+    let (l_dc, p_dc, q_dc, l_scale, lx, ly, has_alpha, p_scale, q_scale, a_dc, a_scale, ac_start) =
+        parse_header(hash)?
+    let ac_index: u64 = 0
+    let l_ac = decode_ac_channel(hash, ac_start, mut ac_index, lx, ly, l_scale)?
+    let p_ac = decode_ac_channel(hash, ac_start, mut ac_index, 3u64, 3u64, p_scale * 1.25)?
+    let q_ac = decode_ac_channel(hash, ac_start, mut ac_index, 3u64, 3u64, q_scale * 1.25)?
+    let a_ac = if has_alpha {
+        decode_ac_channel(hash, ac_start, mut ac_index, 5u64, 5u64, a_scale)?
+    } else {
+        []
+    }
+
+    let ratio = thumb_hash_to_approximate_aspect_ratio(hash)?
+    let w_f = std.f64.round(if ratio > 1.0 { 32.0 } else { 32.0 * ratio })
+    let h_f = std.f64.round(if ratio > 1.0 { 32.0 / ratio } else { 32.0 })
+    let w = if w_f < 1.0 { 1u64 } else { w_f.to_u64() }
+    let h = if h_f < 1.0 { 1u64 } else { h_f.to_u64() }
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+
+    let fx: Vec<f64> = Vec.filled(if lx > 5u64 { lx } else { 5u64 }, 0.0)
+    let fy: Vec<f64> = Vec.filled(if ly > 5u64 { ly } else { 5u64 }, 0.0)
+    let rgba: Vec<u8> = Vec.filled(w * h * 4u64, 0u8)
+
+    for y in 0..h {
+        for x in 0..w {
+            let l = l_dc
+            let p = p_dc
+            let q = q_dc
+            let a = a_dc
+            let nx_max = if lx > 3u64 { lx } else { 3u64 }
+            let ny_max = if ly > 3u64 { ly } else { 3u64 }
+            if has_alpha {
+                if nx_max < 5u64 { nx_max = 5u64 }
+                if ny_max < 5u64 { ny_max = 5u64 }
+            }
+            for cx in 0..nx_max {
+                fx[cx] = std.f64.cos((std.f64.PI / wf) * (x.to_f64() + 0.5) * cx.to_f64())
+            }
+            for cy in 0..ny_max {
+                fy[cy] = std.f64.cos((std.f64.PI / hf) * (y.to_f64() + 0.5) * cy.to_f64())
+            }
+            let j: u64 = 0
+            for cy in 0..ly {
+                let cx: u64 = if cy > 0 { 0u64 } else { 1u64 }
+                let fy2 = fy[cy] * 2.0
+                while cx * ly < lx * (ly - cy) {
+                    l += l_ac[j] * fx[cx] * fy2
+                    j += 1
+                    cx += 1
+                }
+            }
+            let jp: u64 = 0
+            for cy in 0..3u64 {
+                let cx: u64 = if cy > 0 { 0u64 } else { 1u64 }
+                let fy2 = fy[cy] * 2.0
+                while cx < 3u64 - cy {
+                    let f = fx[cx] * fy2
+                    p += p_ac[jp] * f
+                    q += q_ac[jp] * f
+                    jp += 1
+                    cx += 1
+                }
+            }
+            if has_alpha {
+                let ja: u64 = 0
+                for cy in 0..5u64 {
+                    let cx: u64 = if cy > 0 { 0u64 } else { 1u64 }
+                    let fy2 = fy[cy] * 2.0
+                    while cx < 5u64 - cy {
+                        a += a_ac[ja] * fx[cx] * fy2
+                        ja += 1
+                        cx += 1
+                    }
+                }
+            }
+            let b = l - (2.0 / 3.0) * p
+            let r = (3.0 * l - b + q) / 2.0
+            let g = r - q
+            let o = (y * w + x) * 4u64
+            rgba[o] = clamp_to_u8(255.0 * r)
+            rgba[o + 1u64] = clamp_to_u8(255.0 * g)
+            rgba[o + 2u64] = clamp_to_u8(255.0 * b)
+            rgba[o + 3u64] = clamp_to_u8(255.0 * a)
+        }
+    }
+    .Ok(DecodedImage { width: w.to_u32(), height: h.to_u32(), rgba })
+}

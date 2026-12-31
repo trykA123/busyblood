@@ -1,0 +1,152 @@
+/// Unit tests for `libs/bproxy` (`caps: []`).
+namespace bproxy
+
+test "parse_proxy_url handles socks5h, http, auth, IPv6, defaults, and rejects socks5" {
+    let s5 = parse_proxy_url("socks5h://user%3A1:p%40ss@127.0.0.1:1081")?
+    assert s5.scheme == .Socks5h
+    assert s5.host == "127.0.0.1"
+    assert s5.port == 1081u16
+    assert s5.username == .Some("user:1")
+    assert s5.password == .Some("p@ss")
+    assert s5.has_auth()
+    assert s5.endpoint() == "127.0.0.1:1081"
+    assert s5.redacted_url() == "socks5h://***@127.0.0.1:1081"
+    assert !s5.redacted_url().contains("p@ss")
+
+    let s5_def = parse_proxy_url("SOCKS5H://proxy.example.com/")?
+    assert s5_def.scheme == .Socks5h
+    assert s5_def.host == "proxy.example.com"
+    assert s5_def.port == 1080u16
+    assert !s5_def.has_auth()
+    assert s5_def.redacted_url() == "socks5h://proxy.example.com:1080"
+
+    let hp = parse_proxy_url("http://[::1]:8080")?
+    assert hp.scheme == .Http
+    assert hp.host == "[::1]"
+    assert hp.port == 8080u16
+
+    // Plain socks5:// must fail closed to prevent local DNS leaks.
+    assert parse_proxy_url("socks5://127.0.0.1:1080") == .Err(.InvalidScheme)
+    assert parse_proxy_url("https://proxy:8443") == .Err(.InvalidScheme)
+    assert parse_proxy_url("socks5h://bad host:1080") == .Err(.ForbiddenChar)
+    assert parse_proxy_url("socks5h://127.0.0.1:0") == .Err(.InvalidPort)
+    assert parse_proxy_url("socks5h://127.0.0.1:65536") == .Err(.InvalidPort)
+    assert parse_proxy_url("http://proxy:8080/path") == .Err(.InvalidHost)
+    assert parse_proxy_url("http://u%0d%0a:p@proxy:8080") == .Err(.ForbiddenChar)
+}
+
+test "socks5h framing strictly uses ATYP=0x03 and handles partial/error replies" {
+    let g_no = encode_socks5_greeting(false)
+    assert g_no == [0x05u8, 0x01u8, 0x00u8]
+    let g_auth = encode_socks5_greeting(true)
+    assert g_auth == [0x05u8, 0x02u8, 0x02u8, 0x00u8]
+
+    assert parse_socks5_method_choice([0x05u8]) == .Ok(.None)
+    assert parse_socks5_method_choice([0x05u8, 0x00u8]) == .Ok(.Some(0x00u8))
+    assert parse_socks5_method_choice([0x05u8, 0x02u8]) == .Ok(.Some(0x02u8))
+    assert parse_socks5_method_choice([0x05u8, 0xFFu8]) == .Err(.AuthFailed)
+    assert parse_socks5_method_choice([0x04u8, 0x00u8]) == .Err(.ProtocolError)
+
+    let auth = encode_socks5_auth("alice", "pw")?
+    assert auth == [0x01u8, 5u8, 'a', 'l', 'i', 'c', 'e', 2u8, 'p', 'w']
+    assert parse_socks5_auth_reply([0x01u8]) == .Ok(.None)
+    assert parse_socks5_auth_reply([0x01u8, 0x00u8]) == .Ok(.Some(()))
+    assert parse_socks5_auth_reply([0x01u8, 0x01u8]) == .Err(.AuthFailed)
+
+    let req = encode_socks5h_connect("tracker.example.org", 443u16)?
+    assert req[0] == 0x05u8
+    assert req[1] == 0x01u8
+    assert req[2] == 0x00u8
+    assert req[3] == 0x03u8
+    assert req[4] == 19u8
+    assert req[req.len() - 2] == 0x01u8
+    assert req[req.len() - 1] == 0xBBu8
+
+    // Even numeric IPv4/IPv6 strings stay ATYP=0x03.
+    let req_ip = encode_socks5h_connect("1.1.1.1", 80u16)?
+    assert req_ip[3] == 0x03u8
+    let req_v6 = encode_socks5h_connect("[::1]", 443u16)?
+    assert req_v6[3] == 0x03u8
+    assert req_v6[4] == 3u8
+
+    assert encode_socks5h_connect("example.com", 0u16) == .Err(.InvalidPort)
+    assert encode_socks5h_connect("bad\r\nhost", 443u16) == .Err(.InvalidHost)
+    assert encode_socks5_auth("", "pw") == .Err(.InvalidCredentials)
+    assert encode_socks5_auth("alice", "") == .Err(.InvalidCredentials)
+
+    // Partial & full CONNECT replies (IPv4, domain, IPv6, failure code).
+    let rep4 = [0x05u8, 0x00u8, 0x00u8, 0x01u8, 127u8, 0u8, 0u8, 1u8, 0x10u8, 0x20u8]
+    assert parse_socks5_connect_reply(rep4[0..3]) == .Ok(.None)
+    assert parse_socks5_connect_reply(rep4[0..9]) == .Ok(.None)
+    assert parse_socks5_connect_reply(rep4) == .Ok(.Some(Socks5ConnectResult { consumed: 10u64, reply: .Succeeded }))
+
+    let rep_dom = [0x05u8, 0x05u8, 0x00u8, 0x03u8, 3u8, 'a', '.', 'b', 0x00u8, 0x50u8]
+    assert parse_socks5_connect_reply(rep_dom[0..4]) == .Ok(.None)
+    assert parse_socks5_connect_reply(rep_dom) == .Ok(.Some(Socks5ConnectResult { consumed: 10u64, reply: .ConnectionRefused }))
+
+    assert parse_socks5_connect_reply([0x05u8, 0x00u8, 0x00u8, 0x09u8]) == .Err(.ProtocolError)
+    assert parse_socks5_connect_reply([0x05u8, 0x00u8, 0x01u8, 0x01u8]) == .Err(.ProtocolError)
+    // RFC 1928: 0-length domain rejected in ALL CONNECT replies (success and non-zero).
+    assert parse_socks5_connect_reply([0x05u8, 0x00u8, 0x00u8, 0x03u8, 0u8, 0u8, 0x50u8]) == .Err(.ProtocolError)
+    assert parse_socks5_connect_reply([0x05u8, 0x05u8, 0x00u8, 0x03u8, 0u8, 0u8, 0x50u8]) == .Err(.ProtocolError)
+}
+
+test "http CONNECT encoding and status parsing" {
+    let raw = encode_http_connect("api.example.com", 443u16, .Some("u"), .Some("p"))?
+    let txt = std.text.from_utf8(raw)?
+    assert txt.starts_with("CONNECT api.example.com:443 HTTP/1.1\r\n")
+    assert txt.contains("Host: api.example.com:443\r\n")
+    assert txt.contains("Proxy-Authorization: Basic dTpw\r\n")
+    assert txt.ends_with("\r\n\r\n")
+
+    let v6 = encode_http_connect("::1", 8443u16, .None, .None)?
+    let v6_txt = std.text.from_utf8(v6)?
+    assert v6_txt.starts_with("CONNECT [::1]:8443 HTTP/1.1\r\n")
+    assert !v6_txt.contains("Proxy-Authorization")
+
+    // CRLF injection and ':' in HTTP Basic username (RFC 7617 section 2) rejected.
+    assert encode_http_connect("a.com\r\nX-Bad: 1", 443u16, .None, .None) == .Err(.InvalidHost)
+    assert encode_http_connect("a.com", 443u16, .Some("u\r\n"), .Some("p")) == .Err(.ForbiddenChar)
+    assert encode_http_connect("a.com", 443u16, .Some("u:1"), .Some("p")) == .Err(.InvalidCredentials)
+
+    assert parse_http_connect_reply("HTTP/1.1 200 Connection Established\r\n") == .Ok(.None)
+    let ok = parse_http_connect_reply("HTTP/1.1 200 Connection Established\r\nProxy-Agent: x\r\n\r\nextra")?
+    assert ok == .Some(HttpConnectReply { status: 200u16, head_len: 55u64, ok: true })
+    let deny = parse_http_connect_reply("HTTP/1.0 407 Proxy Auth Required\r\n\r\n")?
+    assert deny == .Some(HttpConnectReply { status: 407u16, head_len: 36u64, ok: false })
+    assert parse_http_connect_reply("HTTP/1.1 200 OK\nBad: 1\r\n\r\n") == .Err(.BadStatus)
+    assert parse_http_connect_reply("BAD STATUS\r\n\r\n") == .Err(.BadStatus)
+}
+
+test "should_bypass_proxy handles wildcards, suffixes, ports, and IPv4/IPv6 CIDR" {
+    assert should_bypass_proxy("*", "example.com", .Some(443u16))
+    assert should_bypass_proxy("localhost, 127.0.0.1, .internal.local", "localhost", .None)
+    assert should_bypass_proxy("localhost, .internal.local", "api.internal.local", .Some(8080u16))
+    assert should_bypass_proxy("localhost, .internal.local", "internal.local", .None)
+    assert !should_bypass_proxy("example.com", "notexample.com", .None)
+    assert should_bypass_proxy("example.com:8080", "example.com", .Some(8080u16))
+    assert !should_bypass_proxy("example.com:8080", "example.com", .Some(443u16))
+    assert !should_bypass_proxy("example.com:8080", "example.com", .None)
+    assert should_bypass_proxy("10.0.0.0/8, 192.168.1.0/24", "10.23.45.67", .Some(9000u16))
+    assert should_bypass_proxy("10.0.0.0/8, 192.168.1.0/24", "192.168.1.254", .None)
+    assert !should_bypass_proxy("192.168.1.0/24", "192.168.2.1", .None)
+    assert should_bypass_proxy("fd00::/8, ::1", "fd12::1", .None)
+    assert should_bypass_proxy("::1", "[0:0:0:0:0:0:0:1]", .None)
+    assert should_bypass_proxy("[::1]:9090", "::1", .Some(9090u16))
+    assert !should_bypass_proxy("[::1]:9090", "::1", .Some(80u16))
+    // IP literal vs textual suffix regressions and trailing bracket garbage.
+    assert !should_bypass_proxy("0.2.1", "192.0.2.1", .None)
+    assert !should_bypass_proxy("2.1", "192.0.2.1", .None)
+    assert !should_bypass_proxy("[::1]junk", "::1", .None)
+    assert !should_bypass_proxy("[::1]:bad", "::1", .Some(80u16))
+    assert !should_bypass_proxy("::1", "[::1].", .None)
+    assert !should_bypass_proxy("::1", "[::1]junk", .None)
+    assert !should_bypass_proxy("[::1]./128", "::1", .None)
+    assert !should_bypass_proxy("[::1]junk/128", "::1", .None)
+    assert !should_bypass_proxy("[192.0.2.1]", "192.0.2.1", .None)
+    assert !should_bypass_proxy("[192.0.2.1]/32", "192.0.2.1", .None)
+    assert !should_bypass_proxy("192.0.2.1", "[192.0.2.1]", .None)
+    assert !should_bypass_proxy("192.0.2.0/24", "[192.0.2.1]", .None)
+    assert should_bypass_proxy("192.0.2.1", "192.0.2.1", .None)
+    assert should_bypass_proxy("0177.0.0.1", "127.0.0.1", .None)
+}

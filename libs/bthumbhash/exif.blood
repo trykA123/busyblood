@@ -1,0 +1,252 @@
+/// Pure Blood fail-closed JPEG and WebP EXIF orientation (`0x0112`) tag reader (`caps: []`).
+namespace bthumbhash
+
+/// Typed EXIF Orientation values `1..=8`.
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    Normal
+    FlipH
+    Rotate180
+    FlipV
+    Transpose
+    Rotate90
+    Transverse
+    Rotate270
+}
+
+/// Converts a raw EXIF `0x0112` orientation tag (`1..=8`) into a typed `Orientation`.
+pub fn Orientation.from_u16(v: u16) -> Option<Orientation> {
+    match v {
+        1u16 => .Some(.Normal)
+        2u16 => .Some(.FlipH)
+        3u16 => .Some(.Rotate180)
+        4u16 => .Some(.FlipV)
+        5u16 => .Some(.Transpose)
+        6u16 => .Some(.Rotate90)
+        7u16 => .Some(.Transverse)
+        8u16 => .Some(.Rotate270)
+        _ => .None
+    }
+}
+
+/// Converts an `Orientation` back into its EXIF numeric value (`1..=8`).
+pub fn Orientation.to_u16(o: Orientation) -> u16 {
+    match o {
+        .Normal => 1u16
+        .FlipH => 2u16
+        .Rotate180 => 3u16
+        .FlipV => 4u16
+        .Transpose => 5u16
+        .Rotate90 => 6u16
+        .Transverse => 7u16
+        .Rotate270 => 8u16
+    }
+}
+
+/// Returns true for orientations `5..=8` that swap display width and height.
+pub fn Orientation.swaps_dimensions(o: Orientation) -> bool {
+    match o {
+        .Transpose | .Rotate90 | .Transverse | .Rotate270 => true
+        .Normal | .FlipH | .Rotate180 | .FlipV => false
+    }
+}
+
+priv const MAX_IFD_ENTRIES: u64 = 512u64
+priv const MAX_SCAN_SEGMENTS: u64 = 4096u64
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8u16)
+}
+
+priv fn read_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8u16) | b[off + 1].to_u16()
+}
+
+priv fn read_u16(b: [u8], off: u64, le: bool) -> u16 {
+    if le { read_u16_le(b, off) } else { read_u16_be(b, off) }
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+        (b[off + 1].to_u32() << 8u32) |
+        (b[off + 2].to_u32() << 16u32) |
+        (b[off + 3].to_u32() << 24u32)
+}
+
+priv fn read_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32) |
+        (b[off + 1].to_u32() << 16u32) |
+        (b[off + 2].to_u32() << 8u32) |
+        b[off + 3].to_u32()
+}
+
+priv fn read_u32(b: [u8], off: u64, le: bool) -> u32 {
+    if le { read_u32_le(b, off) } else { read_u32_be(b, off) }
+}
+
+priv fn has_exif_prefix(b: [u8]) -> bool {
+    b.len() >= 6 &&
+        b[0] == 'E' && b[1] == 'x' && b[2] == 'i' && b[3] == 'f' &&
+        b[4] == 0u8 && b[5] == 0u8
+}
+
+/// Parses a raw TIFF header + IFD0 block for EXIF tag `0x0112` (Orientation, `SHORT`, count `1`, value `1..=8`).
+/// Fails closed (returns `.None`) on truncated, malformed, or conflicting TIFF metadata.
+pub fn read_tiff_exif_orientation(tiff: [u8]) -> Option<u8> {
+    if tiff.len() < 8 {
+        return .None
+    }
+    let le: bool = if tiff[0] == 'I' && tiff[1] == 'I' {
+        true
+    } else if tiff[0] == 'M' && tiff[1] == 'M' {
+        false
+    } else {
+        return .None
+    }
+    if read_u16(tiff, 2, le) != 42u16 {
+        return .None
+    }
+    let ifd_off = read_u32(tiff, 4, le).to_u64()
+    if ifd_off < 8 || ifd_off + 2 > tiff.len() {
+        return .None
+    }
+    let entry_count = read_u16(tiff, ifd_off, le).to_u64()
+    if entry_count == 0 || entry_count > MAX_IFD_ENTRIES {
+        return .None
+    }
+    let entries_start = ifd_off + 2
+    let rem = tiff.len() - entries_start
+    if entry_count > rem / 12u64 {
+        return .None
+    }
+    // Require the trailing 4-byte next_ifd offset to fit within TIFF bounds.
+    if entry_count * 12u64 + 4u64 > rem {
+        return .None
+    }
+    let found: Option<u8> = .None
+    for i in 0..entry_count {
+        let off = entries_start + i * 12u64
+        let tag = read_u16(tiff, off, le)
+        if tag != 0x0112u16 {
+            continue
+        }
+        let field_type = read_u16(tiff, off + 2, le)
+        let count = read_u32(tiff, off + 4, le)
+        // Must be SHORT (3) with count == 1.
+        if field_type != 3u16 || count != 1u32 {
+            return .None
+        }
+        let val = read_u16(tiff, off + 8, le)
+        if val < 1u16 || val > 8u16 {
+            return .None
+        }
+        if found is .Some(prev) && prev != val.to_u8() {
+            return .None
+        }
+        found = .Some(val.to_u8())
+    }
+    found
+}
+
+/// Extracts the EXIF `0x0112` orientation (`1..=8`) from a JPEG byte slice.
+/// Stops at SOS (`0xFFDA`) or EOI (`0xFFD9`) and fails closed on malformed segment lengths.
+pub fn read_jpeg_exif_orientation(jpeg: [u8]) -> Option<u8> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFFu8 || jpeg[1] != 0xD8u8 {
+        return .None
+    }
+    let pos: u64 = 2
+    let segs: u64 = 0
+    while pos < jpeg.len() && segs < MAX_SCAN_SEGMENTS {
+        segs += 1
+        if jpeg[pos] != 0xFFu8 {
+            return .None
+        }
+        while pos < jpeg.len() && jpeg[pos] == 0xFFu8 {
+            pos += 1
+        }
+        if pos >= jpeg.len() {
+            return .None
+        }
+        let marker = jpeg[pos]
+        pos += 1
+        // SOS or EOI terminates metadata headers.
+        if marker == 0xDAu8 || marker == 0xD9u8 {
+            return .None
+        }
+        // Standalone markers (TEM, RST0..RST7, SOI) carry no length field.
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD8u8) {
+            continue
+        }
+        if pos + 2 > jpeg.len() {
+            return .None
+        }
+        let seg_len = read_u16_be(jpeg, pos).to_u64()
+        if seg_len < 2 || seg_len > jpeg.len() - pos {
+            return .None
+        }
+        let payload = jpeg[(pos + 2)..(pos + seg_len)]
+        if marker == 0xE1u8 && has_exif_prefix(payload) {
+            let tiff = payload[6..payload.len()]
+            if read_tiff_exif_orientation(tiff) is .Some(o) {
+                return .Some(o)
+            }
+            return .None
+        }
+        pos += seg_len
+    }
+    .None
+}
+
+/// Extracts the EXIF `0x0112` orientation (`1..=8`) from a WebP byte slice.
+/// Walks RIFF chunks honoring even-byte padding and strips an optional `Exif\0\0` prefix.
+pub fn read_webp_exif_orientation(webp: [u8]) -> Option<u8> {
+    if webp.len() < 12 {
+        return .None
+    }
+    if webp[0] != 'R' || webp[1] != 'I' || webp[2] != 'F' || webp[3] != 'F' ||
+        webp[8] != 'W' || webp[9] != 'E' || webp[10] != 'B' || webp[11] != 'P' {
+        return .None
+    }
+    let riff_size = read_u32_le(webp, 4).to_u64()
+    if riff_size < 4 || riff_size > webp.len() - 8 {
+        return .None
+    }
+    let end = 8 + riff_size
+    let pos: u64 = 12
+    let chunks: u64 = 0
+    while pos + 8 <= end && chunks < MAX_SCAN_SEGMENTS {
+        chunks += 1
+        let csize = read_u32_le(webp, pos + 4).to_u64()
+        let data_start = pos + 8
+        if csize > end - data_start {
+            return .None
+        }
+        let is_exif = webp[pos] == 'E' && webp[pos + 1] == 'X' && webp[pos + 2] == 'I' && webp[pos + 3] == 'F'
+        let padded = csize + (csize & 1u64)
+        if padded > end - data_start {
+            return .None
+        }
+        // RFC 9649 section 2.3: odd-sized RIFF chunk pad byte must be 0x00.
+        if (csize & 1u64) == 1u64 && webp[data_start + csize] != 0u8 {
+            return .None
+        }
+        if is_exif {
+            let payload = webp[data_start..(data_start + csize)]
+            let tiff = if has_exif_prefix(payload) { payload[6..payload.len()] } else { payload }
+            return read_tiff_exif_orientation(tiff)
+        }
+        pos = data_start + padded
+    }
+    .None
+}
+
+/// Detects JPEG or WebP and returns its EXIF `0x0112` orientation (`1..=8`), or `.None` on failure.
+pub fn read_exif_orientation(bytes: [u8]) -> Option<u8> {
+    if bytes.len() >= 4 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 {
+        read_jpeg_exif_orientation(bytes)
+    } else if bytes.len() >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' {
+        read_webp_exif_orientation(bytes)
+    } else {
+        .None
+    }
+}

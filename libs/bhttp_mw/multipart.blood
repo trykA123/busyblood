@@ -1,0 +1,456 @@
+/// Pure Blood bounded `multipart/form-data` encoder and zero-copy slice/owned parser (`caps: []`).
+namespace bhttp_mw
+
+/// Default maximum multipart request body size (16 MiB).
+pub const DEFAULT_MAX_MULTIPART_BYTES: u64 = 16777216
+
+/// Default maximum number of parts in one multipart payload.
+pub const DEFAULT_MAX_PARTS: u64 = 64
+
+/// Default maximum header block length per part (4 KiB).
+pub const DEFAULT_MAX_PART_HEADER_BYTES: u64 = 4096
+
+/// Limits governing multipart parsing.
+@derive(Copy, Eq, Show)
+pub struct MultipartLimits {
+    pub max_body_bytes: u64
+    pub max_parts: u64
+    pub max_part_header_bytes: u64
+}
+
+/// Default conservative multipart limits (16 MiB, 64 parts, 4 KiB headers).
+pub fn MultipartLimits.default() -> MultipartLimits {
+    MultipartLimits {
+        max_body_bytes: DEFAULT_MAX_MULTIPART_BYTES,
+        max_parts: DEFAULT_MAX_PARTS,
+        max_part_header_bytes: DEFAULT_MAX_PART_HEADER_BYTES,
+    }
+}
+
+/// Errors returned by multipart encoding or parsing.
+@derive(Copy, Eq, Show)
+pub enum MultipartError {
+    BadBoundary
+    MissingBoundary
+    BodyTooLarge
+    TooManyParts
+    MalformedPart
+    BadHeader
+    HeaderTooLarge
+    MissingDisposition
+    InvalidName
+    BoundaryCollision
+    MissingEndBoundary
+}
+
+/// Zero-copy span describing one parsed multipart part inside the input body slice.
+@derive(Eq, Show)
+pub struct MultipartPartSpan {
+    pub name: str
+    pub filename: Option<str>
+    pub content_type: Option<str>
+    pub data_start: u64
+    pub data_end: u64
+}
+
+/// Owned multipart part for encoding or convenience parsing.
+@derive(Eq, Show)
+pub struct MultipartPart {
+    pub name: str
+    pub filename: Option<str>
+    pub content_type: Option<str>
+    pub data: Vec<u8>
+}
+
+priv fn is_boundary_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+        b == '\'' || b == '(' || b == ')' || b == '+' || b == '_' ||
+        b == ',' || b == '-' || b == '.' || b == '/' || b == ':' || b == '=' || b == '?'
+}
+
+priv fn is_valid_boundary(boundary: str) -> bool {
+    let b: [u8] = boundary
+    if b.is_empty() || b.len() > 70 {
+        return false
+    }
+    for c in b {
+        if !is_boundary_char(c) {
+            return false
+        }
+    }
+    true
+}
+
+/// Sanitizes an uploaded filename to a safe single basename (rejecting empty, `.`, `..`, `:`, NUL, and control chars).
+pub fn sanitize_upload_filename(raw: str) -> Option<str> {
+    let b: [u8] = raw
+    if b.is_empty() || has_ctl(b) {
+        return .None
+    }
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '/' || b[i] == '\\' {
+            start = i + 1
+        }
+    }
+    let base = raw[start..b.len()].trim()
+    if base.is_empty() || base == "." || base == ".." || base.len() > 255 {
+        return .None
+    }
+    for i in 0..base.len() {
+        if base.byte(i) == ':' {
+            return .None
+        }
+    }
+    .Some(base.clone())
+}
+
+/// Extracts and validates the `boundary` parameter from a `multipart/form-data; boundary=...` header.
+pub fn extract_multipart_boundary(content_type: str) -> Result<str, MultipartError> {
+    let b: [u8] = content_type
+    let semi: u64 = b.len()
+    for i in 0..b.len() {
+        if b[i] == ';' {
+            semi = i
+            break
+        }
+    }
+    let ms: u64 = 0
+    let me = semi
+    while ms < me && is_ows(b[ms]) { ms += 1 }
+    while me > ms && is_ows(b[me - 1]) { me -= 1 }
+    if !ascii_eq_ci(b[ms..me], "multipart/form-data") {
+        return .Err(.MissingBoundary)
+    }
+    let i = if semi < b.len() { semi + 1 } else { b.len() }
+    while i < b.len() {
+        let next = i
+        while next < b.len() && b[next] != ';' {
+            next += 1
+        }
+        let eq: Option<u64> = .None
+        for k in i..next {
+            if b[k] == '=' {
+                eq = .Some(k)
+                break
+            }
+        }
+        if eq is .Some(ep) {
+            let ks = i
+            let ke = ep
+            while ks < ke && is_ows(b[ks]) { ks += 1 }
+            while ke > ks && is_ows(b[ke - 1]) { ke -= 1 }
+            if ascii_eq_ci(b[ks..ke], "boundary") {
+                let vs = ep + 1
+                let ve = next
+                while vs < ve && is_ows(b[vs]) { vs += 1 }
+                while ve > vs && is_ows(b[ve - 1]) { ve -= 1 }
+                if ve - vs >= 2 && b[vs] == '"' && b[ve - 1] == '"' {
+                    vs += 1
+                    ve -= 1
+                }
+                let val = content_type[vs..ve]
+                if !is_valid_boundary(val) {
+                    return .Err(.BadBoundary)
+                }
+                return .Ok(val.clone())
+            }
+        }
+        i = if next < b.len() { next + 1 } else { b.len() }
+    }
+    .Err(.MissingBoundary)
+}
+
+priv fn find_bytes(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() {
+        return .Some(start)
+    }
+    if haystack.len() < needle.len() || start > haystack.len() - needle.len() {
+        return .None
+    }
+    let limit = haystack.len() - needle.len()
+    let i = start
+    while i <= limit {
+        let ok = for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_disp_param(val: [u8], key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < val.len() {
+        let semi = i
+        let in_quote = false
+        while semi < val.len() {
+            let c = val[semi]
+            if c == '"' {
+                in_quote = !in_quote
+            } else if c == ';' && !in_quote {
+                break
+            }
+            semi += 1
+        }
+        let eq: Option<u64> = .None
+        for k in i..semi {
+            if val[k] == '=' {
+                eq = .Some(k)
+                break
+            }
+        }
+        if eq is .Some(ep) {
+            let ks = i
+            let ke = ep
+            while ks < ke && is_ows(val[ks]) { ks += 1 }
+            while ke > ks && is_ows(val[ke - 1]) { ke -= 1 }
+            if ascii_eq_ci(val[ks..ke], key) {
+                let vs = ep + 1
+                let ve = semi
+                while vs < ve && is_ows(val[vs]) { vs += 1 }
+                while ve > vs && is_ows(val[ve - 1]) { ve -= 1 }
+                if ve - vs >= 2 && val[vs] == '"' && val[ve - 1] == '"' {
+                    vs += 1
+                    ve -= 1
+                }
+                let s = std.text.from_utf8_slice(val[vs..ve]) catch { std.Malformed { .. } => return .None }
+                return .Some(s)
+            }
+        }
+        i = if semi < val.len() { semi + 1 } else { val.len() }
+    }
+    .None
+}
+
+priv fn parse_part_headers(head: [u8]) -> Result<(str, Option<str>, Option<str>), MultipartError> {
+    let name: Option<str> = .None
+    let filename: Option<str> = .None
+    let ctype: Option<str> = .None
+    let pos: u64 = 0
+    while pos < head.len() {
+        let line_end = pos
+        while line_end + 1 < head.len() && !(head[line_end] == '\r' && head[line_end + 1] == '\n') {
+            if head[line_end] == '\r' || head[line_end] == '\n' {
+                return .Err(.BadHeader)
+            }
+            line_end += 1
+        }
+        if line_end + 1 == head.len() {
+            if head[line_end] == '\r' || head[line_end] == '\n' {
+                return .Err(.BadHeader)
+            }
+            line_end = head.len()
+        }
+        let line = head[pos..line_end]
+        let colon: Option<u64> = .None
+        for k in 0..line.len() {
+            if line[k] == ':' {
+                colon = .Some(k)
+                break
+            }
+        }
+        let .Some(ci) = colon else { return .Err(.BadHeader) }
+        if ci == 0 {
+            return .Err(.BadHeader)
+        }
+        let vs = ci + 1
+        let ve = line.len()
+        while vs < ve && is_ows(line[vs]) { vs += 1 }
+        while ve > vs && is_ows(line[ve - 1]) { ve -= 1 }
+        let val = line[vs..ve]
+        if has_ctl(val) {
+            return .Err(.BadHeader)
+        }
+        if ascii_eq_ci(line[0..ci], "content-disposition") {
+            let .Some(n) = parse_disp_param(val, "name") else { return .Err(.InvalidName) }
+            if n.is_empty() || has_ctl(n) {
+                return .Err(.InvalidName)
+            }
+            name = .Some(n)
+            if parse_disp_param(val, "filename") is .Some(fn_raw) {
+                filename = sanitize_upload_filename(fn_raw)
+            }
+        } else if ascii_eq_ci(line[0..ci], "content-type") {
+            let ct = std.text.from_utf8_slice(val) catch { _ => return .Err(.BadHeader) }
+            ctype = .Some(ct)
+        }
+        pos = if line_end + 2 <= head.len() { line_end + 2 } else { head.len() }
+    }
+    let .Some(final_name) = name else { return .Err(.MissingDisposition) }
+    .Ok((final_name, filename, ctype))
+}
+
+priv fn find_opening_boundary(body: [u8], open_b: [u8]) -> Option<u64> {
+    let search: u64 = 0
+    while search <= body.len() {
+        let .Some(idx) = find_bytes(body, open_b, search) else {
+            return .None
+        }
+        let at_line_start = idx == 0 || (idx >= 2 && body[idx - 2] == '\r' && body[idx - 1] == '\n')
+        if at_line_start {
+            return .Some(idx)
+        }
+        search = idx + 1
+    }
+    .None
+}
+
+priv fn skip_transport_ows(body: [u8], start: u64) -> u64 {
+    let pos = start
+    while pos < body.len() && is_ows(body[pos]) {
+        pos += 1
+    }
+    pos
+}
+
+/// Zero-copy bounded parser returning byte spans for each `multipart/form-data` part.
+/// Validates RFC 2046 section 5.1.1 delimiter line positions and transport padding.
+pub fn parse_multipart_spans(
+    content_type: str,
+    body: [u8],
+    limits: MultipartLimits,
+) -> Result<Vec<MultipartPartSpan>, MultipartError> {
+    if body.len() > limits.max_body_bytes {
+        return .Err(.BodyTooLarge)
+    }
+    let boundary = extract_multipart_boundary(content_type)?
+    let open_delim = "--${boundary}"
+    let next_delim = "\r\n--${boundary}"
+    let open_b: [u8] = open_delim
+    let next_b: [u8] = next_delim
+    let .Some(first) = find_opening_boundary(body, open_b) else {
+        return .Err(.MalformedPart)
+    }
+    let pos = first + open_b.len()
+    let parts: Vec<MultipartPartSpan> = []
+    while true {
+        if pos + 2 <= body.len() && body[pos] == '-' && body[pos + 1] == '-' {
+            if parts.is_empty() {
+                return .Err(.MalformedPart)
+            }
+            let after_close = skip_transport_ows(body, pos + 2)
+            if after_close == body.len() ||
+                (after_close + 1 < body.len() && body[after_close] == '\r' && body[after_close + 1] == '\n') {
+                return .Ok(parts)
+            }
+            return .Err(.MalformedPart)
+        }
+        let after_ows = skip_transport_ows(body, pos)
+        if after_ows + 1 >= body.len() {
+            return .Err(.MissingEndBoundary)
+        }
+        if body[after_ows] != '\r' || body[after_ows + 1] != '\n' {
+            return .Err(.MalformedPart)
+        }
+        if parts.len() >= limits.max_parts {
+            return .Err(.TooManyParts)
+        }
+        pos = after_ows + 2
+        let .Some(hdr_split) = find_bytes(body, "\r\n\r\n", pos) else {
+            return .Err(.BadHeader)
+        }
+        if hdr_split - pos > limits.max_part_header_bytes {
+            return .Err(.HeaderTooLarge)
+        }
+        let (name, filename, ctype) = parse_part_headers(body[pos..hdr_split])?
+        let data_start = hdr_split + 4
+        let .Some(data_end) = find_bytes(body, next_b, data_start) else {
+            return .Err(.MissingEndBoundary)
+        }
+        parts.push(MultipartPartSpan {
+            name,
+            filename,
+            content_type: ctype,
+            data_start,
+            data_end,
+        })
+        pos = data_end + next_b.len()
+    }
+    .Err(.MissingEndBoundary)
+}
+
+/// Parses a `multipart/form-data` payload into owned `MultipartPart` values within `limits`.
+pub fn parse_multipart(
+    content_type: str,
+    body: [u8],
+    limits: MultipartLimits,
+) -> Result<Vec<MultipartPart>, MultipartError> {
+    let spans = parse_multipart_spans(content_type, body, limits)?
+    let out: Vec<MultipartPart> = []
+    for sp in spans {
+        out.push(MultipartPart {
+            name: sp.name.clone(),
+            filename: sp.filename.clone(),
+            content_type: sp.content_type.clone(),
+            data: body[sp.data_start..sp.data_end].to_vec(),
+        })
+    }
+    .Ok(out)
+}
+
+priv fn safe_header_token(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c < 0x20u8 || c == 0x7Fu8 || c == '"' || c == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes `parts` into a valid `multipart/form-data` body using `boundary`.
+/// Rejects invalid boundaries, header-injectable metadata, and data containing `--<boundary>`.
+pub fn encode_multipart(boundary: str, parts: [MultipartPart]) -> Result<Vec<u8>, MultipartError> {
+    if !is_valid_boundary(boundary) {
+        return .Err(.BadBoundary)
+    }
+    if parts.is_empty() {
+        return .Err(.MalformedPart)
+    }
+    let delim = "--${boundary}"
+    let delim_b: [u8] = delim
+    let out = std.bytes.Bytes.with_capacity(256)
+    for part in parts {
+        if part.name.is_empty() || !safe_header_token(part.name) {
+            return .Err(.InvalidName)
+        }
+        if find_bytes(part.data.view_of(), delim_b, 0) is .Some(_) {
+            return .Err(.BoundaryCollision)
+        }
+        out.push_str(delim)
+        out.push_str("\r\nContent-Disposition: form-data; name=\"")
+        out.push_str(part.name)
+        out.push_byte('"')
+        if part.filename is .Some(fn_val) {
+            if !safe_header_token(fn_val) {
+                return .Err(.InvalidName)
+            }
+            out.push_str("; filename=\"")
+            out.push_str(fn_val)
+            out.push_byte('"')
+        }
+        out.push_str("\r\n")
+        if part.content_type is .Some(ct) {
+            if has_ctl(ct) {
+                return .Err(.BadHeader)
+            }
+            out.push_str("Content-Type: ")
+            out.push_str(ct)
+            out.push_str("\r\n")
+        }
+        out.push_str("\r\n")
+        out.push_bytes(part.data.view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str(delim)
+    out.push_str("--\r\n")
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
