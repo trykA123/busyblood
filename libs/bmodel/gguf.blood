@@ -1,0 +1,654 @@
+/// Pure-Blood GGUF v2/v3 header, KV metadata, and tensor table parser over `[u8]` (`caps: []`).
+/// Validates magic, version (2 or 3), alignment, duplicate/empty/NUL keys and tensor names,
+/// nested array depth, strict bool bytes, UTF-8 validity, GGML block layouts, and contiguous
+/// non-overlapping aligned tensor offsets without any filesystem or FFI dependencies.
+namespace bmodel
+
+pub const GGUF_MAGIC_LE: u32 = 0x4655_4747u32
+pub const GGUF_DEFAULT_ALIGNMENT: u64 = 32u64
+pub const GGUF_MAX_KV: u64 = 1_048_576u64
+pub const GGUF_MAX_TENSORS: u64 = 1_048_576u64
+pub const GGUF_MAX_STR_LEN: u64 = 16_777_216u64
+pub const GGUF_MAX_ARRAY_LEN: u64 = 16_777_216u64
+pub const GGUF_MAX_ARRAY_DEPTH: u64 = 8u64
+
+/// Typed error returned by `parse_gguf_bytes`.
+@derive(Eq, Show)
+pub enum GgufError {
+    BadMagic,
+    UnsupportedVersion { version: u32 },
+    Truncated,
+    BadAlignment { alignment: u64 },
+    BadValueType { tag: u32 },
+    BadBool { value: u8 },
+    BadUtf8,
+    BadKey { reason: str },
+    DuplicateKey { key: str },
+    BadTensor { reason: str },
+    DuplicateTensor { name: str },
+    UnknownGgmlType { elem_type: u32 },
+    Overflow,
+    LimitExceeded { what: str },
+}
+
+/// Wire tag for a GGUF metadata value.
+@derive(Copy, Eq, Show)
+pub enum GgufValueType {
+    U8,
+    I8,
+    U16,
+    I16,
+    U32,
+    I32,
+    F32,
+    Bool,
+    Str,
+    Array,
+    U64,
+    I64,
+    F64,
+}
+
+priv fn gguf_vtype_from_u32(tag: u32) -> Option<GgufValueType> {
+    match tag {
+        0u32 => .Some(.U8),
+        1u32 => .Some(.I8),
+        2u32 => .Some(.U16),
+        3u32 => .Some(.I16),
+        4u32 => .Some(.U32),
+        5u32 => .Some(.I32),
+        6u32 => .Some(.F32),
+        7u32 => .Some(.Bool),
+        8u32 => .Some(.Str),
+        9u32 => .Some(.Array),
+        10u32 => .Some(.U64),
+        11u32 => .Some(.I64),
+        12u32 => .Some(.F64),
+        _ => .None,
+    }
+}
+
+/// Parsed GGUF metadata value. Arrays retain a zero-copy span descriptor so large
+/// tokenizer vocabularies do not allocate until explicitly read with `read_*_array`.
+@derive(Eq, Show)
+pub enum GgufValue {
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    Bool(bool),
+    Str(str),
+    Array { elem_type: GgufValueType, count: u64, data_offset: u64 },
+    U64(u64),
+    I64(i64),
+    F64(f64),
+}
+
+/// Validated metadata for one tensor inside a GGUF byte slice (56 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct GgufTensorInfo {
+    pub elem_type: u32,
+    pub n_dims: u32,
+    pub dims: [u64; 4],
+    pub abs_offset: u64,
+    pub byte_len: u64,
+}
+
+/// Parsed and strictly validated GGUF v2/v3 metadata and tensor table.
+pub struct GgufMeta {
+    pub version: u32,
+    pub alignment: u64,
+    pub kv_count: u64,
+    pub tensor_count: u64,
+    pub data_offset: u64,
+    priv kv: Map<str, GgufValue>,
+    priv kv_keys: Vec<str>,
+    priv tensors: Map<str, GgufTensorInfo>,
+    priv tensor_names: Vec<str>,
+}
+
+priv fn u8_to_i8_checked(b: u8) -> i8 {
+    if b >= 128u8 { (b.to_i32() - 256).to_i8() } else { b.to_i8() }
+}
+
+priv fn u16_to_i16_checked(v: u16) -> i16 {
+    if v >= 32768u16 { (v.to_i32() - 65536).to_i16() } else { v.to_i16() }
+}
+
+priv fn align_up_gguf(off: u64, align: u64) -> Option<u64> {
+    if align <= 1u64 {
+        return .Some(off)
+    }
+    let rem: u64 = off & (align - 1u64)
+    if rem == 0u64 {
+        return .Some(off)
+    }
+    let add: u64 = align - rem
+    if off > std.u64.MAX - add {
+        return .None
+    }
+    .Some(off + add)
+}
+
+priv fn has_nul(s: [u8]) -> bool {
+    for i in 0..s.len() {
+        if s[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_power_of_two(x: u64) -> bool {
+    x != 0u64 && (x & (x - 1u64)) == 0u64
+}
+
+priv fn scalar_elem_size(vt: GgufValueType) -> Option<u64> {
+    match vt {
+        .U8 | .I8 | .Bool => .Some(1u64),
+        .U16 | .I16 => .Some(2u64),
+        .U32 | .I32 | .F32 => .Some(4u64),
+        .U64 | .I64 | .F64 => .Some(8u64),
+        .Str | .Array => .None,
+    }
+}
+
+priv fn read_str_range(bytes: [u8], pos: u64) -> (u64, u64, u64) fails { GgufError } {
+    if bytes.len() - pos < 8u64 {
+        fail GgufError.Truncated
+    }
+    let slen: u64 = std.bytes.load_u64_le(bytes, pos)
+    let start: u64 = pos + 8u64
+    if slen > GGUF_MAX_STR_LEN {
+        fail GgufError.LimitExceeded { what: "string length" }
+    }
+    if slen > bytes.len() - start {
+        fail GgufError.Truncated
+    }
+    let end: u64 = start + slen
+    std.bytes.validate_utf8(bytes[start..end]) catch {
+        std.Malformed { .. } => fail GgufError.BadUtf8,
+    }
+    (start, end, end)
+}
+
+priv fn skip_value_at(bytes: [u8], pos: u64, vt: GgufValueType, depth: u64) -> u64 fails { GgufError } {
+    if depth > GGUF_MAX_ARRAY_DEPTH {
+        fail GgufError.LimitExceeded { what: "array nesting depth" }
+    }
+    match vt {
+        .Bool => {
+            if bytes.len() - pos < 1u64 { fail GgufError.Truncated }
+            let b: u8 = bytes[pos]
+            if b > 1u8 { fail GgufError.BadBool { value: b } }
+            pos + 1u64
+        },
+        .U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .F32 | .U64 | .I64 | .F64 => {
+            let .Some(sz) = scalar_elem_size(vt) else { fail GgufError.Overflow }
+            if bytes.len() - pos < sz { fail GgufError.Truncated }
+            pos + sz
+        },
+        .Str => {
+            let (_s, _e, next) = read_str_range(bytes, pos)?
+            next
+        },
+        .Array => {
+            if bytes.len() - pos < 12u64 { fail GgufError.Truncated }
+            let tag: u32 = std.bytes.load_u32_le(bytes, pos)
+            let .Some(et) = gguf_vtype_from_u32(tag) else {
+                fail GgufError.BadValueType { tag }
+            }
+            let count: u64 = std.bytes.load_u64_le(bytes, pos + 4u64)
+            if count > GGUF_MAX_ARRAY_LEN {
+                fail GgufError.LimitExceeded { what: "array length" }
+            }
+            let cur: u64 = pos + 12u64
+            if scalar_elem_size(et) is .Some(sz) {
+                if count > (bytes.len() - cur) / sz { fail GgufError.Truncated }
+                if et == .Bool {
+                    for i in 0..count {
+                        let bv: u8 = bytes[cur + i]
+                        if bv > 1u8 { fail GgufError.BadBool { value: bv } }
+                    }
+                }
+                return cur + count * sz
+            }
+            for _i in 0..count {
+                cur = skip_value_at(bytes, cur, et, depth + 1u64)?
+            }
+            cur
+        },
+    }
+}
+
+priv fn read_value_at(bytes: [u8], pos: u64, vt: GgufValueType) -> (GgufValue, u64) fails { GgufError } {
+    match vt {
+        .U8 => {
+            if bytes.len() - pos < 1u64 { fail GgufError.Truncated }
+            (.U8(bytes[pos]), pos + 1u64)
+        },
+        .I8 => {
+            if bytes.len() - pos < 1u64 { fail GgufError.Truncated }
+            (.I8(u8_to_i8_checked(bytes[pos])), pos + 1u64)
+        },
+        .U16 => {
+            if bytes.len() - pos < 2u64 { fail GgufError.Truncated }
+            (.U16(std.bytes.load_u16_le(bytes, pos)), pos + 2u64)
+        },
+        .I16 => {
+            if bytes.len() - pos < 2u64 { fail GgufError.Truncated }
+            (.I16(u16_to_i16_checked(std.bytes.load_u16_le(bytes, pos))), pos + 2u64)
+        },
+        .U32 => {
+            if bytes.len() - pos < 4u64 { fail GgufError.Truncated }
+            (.U32(std.bytes.load_u32_le(bytes, pos)), pos + 4u64)
+        },
+        .I32 => {
+            if bytes.len() - pos < 4u64 { fail GgufError.Truncated }
+            (.I32(std.bytes.load_i32_le(bytes, pos)), pos + 4u64)
+        },
+        .F32 => {
+            if bytes.len() - pos < 4u64 { fail GgufError.Truncated }
+            (.F32(std.f32.from_bits(std.bytes.load_u32_le(bytes, pos))), pos + 4u64)
+        },
+        .Bool => {
+            if bytes.len() - pos < 1u64 { fail GgufError.Truncated }
+            let b: u8 = bytes[pos]
+            if b > 1u8 { fail GgufError.BadBool { value: b } }
+            (.Bool(b == 1u8), pos + 1u64)
+        },
+        .Str => {
+            let (s, e, next) = read_str_range(bytes, pos)?
+            let val: str = std.text.from_utf8_slice(bytes[s..e]) catch {
+                std.Malformed { .. } => fail GgufError.BadUtf8,
+            }
+            (.Str(move val), next)
+        },
+        .Array => {
+            if bytes.len() - pos < 12u64 { fail GgufError.Truncated }
+            let tag: u32 = std.bytes.load_u32_le(bytes, pos)
+            let .Some(et) = gguf_vtype_from_u32(tag) else {
+                fail GgufError.BadValueType { tag }
+            }
+            let count: u64 = std.bytes.load_u64_le(bytes, pos + 4u64)
+            let data_offset: u64 = pos + 12u64
+            let next: u64 = skip_value_at(bytes, pos, .Array, 1u64)?
+            (.Array { elem_type: et, count, data_offset }, next)
+        },
+        .U64 => {
+            if bytes.len() - pos < 8u64 { fail GgufError.Truncated }
+            (.U64(std.bytes.load_u64_le(bytes, pos)), pos + 8u64)
+        },
+        .I64 => {
+            if bytes.len() - pos < 8u64 { fail GgufError.Truncated }
+            (.I64(std.bytes.load_i64_le(bytes, pos)), pos + 8u64)
+        },
+        .F64 => {
+            if bytes.len() - pos < 8u64 { fail GgufError.Truncated }
+            (.F64(std.f64.from_bits(std.bytes.load_u64_le(bytes, pos))), pos + 8u64)
+        },
+    }
+}
+
+priv fn checked_tensor_bytes(elem_type: u32, n_dims: u32, dims: [u64; 4]) -> u64 fails { GgufError } {
+    let .Some(lay) = ggml_block_layout(elem_type) else {
+        fail GgufError.UnknownGgmlType { elem_type }
+    }
+    if dims[0u64] == 0u64 || (dims[0u64] % lay.elements) != 0u64 {
+        fail GgufError.BadTensor { reason: "dim[0] not a positive multiple of block elements" }
+    }
+    let total: u64 = dims[0u64] / lay.elements
+    if total > std.u64.MAX / lay.bytes {
+        fail GgufError.Overflow
+    }
+    total *= lay.bytes
+    for d in 1..n_dims.to_u64() {
+        let dim_v: u64 = dims[d]
+        if dim_v == 0u64 {
+            fail GgufError.BadTensor { reason: "zero tensor dimension" }
+        }
+        if total > std.u64.MAX / dim_v {
+            fail GgufError.Overflow
+        }
+        total *= dim_v
+    }
+    total
+}
+
+priv struct RawTensorDesc {
+    name: str,
+    elem_type: u32,
+    n_dims: u32,
+    dims: [u64; 4],
+    rel_offset: u64,
+    byte_len: u64,
+}
+
+/// Parses and strictly validates a GGUF v2 or v3 byte slice without ambient I/O.
+pub fn parse_gguf_bytes(bytes: [u8]) -> GgufMeta fails { GgufError } {
+    if bytes.len() < 24u64 {
+        fail GgufError.Truncated
+    }
+    if std.bytes.load_u32_le(bytes, 0u64) != GGUF_MAGIC_LE {
+        fail GgufError.BadMagic
+    }
+    let version: u32 = std.bytes.load_u32_le(bytes, 4u64)
+    if version != 2u32 && version != 3u32 {
+        fail GgufError.UnsupportedVersion { version }
+    }
+    let tensor_count: u64 = std.bytes.load_u64_le(bytes, 8u64)
+    let kv_count: u64 = std.bytes.load_u64_le(bytes, 16u64)
+    if kv_count > GGUF_MAX_KV {
+        fail GgufError.LimitExceeded { what: "kv_count" }
+    }
+    if tensor_count > GGUF_MAX_TENSORS {
+        fail GgufError.LimitExceeded { what: "tensor_count" }
+    }
+
+    let pos: u64 = 24u64
+    let alignment: u64 = GGUF_DEFAULT_ALIGNMENT
+    let kv: Map<str, GgufValue> = Map.new()
+    let kv_keys: Vec<str> = Vec.with_capacity(if kv_count < 256u64 { kv_count } else { 256u64 })
+    for _ki in 0..kv_count {
+        let (ks, ke, after_k) = read_str_range(bytes, pos)?
+        if ke == ks || has_nul(bytes[ks..ke]) {
+            fail GgufError.BadKey { reason: "empty or NUL key" }
+        }
+        let key: str = std.text.from_utf8_slice(bytes[ks..ke]) catch {
+            std.Malformed { .. } => fail GgufError.BadUtf8,
+        }
+        if kv.contains(key.clone()) {
+            fail GgufError.DuplicateKey { key }
+        }
+        if bytes.len() - after_k < 4u64 {
+            fail GgufError.Truncated
+        }
+        let tag: u32 = std.bytes.load_u32_le(bytes, after_k)
+        let .Some(vt) = gguf_vtype_from_u32(tag) else {
+            fail GgufError.BadValueType { tag }
+        }
+        let (val, next_pos) = read_value_at(bytes, after_k + 4u64, vt)?
+        if key == "general.alignment" {
+            let .U32(al) = val else {
+                fail GgufError.BadAlignment { alignment: 0u64 }
+            }
+            let alu: u64 = al.to_u64()
+            if !is_power_of_two(alu) {
+                fail GgufError.BadAlignment { alignment: alu }
+            }
+            alignment = alu
+        }
+        kv_keys.push(key.clone())
+        kv.insert(move key, move val)
+        pos = next_pos
+    }
+
+    let raw_tensors: Vec<RawTensorDesc> = Vec.with_capacity(if tensor_count < 512u64 { tensor_count } else { 512u64 })
+    let seen_names: Set<str> = Set.new()
+    for _ti in 0..tensor_count {
+        let (ns, ne, after_n) = read_str_range(bytes, pos)?
+        if ne == ns || has_nul(bytes[ns..ne]) {
+            fail GgufError.BadTensor { reason: "empty or NUL tensor name" }
+        }
+        let name: str = std.text.from_utf8_slice(bytes[ns..ne]) catch {
+            std.Malformed { .. } => fail GgufError.BadUtf8,
+        }
+        if !seen_names.insert(name.clone()) {
+            fail GgufError.DuplicateTensor { name }
+        }
+        if bytes.len() - after_n < 4u64 {
+            fail GgufError.Truncated
+        }
+        let n_dims: u32 = std.bytes.load_u32_le(bytes, after_n)
+        if n_dims == 0u32 || n_dims > 4u32 {
+            fail GgufError.BadTensor { reason: "n_dims must be in 1..=4" }
+        }
+        let cur: u64 = after_n + 4u64
+        let dims_bytes: u64 = n_dims.to_u64() * 8u64
+        if bytes.len() - cur < dims_bytes {
+            fail GgufError.Truncated
+        }
+        let dims: [u64; 4] = [1u64, 1u64, 1u64, 1u64]
+        for di in 0..n_dims.to_u64() {
+            dims[di] = std.bytes.load_u64_le(bytes, cur + di * 8u64)
+        }
+        cur += dims_bytes
+        if bytes.len() - cur < 12u64 {
+            fail GgufError.Truncated
+        }
+        let elem_type: u32 = std.bytes.load_u32_le(bytes, cur)
+        let rel_offset: u64 = std.bytes.load_u64_le(bytes, cur + 4u64)
+        let byte_len: u64 = checked_tensor_bytes(elem_type, n_dims, dims)?
+        raw_tensors.push(RawTensorDesc {
+            name: move name,
+            elem_type,
+            n_dims,
+            dims,
+            rel_offset,
+            byte_len,
+        })
+        pos = cur + 12u64
+    }
+
+    let data_offset: u64 = if tensor_count == 0u64 {
+        pos
+    } else {
+        let .Some(aligned) = align_up_gguf(pos, alignment) else {
+            fail GgufError.Overflow
+        }
+        if aligned > bytes.len() {
+            fail GgufError.Truncated
+        }
+        aligned
+    }
+    let avail: u64 = bytes.len() - data_offset
+    let expected_off: u64 = 0u64
+    let expected_ovf: bool = false
+    let tensors: Map<str, GgufTensorInfo> = Map.new()
+    let tensor_names: Vec<str> = Vec.with_capacity(raw_tensors.len())
+    for i in 0..raw_tensors.len() {
+        let .Some(rt) = raw_tensors.get_view(i) else { continue }
+        if expected_ovf {
+            fail GgufError.Truncated
+        }
+        if rt.rel_offset != expected_off {
+            fail GgufError.BadTensor { reason: "non-contiguous or misaligned tensor offset" }
+        }
+        if rt.rel_offset > avail || rt.byte_len > avail - rt.rel_offset {
+            fail GgufError.Truncated
+        }
+        if rt.byte_len > std.u64.MAX - rt.rel_offset {
+            fail GgufError.Overflow
+        }
+        match align_up_gguf(rt.rel_offset + rt.byte_len, alignment) {
+            .Some(next_off) => expected_off = next_off,
+            .None => expected_ovf = true,
+        }
+        let tname: str = rt.name.clone()
+        tensor_names.push(tname.clone())
+        tensors.insert(move tname, GgufTensorInfo {
+            elem_type: rt.elem_type,
+            n_dims: rt.n_dims,
+            dims: rt.dims,
+            abs_offset: data_offset + rt.rel_offset,
+            byte_len: rt.byte_len,
+        })
+    }
+
+    GgufMeta {
+        version,
+        alignment,
+        kv_count,
+        tensor_count,
+        data_offset,
+        kv: move kv,
+        kv_keys: move kv_keys,
+        tensors: move tensors,
+        tensor_names: move tensor_names,
+    }
+}
+
+pub fn GgufMeta.names(m: GgufMeta) -> [str] {
+    m.tensor_names.view_of()
+}
+
+pub fn GgufMeta.keys(m: GgufMeta) -> [str] {
+    m.kv_keys.view_of()
+}
+
+pub fn GgufMeta.find_tensor(m: GgufMeta, name: str) -> Option<GgufTensorInfo> {
+    m.tensors.lookup(name)
+}
+
+pub fn GgufMeta.tensor_bytes(m: GgufMeta, bytes: [u8], t: GgufTensorInfo) -> Option<[u8]> {
+    if t.abs_offset < m.data_offset || t.abs_offset > bytes.len() || t.byte_len > bytes.len() - t.abs_offset {
+        return .None
+    }
+    .Some(bytes[t.abs_offset..t.abs_offset + t.byte_len])
+}
+
+pub fn GgufMeta.get_kv(m: GgufMeta, key: str) -> Option<GgufValue> {
+    m.kv.lookup(key)
+}
+
+pub fn GgufMeta.get_str(m: GgufMeta, key: str) -> Option<str> {
+    match m.kv.lookup(key) {
+        .Some(.Str(s)) => .Some(move s),
+        _ => .None,
+    }
+}
+
+pub fn GgufMeta.get_u32(m: GgufMeta, key: str) -> Option<u32> {
+    match m.kv.lookup(key) {
+        .Some(.U32(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn GgufMeta.get_i32(m: GgufMeta, key: str) -> Option<i32> {
+    match m.kv.lookup(key) {
+        .Some(.I32(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn GgufMeta.get_u64(m: GgufMeta, key: str) -> Option<u64> {
+    match m.kv.lookup(key) {
+        .Some(.U64(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn GgufMeta.get_i64(m: GgufMeta, key: str) -> Option<i64> {
+    match m.kv.lookup(key) {
+        .Some(.I64(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn GgufMeta.get_f32(m: GgufMeta, key: str) -> Option<f32> {
+    match m.kv.lookup(key) {
+        .Some(.F32(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn GgufMeta.get_f64(m: GgufMeta, key: str) -> Option<f64> {
+    match m.kv.lookup(key) {
+        .Some(.F64(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn GgufMeta.get_bool(m: GgufMeta, key: str) -> Option<bool> {
+    match m.kv.lookup(key) {
+        .Some(.Bool(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Reads a validated GGUF `Array<String>` KV entry from `bytes`.
+pub fn GgufMeta.read_str_array(m: GgufMeta, bytes: [u8], key: str) -> Option<Vec<str>> {
+    let .Some(.Array { elem_type: .Str, count, data_offset }) = m.kv.lookup(key) else {
+        return .None
+    }
+    let out: Vec<str> = Vec.with_capacity(if count < 1024u64 { count } else { 1024u64 })
+    let cur: u64 = data_offset
+    for _i in 0..count {
+        if cur > bytes.len() { return .None }
+        let res = try { read_str_range(bytes, cur)? }
+        let .Ok((s, e, next)) = res else { return .None }
+        let text: str = std.text.from_utf8_slice(bytes[s..e]) catch {
+            std.Malformed { .. } => return .None,
+        }
+        out.push(move text)
+        cur = next
+    }
+    .Some(move out)
+}
+
+/// Reads a validated GGUF `Array<Int32>` or `Array<Uint32>` KV entry from `bytes`.
+pub fn GgufMeta.read_i32_array(m: GgufMeta, bytes: [u8], key: str) -> Option<Vec<i32>> {
+    let .Some(.Array { elem_type, count, data_offset }) = m.kv.lookup(key) else {
+        return .None
+    }
+    if elem_type != .I32 && elem_type != .U32 {
+        return .None
+    }
+    if data_offset > bytes.len() || count > (bytes.len() - data_offset) / 4u64 {
+        return .None
+    }
+    let out: Vec<i32> = Vec.with_capacity(if count < 1024u64 { count } else { 1024u64 })
+    for i in 0..count {
+        out.push(std.bytes.load_i32_le(bytes, data_offset + i * 4u64))
+    }
+    .Some(move out)
+}
+
+/// Reads a validated GGUF `Array<Float32>` KV entry from `bytes`.
+pub fn GgufMeta.read_f32_array(m: GgufMeta, bytes: [u8], key: str) -> Option<Vec<f32>> {
+    let .Some(.Array { elem_type: .F32, count, data_offset }) = m.kv.lookup(key) else {
+        return .None
+    }
+    if data_offset > bytes.len() || count > (bytes.len() - data_offset) / 4u64 {
+        return .None
+    }
+    let out: Vec<f32> = Vec.with_capacity(if count < 1024u64 { count } else { 1024u64 })
+    for i in 0..count {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, data_offset + i * 4u64)))
+    }
+    .Some(move out)
+}
+
+/// Reads a validated GGUF `Array<Bool>` KV entry from `bytes`.
+pub fn GgufMeta.read_bool_array(m: GgufMeta, bytes: [u8], key: str) -> Option<Vec<bool>> {
+    let .Some(.Array { elem_type: .Bool, count, data_offset }) = m.kv.lookup(key) else {
+        return .None
+    }
+    if data_offset > bytes.len() || count > bytes.len() - data_offset {
+        return .None
+    }
+    let out: Vec<bool> = Vec.with_capacity(if count < 1024u64 { count } else { 1024u64 })
+    for i in 0..count {
+        let bv: u8 = bytes[data_offset + i]
+        if bv > 1u8 { return .None }
+        out.push(bv == 1u8)
+    }
+    .Some(move out)
+}
+
+/// Dequantizes selected embedding rows directly from a 2D GGUF tensor inside `bytes`.
+pub fn GgufMeta.gather_embeddings(
+    m: GgufMeta,
+    bytes: [u8],
+    tensor_name: str,
+    token_ids: [u32],
+) -> Option<Vec<f32>> {
+    let .Some(t) = m.find_tensor(tensor_name) else { return .None }
+    if t.n_dims != 2u32 { return .None }
+    let .Some(raw) = m.tensor_bytes(bytes, t) else { return .None }
+    gather_embedding_rows(t.elem_type, raw, t.dims[1u64], t.dims[0u64], token_ids)
+}

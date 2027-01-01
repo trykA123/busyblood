@@ -263,9 +263,9 @@ case "$bw_to_out" in *'"timed_out":true'*) [ "$bw_to_rc" -eq 124 ] && ok || fail
 
 # 2k. v0.3.0 adversarial smoke checks: bpoly untagged --strict & caps, bmcp --list-tools & invalid --max-bytes
 POLY_DIR="$TMP_ROOT/poly_smoke"; mkdir -p "$POLY_DIR"
-printf '/// smoke\nnamespace smoke\n// TODO(blood 0.0.28): untagged shim\npub fn f() -> u64 { 1 }\n' > "$POLY_DIR/smoke.blood"
+printf '/// smoke\nnamespace smoke\n// TODO(blood 0.0.30): untagged shim\npub fn f() -> u64 { 1 }\n' > "$POLY_DIR/smoke.blood"
 set +e
-bpoly_scan_out=$(run_bounded "$BIN_DIR/bpoly" scan "$POLY_DIR" --toolchain 0.0.28 --strict --json 2>/dev/null); bpoly_scan_rc=$?
+bpoly_scan_out=$(run_bounded "$BIN_DIR/bpoly" scan "$POLY_DIR" --toolchain 0.0.30 --strict --json 2>/dev/null); bpoly_scan_rc=$?
 bmcp_list_out=$(run_bounded "$BIN_DIR/bmcp" --list-tools --json 2>/dev/null); bmcp_list_rc=$?
 run_bounded "$BIN_DIR/bmcp" --max-bytes 0 --json >/dev/null 2>&1; bmcp_bad_rc=$?
 set -e
@@ -383,7 +383,7 @@ for tool in $ALL_TOOLS; do
         esac
     done
 done
-if bun -e 'const fs=require("fs"); const ms=[...fs.readFileSync(process.argv[2],"utf8").matchAll(/^[ \t]*pub[ \t]+const[ \t]+TOOLKIT_VERSION:[ \t]*str[ \t]*=[ \t]*"([^"]+)"[ \t]*$/gm)]; if (ms.length!==1||!ms[0][1]) throw new Error("expected exactly 1 TOOLKIT_VERSION in " + process.argv[2] + " (found " + ms.length + ")"); const expectedVersion=ms[0][1]; for (const ln of fs.readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean)) { const [t,s]=ln.split("\t"); const j=JSON.parse(s); if (j.name!==t||j.version!==expectedVersion||j.blood!=="0.0.28"||j.impl!=="blood"||!j.arch) throw new Error(t+":"+s+" (expected version "+expectedVersion+")"); }' "$VERSIONS_FILE" "$REPO_ROOT/libs/bcore/version.blood"; then ok; else fail "version_json_schema" "invalid --version --json schema or version mismatch"; fi
+if bun -e 'const fs=require("fs"); const ms=[...fs.readFileSync(process.argv[2],"utf8").matchAll(/^[ \t]*pub[ \t]+const[ \t]+TOOLKIT_VERSION:[ \t]*str[ \t]*=[ \t]*"([^"]+)"[ \t]*$/gm)]; if (ms.length!==1||!ms[0][1]) throw new Error("expected exactly 1 TOOLKIT_VERSION in " + process.argv[2] + " (found " + ms.length + ")"); const expectedVersion=ms[0][1]; for (const ln of fs.readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean)) { const [t,s]=ln.split("\t"); const j=JSON.parse(s); if (j.name!==t||j.version!==expectedVersion||j.blood!=="0.0.30"||j.impl!=="blood"||!j.arch) throw new Error(t+":"+s+" (expected version "+expectedVersion+")"); }' "$VERSIONS_FILE" "$REPO_ROOT/libs/bcore/version.blood"; then ok; else fail "version_json_schema" "invalid --version --json schema or version mismatch"; fi
 
 ELAPSED_MS=$(( $(now_ms) - T_START ))
 if [ "$FAIL" -eq 0 ]; then

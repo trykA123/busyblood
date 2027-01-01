@@ -1,0 +1,142 @@
+/// O(L log L) doubly-linked symbol list + binary min-heap BPE merge engine (`caps: []`).
+/// Orders candidate pairs by `(rank, left_idx)` ascending for deterministic left-to-right
+/// tie-breaking identical to round-based BPE rescans.
+namespace bbpe
+
+priv const NONE_IDX: u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+priv struct MergeCand {
+    rank: u32,
+    left: u64,
+    right: u64,
+    lgen: u64,
+    rgen: u64,
+}
+
+priv fn cand_lt(a: MergeCand, b: MergeCand) -> bool {
+    a.rank < b.rank || (a.rank == b.rank && a.left < b.left)
+}
+
+priv fn heap_push(mut heap: Vec<MergeCand>, item: MergeCand) {
+    let idx: u64 = heap.len()
+    heap.push(item)
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) / 2u64
+        if !cand_lt(heap[idx], heap[parent]) {
+            break
+        }
+        let tmp: MergeCand = heap[parent]
+        heap[parent] = heap[idx]
+        heap[idx] = tmp
+        idx = parent
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<MergeCand>) -> Option<MergeCand> {
+    let n: u64 = heap.len()
+    if n == 0u64 {
+        return .None
+    }
+    let top: MergeCand = heap[0u64]
+    let last: MergeCand = heap.pop() catch { NotFound => return .None }
+    if n == 1u64 {
+        return .Some(top)
+    }
+    heap[0u64] = last
+    let rem: u64 = n - 1u64
+    let idx: u64 = 0u64
+    loop {
+        let l: u64 = idx * 2u64 + 1u64
+        if l >= rem {
+            break
+        }
+        let r: u64 = l + 1u64
+        let best: u64 = if r < rem && cand_lt(heap[r], heap[l]) { r } else { l }
+        if !cand_lt(heap[best], heap[idx]) {
+            break
+        }
+        let tmp: MergeCand = heap[idx]
+        heap[idx] = heap[best]
+        heap[best] = tmp
+        idx = best
+    }
+    .Some(top)
+}
+
+priv fn try_push_pair(
+    left: u64,
+    right: u64,
+    syms: [u32],
+    gen: [u64],
+    merge_rank: Map<u64, u32>,
+    mut heap: Vec<MergeCand>,
+) {
+    if left == NONE_IDX || right == NONE_IDX {
+        return
+    }
+    let k: u64 = pair_key(syms[left], syms[right])
+    if merge_rank.lookup(k) is .Some(rank) {
+        heap_push(mut heap, MergeCand {
+            rank,
+            left,
+            right,
+            lgen: gen[left],
+            rgen: gen[right],
+        })
+    }
+}
+
+/// Applies BPE merges in `O(L log L)` worst-case time, appending merged IDs to `out`.
+priv fn apply_bpe_merges(
+    mut syms: Vec<u32>,
+    merge_rank: Map<u64, u32>,
+    merge_out: Map<u64, u32>,
+    mut out: Vec<u32>,
+) {
+    let n: u64 = syms.len()
+    if n == 0u64 {
+        return
+    }
+    if n == 1u64 {
+        out.push(syms[0u64])
+        return
+    }
+    let prev: Vec<u64> = Vec.with_capacity(n)
+    let next: Vec<u64> = Vec.with_capacity(n)
+    let alive: Vec<bool> = Vec.filled(n, true)
+    let gen: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        prev.push(if i == 0u64 { NONE_IDX } else { i - 1u64 })
+        next.push(if i + 1u64 < n { i + 1u64 } else { NONE_IDX })
+    }
+    let heap: Vec<MergeCand> = Vec.with_capacity(n * 2u64)
+    for i in 0..(n - 1u64) {
+        try_push_pair(i, i + 1u64, syms.view_of(), gen.view_of(), merge_rank, mut heap)
+    }
+    loop {
+        let .Some(c) = heap_pop(mut heap) else { break }
+        if !alive[c.left] || !alive[c.right] || next[c.left] != c.right
+            || gen[c.left] != c.lgen || gen[c.right] != c.rgen {
+            continue
+        }
+        let k: u64 = pair_key(syms[c.left], syms[c.right])
+        let .Some(rank) = merge_rank.lookup(k) else { continue }
+        let merged: u32 = merge_out.lookup(k) ?? rank
+        syms[c.left] = merged
+        gen[c.left] += 1u64
+        alive[c.right] = false
+        let rn: u64 = next[c.right]
+        next[c.left] = rn
+        if rn != NONE_IDX {
+            prev[rn] = c.left
+        }
+        try_push_pair(prev[c.left], c.left, syms.view_of(), gen.view_of(), merge_rank, mut heap)
+        try_push_pair(c.left, rn, syms.view_of(), gen.view_of(), merge_rank, mut heap)
+    }
+    let cur: u64 = 0u64
+    while cur != NONE_IDX {
+        out.push(syms[cur])
+        cur = next[cur]
+    }
+}

@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 
-# Capability confinement and FFI hygiene verifier for busyblood (24 binaries + 20 libs).
+# Capability confinement and FFI hygiene verifier for busyblood (24 binaries + 22 libs).
 # 1. Structurally parses every libs/*/package.blood and tools/*/package.blood:
 #    - verifies top-level Package { ... caps: [...] } is explicitly declared (never fooled by Dep.caps)
 #    - verifies every production Dep declares explicit caps: [...] within its target ceiling
 #    - enforces 0 .Net everywhere; .Process ONLY tools/{bpty,bslot}; .Clock ONLY tools/{bpty,bslot,bwatch,bsql,bmcp}
-#    - enforces exact ceilings on busyblood ([.Env, .Stdio]), bjsonl ([.Env, .Fs, .Stdio, .Random]), bdeps ([.Env, .Fs, .Stdio]), bpoly ([.Env, .Fs, .Stdio, .Scheduler]), bmcp ([.Env, .Fs, .Stdio, .Clock, .Random, .Scheduler]), bcrypto ([]), bstats ([]), blex ([]), bwalk ([.Fs]), basync ([.Fs, .Scheduler]), bmotion ([]), bhtml ([]), burl ([]), bnet ([]), badblock ([]), bproxy ([]), bhttp_mw ([]), bpinyin ([]), bthumbhash ([])
+#    - enforces exact ceilings on busyblood ([.Env, .Stdio]), bjsonl ([.Env, .Fs, .Stdio, .Random]), bdeps ([.Env, .Fs, .Stdio]), bpoly ([.Env, .Fs, .Stdio, .Scheduler]), bmcp ([.Env, .Fs, .Stdio, .Clock, .Random, .Scheduler]), bcrypto ([]), bstats ([]), blex ([]), bwalk ([.Fs]), basync ([.Fs, .Scheduler]), bmotion ([]), bhtml ([]), burl ([]), bnet ([]), badblock ([]), bproxy ([]), bhttp_mw ([]), bpinyin ([]), bthumbhash ([]), bmodel ([]), bbpe ([])
 #    - enforces FFI hygiene: 0 ffi/allow_ffi in libs/*; at most empty Ffi {} on bpty/bwatch; allow_ffi only on {diff,walk,git,pty,watch}
 # 2. Verifies zero std.sys.Host and zero btest references across ALL production .blood files.
 # 3. Verifies workspace.blood keeps grants: [] clean.
@@ -168,6 +168,8 @@ const EXACT_CEILINGS: Record<string, string[]> = {
   bhttp_mw: [],
   bpinyin: [],
   bthumbhash: [],
+  bmodel: [],
+  bbpe: [],
 };
 
 const errors: string[] = [];
@@ -318,7 +320,7 @@ run_cap_proof() {
     expect_deny_cap="$4"
     pdir="$TMP_ROOT/$name"
     mkdir -p "$pdir/.git" "$pdir/pkg"
-    printf 'Workspace {\n    toolchain: "0.0.28"\n    members: ["pkg"]\n    grants: []\n}\n' > "$pdir/workspace.blood"
+    printf 'Workspace {\n    toolchain: "0.0.30"\n    members: ["pkg"]\n    grants: []\n}\n' > "$pdir/workspace.blood"
     printf 'Package {\n    name: "%s"\n    src: "."\n    entry: "%s.main"\n    caps: %s\n}\n' "$name" "$name" "$caps_list" > "$pdir/pkg/package.blood"
     printf 'namespace %s\npub fn main() -> u8 {\n    %s\n}\n' "$name" "$provide_body" > "$pdir/pkg/main.blood"
     set +e

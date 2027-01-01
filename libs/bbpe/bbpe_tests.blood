@@ -1,0 +1,275 @@
+/// Pure in-memory unit and malformed-input regression tests for `bbpe`.
+namespace bbpe
+
+priv fn make_arxbpe(merges: [u32], specials: [SpecialToken], v2: bool) -> Vec<u8> {
+    let n_merges: u32 = (merges.len() / 2u64).to_u32()
+    let n_specials: u32 = if v2 { specials.len().to_u32() } else { 0u32 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(if v2 { b"ARXBPE02" } else { b"ARXBPE01" })
+    b.push_u32_le(ARIX_FIRST_MERGE_ID + n_merges + n_specials)
+    b.push_u32_le(n_merges)
+    if v2 { b.push_u32_le(n_specials) }
+    for i in 0..merges.len() { b.push_u32_le(merges[i]) }
+    if v2 {
+        for si in 0..specials.len() {
+            let sp_id: u32 = specials[si].id
+            let sb: [u8] = specials[si].text
+            b.push_u32_le(sp_id)
+            b.push_u16_le(sb.len().to_u16())
+            b.push_bytes(sb)
+        }
+    }
+    let crc: u32 = crc32c(b.view_of())
+    b.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_base_gpt2_vocab(extra: [str]) -> (Vec<str>, Vec<i32>) {
+    let b2cp: [u32; 256] = gpt2_byte_to_cp()
+    let vocab: Vec<str> = Vec.with_capacity(256u64 + extra.len())
+    let ttypes: Vec<i32> = Vec.with_capacity(256u64 + extra.len())
+    for b in 0..256u64 {
+        vocab.push(cp_to_utf8_str(b2cp[b]))
+        ttypes.push(1)
+    }
+    for i in 0..extra.len() {
+        vocab.push(extra[i].clone())
+        ttypes.push(1)
+    }
+    (move vocab, move ttypes)
+}
+
+priv fn spans_to_strs(bytes: [u8], spans: [ByteRange]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(spans.len())
+    for i in 0..spans.len() {
+        let sp: ByteRange = spans[i]
+        let s: str = std.text.from_utf8_slice(bytes[sp.start..sp.end]) catch {
+            std.Malformed { .. } => "?",
+        }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn assert_str_vec(got: [str], want: [str]) {
+    assert got.len() == want.len()
+    for i in 0..got.len() {
+        assert got[i] == want[i]
+    }
+}
+
+priv fn assert_arix_err(raw: [u8], want: BpeError) {
+    let got: Option<BpeError> = try {
+        let _ = ArixBpe.from_bytes(raw)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    assert got == .Some(want.clone())
+}
+
+priv fn assert_byte_err(tokens: [str], merges: [str], ttypes: [i32], want: BpeError) {
+    let opts = ByteBpeOptions { pretok: .Qwen2, bos_id: .None, eos_id: .None, pad_id: .None }
+    let got: Option<BpeError> = try {
+        let _ = ByteBpe.from_vocab_merges(tokens, merges, ttypes, opts)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    assert got == .Some(want.clone())
+}
+
+test "bbpe: crc32c check vector and unicode_qwen2_class boundaries" {
+    assert crc32c(b"") == 0u32
+    assert crc32c(b"123456789") == 0xE306_9283u32
+    assert unicode_qwen2_class(65u32) == UCLS_LETTER
+    assert unicode_qwen2_class(0x0103u32) == UCLS_LETTER // Latin small a-breve
+    assert unicode_qwen2_class(0x4F60u32) == UCLS_LETTER // CJK ideograph
+    assert unicode_qwen2_class(0x0660u32) == UCLS_NUMBER // Arabic-Indic digit zero
+    assert unicode_qwen2_class(0x00A0u32) == UCLS_WHITESPACE
+    assert unicode_qwen2_class(0x2026u32) == UCLS_OTHER // ellipsis
+    assert unicode_qwen2_class(0x11_0000u32) == UCLS_OTHER
+}
+
+test "bbpe: pretokenizer parity across Qwen2, Llama3, Gpt2, and Arix" {
+    let digits: [u8] = b"2026"
+    assert_str_vec(spans_to_strs(digits, pretokenize_ranges(.Qwen2, digits).view_of()).view_of(), ["2", "0", "2", "6"])
+    assert_str_vec(spans_to_strs(digits, pretokenize_ranges(.Llama3, digits).view_of()).view_of(), ["202", "6"])
+    assert_str_vec(spans_to_strs(digits, pretokenize_ranges(.Gpt2, digits).view_of()).view_of(), ["2026"])
+
+    let punct_nl: [u8] = ".\"\x20\n\n"
+    assert_str_vec(spans_to_strs(punct_nl, pretokenize_ranges(.Qwen2, punct_nl).view_of()).view_of(), [".\"", " \n\n"])
+    let ws: [u8] = "   foo   bar\n\n   "
+    assert_str_vec(spans_to_strs(ws, pretokenize_ranges(.Qwen2, ws).view_of()).view_of(), ["  ", " foo", "  ", " bar", "\n\n", "   "])
+
+    // Case-insensitive contraction in Qwen2 vs case-sensitive in Gpt2
+    let ctr: [u8] = "B'RE"
+    assert_str_vec(spans_to_strs(ctr, pretokenize_ranges(.Qwen2, ctr).view_of()).view_of(), ["B", "'RE"])
+    assert_str_vec(spans_to_strs(ctr, pretokenize_ranges(.Gpt2, ctr).view_of()).view_of(), ["B", "'", "RE"])
+
+    // ARIX splits alpha, digits, punct, and high bytes cleanly
+    let arix_in: [u8] = " hi 42!"
+    assert_str_vec(spans_to_strs(arix_in, pretokenize_ranges(.Arix, arix_in).view_of()).view_of(), [" hi", " 42", "!"])
+
+    // Invalid UTF-8 bytes preserved verbatim without hang or loss
+    let bad: [u8; 3] = [0xFFu8, 0xFEu8, 65u8]
+    let bad_spans = pretokenize_ranges(.Qwen2, bad)
+    let total: u64 = 0u64
+    for i in 0..bad_spans.len() { total += bad_spans[i].end - bad_spans[i].start }
+    assert total == 3u64
+}
+
+test "bbpe: ArixBpe v1/v2 roundtrip, overlapping specials, and malformed fail-closed" {
+    let merges: [u32; 4] = [104u32, 105u32, 32u32, 260u32] // "hi" -> 260, " hi" -> 261
+    let specials: Vec<SpecialToken> = [
+        SpecialToken { id: 262u32, text: "<|user|>" },
+        SpecialToken { id: 263u32, text: "<|end|>" },
+        SpecialToken { id: 264u32, text: "<|end_long|>" },
+    ]
+    let raw_v2 = make_arxbpe(merges, specials.view_of(), true)
+    let bpe = ArixBpe.from_bytes(raw_v2.view_of())?
+    assert bpe.vocab_size == 265u32 && bpe.special_count() == 3u64
+    assert bpe.special_id("<|end_long|>") == .Some(264u32)
+
+    let msgs: Vec<ChatMessage> = [ChatMessage { role: .User, content: " hi!" }]
+    let prompt = format_arix_chat(msgs.view_of(), false)
+    assert prompt == "<|user|> hi!<|end|>"
+    let ids = bpe.encode_with_specials(prompt)
+    assert ids.len() == 4u64 && ids[0u64] == 262u32 && ids[1u64] == 261u32 && ids[2u64] == 33u32 && ids[3u64] == 263u32
+    assert std.bytes.eq(bpe.decode_with_specials(ids.view_of()).view_of(), prompt)
+
+    // Longest-match-first for overlapping special prefixes
+    let ids_long = bpe.encode_with_specials("<|end_long|>")
+    assert ids_long.len() == 1u64 && ids_long[0u64] == 264u32
+
+    // ARXBPE01 valid roundtrip
+    let raw_v1 = make_arxbpe(merges, [], false)
+    let bpe1 = ArixBpe.from_bytes(raw_v1.view_of())?
+    assert bpe1.vocab_size == 262u32 && bpe1.special_count() == 0u64
+
+    // Malformed: too short, bad magic, CRC flip, merge bomb, huge n_specials, reserved merge ref
+    assert_arix_err([1u8, 2u8], .Truncated { what: "ARXBPE buffer shorter than 20 bytes" })
+    let bad_m = raw_v2.clone(); bad_m[0u64] = 88u8
+    assert_arix_err(bad_m.view_of(), .BadMagic)
+    let bad_crc = raw_v2.clone(); bad_crc[12u64] = bad_crc[12u64] ^ 1u8
+    assert_arix_err(bad_crc.view_of(), .ChecksumMismatch)
+
+    let bomb: std.bytes.Bytes = std.bytes.Bytes.new()
+    bomb.push_bytes(b"ARXBPE02"); bomb.push_u32_le(280u32); bomb.push_u32_le(20u32); bomb.push_u32_le(0u32)
+    bomb.push_u32_le(65u32); bomb.push_u32_le(65u32)
+    for mi in 1..20u64 {
+        let p: u32 = ARIX_FIRST_MERGE_ID + (mi - 1u64).to_u32()
+        bomb.push_u32_le(p); bomb.push_u32_le(p)
+    }
+    bomb.push_u32_le(crc32c(bomb.view_of()))
+    assert_arix_err(bomb.view_of(), .ExpansionLimit { what: "merge expansion exceeds ARIX_MAX_TOKEN_BYTES" })
+
+    let huge_sp: std.bytes.Bytes = std.bytes.Bytes.new()
+    huge_sp.push_bytes(b"ARXBPE02"); huge_sp.push_u32_le(260u32 + 100_000u32); huge_sp.push_u32_le(0u32); huge_sp.push_u32_le(100_000u32)
+    huge_sp.push_u32_le(crc32c(huge_sp.view_of()))
+    assert_arix_err(huge_sp.view_of(), .Truncated { what: "special token table" })
+
+    let bad_ref = make_arxbpe([ARIX_BOS_ID, 65u32], [], false)
+    assert_arix_err(bad_ref.view_of(), .InvalidMerge { reason: "merge references reserved token 256..259" })
+
+    // 20-byte ARXBPE02 header truncated before n_specials (offset 16..20 overlaps CRC32C)
+    let trunc_v2: std.bytes.Bytes = std.bytes.Bytes.new()
+    trunc_v2.push_bytes(b"ARXBPE02"); trunc_v2.push_u32_le(260u32); trunc_v2.push_u32_le(0u32)
+    trunc_v2.push_u32_le(crc32c(trunc_v2.view_of()))
+    assert_arix_err(trunc_v2.view_of(), .Truncated { what: "ARXBPE header" })
+}
+
+test "bbpe: O(L log L) heap BPE merge tie-breaking and 4096+ byte span" {
+    // [97, 97, 97] with (97,97)->260 merges leftmost pair -> [260, 97]
+    let m1 = make_arxbpe([97u32, 97u32], [], false)
+    let b1 = ArixBpe.from_bytes(m1.view_of())?
+    let r1 = b1.encode(b"aaa")
+    assert r1.len() == 2u64 && r1[0u64] == 260u32 && r1[1u64] == 97u32
+
+    // [a, b, a, b] with (a,b)->260, (260,260)->261 collapses cleanly to [261]
+    let m2 = make_arxbpe([97u32, 98u32, 260u32, 260u32], [], false)
+    let b2 = ArixBpe.from_bytes(m2.view_of())?
+    let r2 = b2.encode(b"abab")
+    assert r2.len() == 1u64 && r2[0u64] == 261u32
+
+    // Long unbroken 8192-byte span: (a,a)->260, (260,260)->261, (261,261)->262 -> 1024 tokens
+    let m3 = make_arxbpe([97u32, 97u32, 260u32, 260u32, 261u32, 261u32], [], false)
+    let b3 = ArixBpe.from_bytes(m3.view_of())?
+    let long_in: Vec<u8> = Vec.filled(8192u64, 97u8)
+    let out_ids: Vec<u32> = []
+    let mr = b3.merge_ranks
+    let empty_out: Map<u64, u32> = Map.new()
+    let syms: Vec<u32> = Vec.with_capacity(long_in.len())
+    for i in 0..long_in.len() { syms.push(long_in[i].to_u32()) }
+    apply_bpe_merges(mut syms, mr, empty_out, mut out_ids)
+    assert out_ids.len() == 1024u64
+    assert out_ids[0u64] == 262u32 && out_ids[1023u64] == 262u32
+}
+
+test "bbpe: ByteBpe UTF-8/specials/chat-templates roundtrip and malformed vocab fail-closed" {
+    let extra: Vec<str> = [
+        "he", "ll", "hell", "hello",
+        "<|im_start|>", "<|im_end|>",
+        "<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>",
+        "<|sp_\u{0103}_\u{0120}|>",
+    ]
+    let (vocab, ttypes) = make_base_gpt2_vocab(extra.view_of())
+    for idx in 260..267u64 { ttypes[idx] = 3 }
+    let merges: Vec<str> = ["h e", "l l", "he ll", "hell o"]
+    let opts = ByteBpeOptions {
+        pretok: .Qwen2,
+        bos_id: .None,
+        eos_id: .Some(261u32),
+        pad_id: .None,
+    }
+    let bpe = ByteBpe.from_vocab_merges(vocab.view_of(), merges.view_of(), ttypes.view_of(), opts)?
+    assert bpe.vocab_size == 267u32 && bpe.special_count() == 7u64
+    assert bpe.token_id("<|im_start|>") == .Some(260u32)
+
+    // Special token containing U+0103 and U+0120 must roundtrip UTF-8 verbatim (not via cp_to_byte)
+    let sp_txt: str = "<|sp_\u{0103}_\u{0120}|>"
+    let sp_ids = bpe.encode_with_specials(sp_txt)
+    assert sp_ids.len() == 1u64 && sp_ids[0u64] == 266u32
+    assert bpe.decode(sp_ids.view_of())? == sp_txt
+
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: .System, content: "hi" },
+        ChatMessage { role: .User, content: "hello \u{4F60}\u{597D} \u{0103}\u{0219} \u{1F600}" },
+    ]
+    let chatml = format_chatml(msgs.view_of(), true)
+    assert chatml.contains("<|im_start|>assistant\n")
+    let ids = bpe.encode_with_specials(chatml)
+    assert ids[0u64] == 260u32
+    assert bpe.decode(ids.view_of())? == chatml
+
+    // Llama3 chat template formatting + roundtrip
+    let llama_txt = format_llama3_chat(msgs.view_of(), true)
+    assert llama_txt.starts_with("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n")
+    assert llama_txt.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n")
+    let lids = bpe.encode_with_specials(llama_txt)
+    assert lids[0u64] == 262u32
+    assert bpe.decode(lids.view_of())? == llama_txt
+
+    // Raw invalid UTF-8 bytes survive encode_bytes -> decode_bytes, and decode() fails closed
+    let raw_bad: [u8; 2] = [0xFFu8, 0xFEu8]
+    let bad_ids = bpe.encode_bytes(raw_bad)
+    assert std.bytes.eq(bpe.decode_bytes(bad_ids.view_of()).view_of(), raw_bad)
+    let dec_err: Option<BpeError> = try {
+        let _ = bpe.decode(bad_ids.view_of())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    assert dec_err == .Some(.InvalidUtf8)
+
+    // Malformed vocab/merges fail closed
+    assert_byte_err([], [], [], .EmptyVocab)
+    assert_byte_err(["a"], [], [], .InvalidFormat { reason: "vocab missing required GPT-2 byte token" })
+    assert_byte_err(vocab.view_of(), [], [1], .InvalidFormat { reason: "token_types length != tokens length" })
+    let dup_v = vocab.clone(); dup_v.push("hello")
+    assert_byte_err(dup_v.view_of(), [], [], .DuplicateToken { token: "hello" })
+    assert_byte_err(vocab.view_of(), ["ab"], [], .InvalidMerge { reason: "merge must have exactly one space separator" })
+    assert_byte_err(vocab.view_of(), ["a b c"], [], .InvalidMerge { reason: "merge must have exactly one space separator" })
+    assert_byte_err(vocab.view_of(), ["h zzz"], [], .InvalidMerge { reason: "merge right token absent from vocab" })
+    assert_byte_err(vocab.view_of(), ["h o"], [], .InvalidMerge { reason: "merged token absent from vocab" })
+}

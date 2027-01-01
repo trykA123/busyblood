@@ -77,7 +77,7 @@ priv fn check_dangling_link_confined(link_path: str, root_res: str, rel_path: st
     }
 }
 
-// blood-polyfill(0.0.28): confined_nofollow_walk -> retire when std.sys.DirHandle or openat2 lands
+// blood-polyfill(0.0.30): confined_nofollow_walk -> retire when std.sys.DirHandle or openat2 lands
 /// Resolves `rel_path` strictly inside `root`, rejecting `..` traversal, symlink loops, and symlink escapes
 /// (including missing trailing components and dangling symlinks pointing outside `root`).
 pub fn resolve_confined(root: str, rel_path: str) -> str needs { std.sys.Fs } fails { WalkError } {

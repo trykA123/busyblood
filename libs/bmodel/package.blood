@@ -1,0 +1,10 @@
+/// bmodel: pure Blood GGUF v2/v3 parser, Safetensors parser, and GGML/IEEE-754 CPU dequantizer over byte slices.
+Package {
+    name: "bmodel"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bjson", caps: [] }
+    ]
+}

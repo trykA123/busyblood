@@ -1,7 +1,7 @@
 /// Bounded O(n*m) star-retry fnmatch glob matching and pure POSIX path helpers.
 namespace bwalk
 
-// blood-polyfill(0.0.28): linear_fnmatch_glob -> retire when std.path.glob_match or pkg/glob lands
+// blood-polyfill(0.0.30): linear_fnmatch_glob -> retire when std.path.glob_match or pkg/glob lands
 /// Bounded O(n*m) star-retry fnmatch glob matcher supporting `*`, `?`, and `[...]` character classes (`!`/`^` negation, ranges).
 pub fn fnmatch_bytes(text: [u8], pat: [u8]) -> bool {
     let ti: u64 = 0

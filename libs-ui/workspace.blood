@@ -1,6 +1,6 @@
 /// Companion frontend/UI shared library workspace (kept separate from root workspace so headless CLIs keep zero GPU deps).
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: ["*"]
     grants: []
 }

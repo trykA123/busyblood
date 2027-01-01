@@ -1,0 +1,319 @@
+/// Pure-Blood HuggingFace Safetensors header and tensor table parser over `[u8]` (`caps: []`).
+/// Built on `bjson.parse_strict_bytes`; enforces header size cap, duplicate-key rejection,
+/// `__metadata__` string-map validation, overflow-safe shape products, and exact contiguous
+/// non-overlapping coverage of the payload region.
+namespace bmodel
+
+pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 67_108_864u64
+pub const MAX_SAFETENSORS_RANK: u64 = 6u64
+
+/// Typed error returned by `parse_safetensors_bytes`.
+@derive(Eq, Show)
+pub enum SafeTensorError {
+    HeaderTooShort,
+    InvalidHeaderLength,
+    MalformedJson,
+    InvalidRoot,
+    InvalidMetadata,
+    InvalidTensorEntry { name: str, reason: str },
+    UnsupportedDType { dtype: str },
+    InvalidShape { name: str, reason: str },
+    InvalidOffsets { name: str, reason: str },
+    ShapeOverflow { name: str },
+    ByteLenMismatch { name: str },
+    OverlappingOffsets,
+    PayloadGap,
+    TrailingBytes,
+}
+
+/// Supported Safetensors element data types.
+@derive(Copy, Eq, Show)
+pub enum SafeTensorDType {
+    F32,
+    F16,
+    BF16,
+    F64,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    Bool,
+}
+
+pub fn SafeTensorDType.elem_bytes(dt: SafeTensorDType) -> u64 {
+    match dt {
+        .I8 | .U8 | .Bool => 1u64,
+        .F16 | .BF16 | .I16 | .U16 => 2u64,
+        .F32 | .I32 | .U32 => 4u64,
+        .F64 | .I64 | .U64 => 8u64,
+    }
+}
+
+priv fn parse_st_dtype(s: str) -> Option<SafeTensorDType> {
+    match s {
+        "F32" => .Some(.F32),
+        "F16" => .Some(.F16),
+        "BF16" => .Some(.BF16),
+        "F64" => .Some(.F64),
+        "I8" => .Some(.I8),
+        "U8" => .Some(.U8),
+        "I16" => .Some(.I16),
+        "U16" => .Some(.U16),
+        "I32" => .Some(.I32),
+        "U32" => .Some(.U32),
+        "I64" => .Some(.I64),
+        "U64" => .Some(.U64),
+        "BOOL" => .Some(.Bool),
+        _ => .None,
+    }
+}
+
+/// Validated descriptor for one tensor inside a Safetensors byte slice.
+@derive(Eq, Show)
+pub struct SafeTensorEntry {
+    pub dtype: SafeTensorDType,
+    pub n_dims: u32,
+    pub shape: [u64; 6],
+    pub abs_offset: u64,
+    pub byte_len: u64,
+}
+
+/// Parsed and strictly validated Safetensors header.
+pub struct SafeTensorsHeader {
+    pub header_bytes: u64,
+    pub data_offset: u64,
+    priv metadata: Map<str, str>,
+    priv tensors: Map<str, SafeTensorEntry>,
+    priv tensor_names: Vec<str>,
+}
+
+@derive(Copy, Eq)
+priv struct StSpan {
+    start: u64,
+    end: u64,
+}
+
+priv fn cmp_st_span(a: StSpan, b: StSpan) -> Ordering {
+    if a.start < b.start { return .Less }
+    if a.start > b.start { return .Greater }
+    if a.end < b.end { return .Less }
+    if a.end > b.end { return .Greater }
+    .Equal
+}
+
+priv fn jval_to_u64(v: view bjson.JValue) -> Option<u64> {
+    match v {
+        .Int(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn parse_metadata_obj(v: view bjson.JValue, mut out: Map<str, str>) fails { SafeTensorError } {
+    let .Obj(mfields) = v else {
+        fail SafeTensorError.InvalidMetadata
+    }
+    for mi in 0..mfields.len() {
+        let .Some(mf) = mfields.get_view(mi) else { continue }
+        let .Str(mv) = mf.value else {
+            fail SafeTensorError.InvalidMetadata
+        }
+        out.insert(mf.key.clone(), mv.clone())
+    }
+}
+
+priv fn parse_tensor_entry(
+    move name: str,
+    v: view bjson.JValue,
+    data_base: u64,
+    payload_avail: u64,
+) -> (SafeTensorEntry, StSpan) fails { SafeTensorError } {
+    let .Obj(tfields) = v else {
+        fail SafeTensorError.InvalidTensorEntry { name, reason: "entry is not a JSON object" }
+    }
+    let dt_opt: Option<SafeTensorDType> = .None
+    let shape: [u64; 6] = [1u64, 1u64, 1u64, 1u64, 1u64, 1u64]
+    let n_dims: u32 = 0u32
+    let has_shape: bool = false
+    let off_start: u64 = 0u64
+    let off_end: u64 = 0u64
+    let has_offs: bool = false
+
+    for ti in 0..tfields.len() {
+        let .Some(tf) = tfields.get_view(ti) else { continue }
+        if tf.key == "dtype" {
+            let .Str(ds) = tf.value else {
+                fail SafeTensorError.InvalidTensorEntry { name, reason: "dtype is not a string" }
+            }
+            let .Some(dt) = parse_st_dtype(ds) else {
+                fail SafeTensorError.UnsupportedDType { dtype: ds.clone() }
+            }
+            dt_opt = .Some(dt)
+        } else if tf.key == "shape" {
+            let .Arr(dims_arr) = tf.value else {
+                fail SafeTensorError.InvalidShape { name, reason: "shape is not an array" }
+            }
+            if dims_arr.len() > MAX_SAFETENSORS_RANK {
+                fail SafeTensorError.InvalidShape { name, reason: "tensor rank > 6 unsupported" }
+            }
+            n_dims = dims_arr.len().to_u32()
+            for di in 0..dims_arr.len() {
+                let .Some(dv) = dims_arr.get_view(di) else {
+                    fail SafeTensorError.InvalidShape { name, reason: "missing shape dim" }
+                }
+                let .Some(dval) = jval_to_u64(dv) else {
+                    fail SafeTensorError.InvalidShape { name, reason: "negative or non-integer dim" }
+                }
+                shape[di] = dval
+            }
+            has_shape = true
+        } else if tf.key == "data_offsets" {
+            let .Arr(oarr) = tf.value else {
+                fail SafeTensorError.InvalidOffsets { name, reason: "data_offsets is not an array" }
+            }
+            if oarr.len() != 2u64 {
+                fail SafeTensorError.InvalidOffsets { name, reason: "data_offsets must have length 2" }
+            }
+            let .Some(v0) = oarr.get_view(0u64) else {
+                fail SafeTensorError.InvalidOffsets { name, reason: "missing start offset" }
+            }
+            let .Some(v1) = oarr.get_view(1u64) else {
+                fail SafeTensorError.InvalidOffsets { name, reason: "missing end offset" }
+            }
+            let .Some(s0) = jval_to_u64(v0) else {
+                fail SafeTensorError.InvalidOffsets { name, reason: "invalid start offset" }
+            }
+            let .Some(s1) = jval_to_u64(v1) else {
+                fail SafeTensorError.InvalidOffsets { name, reason: "invalid end offset" }
+            }
+            off_start = s0
+            off_end = s1
+            has_offs = true
+        }
+    }
+
+    let .Some(dtype) = dt_opt else {
+        fail SafeTensorError.InvalidTensorEntry { name, reason: "missing dtype" }
+    }
+    if !has_shape {
+        fail SafeTensorError.InvalidShape { name, reason: "missing shape" }
+    }
+    if !has_offs || off_start > off_end || off_end > payload_avail {
+        fail SafeTensorError.InvalidOffsets { name, reason: "missing or out-of-bounds data_offsets" }
+    }
+    let elem_sz: u64 = dtype.elem_bytes()
+    let nelem: u64 = 1u64
+    for di in 0..n_dims.to_u64() {
+        let d: u64 = shape[di]
+        if d > 0u64 && nelem > std.u64.MAX / d {
+            fail SafeTensorError.ShapeOverflow { name }
+        }
+        nelem *= d
+    }
+    if nelem > std.u64.MAX / elem_sz {
+        fail SafeTensorError.ShapeOverflow { name }
+    }
+    if nelem * elem_sz != off_end - off_start {
+        fail SafeTensorError.ByteLenMismatch { name }
+    }
+
+    let entry: SafeTensorEntry = SafeTensorEntry {
+        dtype,
+        n_dims,
+        shape,
+        abs_offset: data_base + off_start,
+        byte_len: off_end - off_start,
+    }
+    (entry, StSpan { start: off_start, end: off_end })
+}
+
+/// Parses and strictly validates a HuggingFace Safetensors byte slice without ambient I/O.
+pub fn parse_safetensors_bytes(bytes: [u8]) -> SafeTensorsHeader fails { SafeTensorError } {
+    let total_len: u64 = bytes.len()
+    if total_len < 8u64 {
+        fail SafeTensorError.HeaderTooShort
+    }
+    let hdr_len: u64 = std.bytes.load_u64_le(bytes, 0u64)
+    if hdr_len == 0u64 || hdr_len > MAX_SAFETENSORS_HEADER_BYTES || hdr_len > total_len - 8u64 {
+        fail SafeTensorError.InvalidHeaderLength
+    }
+    let data_base: u64 = 8u64 + hdr_len
+    let payload_avail: u64 = total_len - data_base
+
+    let limits: bjson.ParseLimits = bjson.ParseLimits.with_max_bytes(MAX_SAFETENSORS_HEADER_BYTES)
+    let root: bjson.JValue = bjson.parse_strict_bytes(bytes[8u64..data_base], limits) catch {
+        _ => fail SafeTensorError.MalformedJson,
+    }
+    let .Obj(fields) = move root else {
+        fail SafeTensorError.InvalidRoot
+    }
+
+    let metadata: Map<str, str> = Map.new()
+    let tensors: Map<str, SafeTensorEntry> = Map.new()
+    let tensor_names: Vec<str> = Vec.with_capacity(fields.len())
+    let spans: Vec<StSpan> = Vec.with_capacity(fields.len())
+
+    for fi in 0..fields.len() {
+        let .Some(fv) = fields.get_view(fi) else { continue }
+        if fv.key == "__metadata__" {
+            parse_metadata_obj(fv.value, mut metadata)?
+            continue
+        }
+        let tname: str = fv.key.clone()
+        let entry_name: str = tname.clone()
+        let (entry, sp) = parse_tensor_entry(move entry_name, fv.value, data_base, payload_avail)?
+        spans.push(sp)
+        tensor_names.push(tname.clone())
+        tensors.insert(move tname, entry)
+    }
+
+    spans.sort_by { a, b => cmp_st_span(a, b) }
+    let cursor: u64 = 0u64
+    for si in 0..spans.len() {
+        let sp: StSpan = spans[si]
+        if sp.start < cursor {
+            fail SafeTensorError.OverlappingOffsets
+        }
+        if sp.start > cursor {
+            fail SafeTensorError.PayloadGap
+        }
+        cursor = sp.end
+    }
+    if cursor != payload_avail {
+        fail SafeTensorError.TrailingBytes
+    }
+
+    SafeTensorsHeader {
+        header_bytes: hdr_len,
+        data_offset: data_base,
+        metadata: move metadata,
+        tensors: move tensors,
+        tensor_names: move tensor_names,
+    }
+}
+
+pub fn SafeTensorsHeader.tensor_count(h: SafeTensorsHeader) -> u64 {
+    h.tensor_names.len()
+}
+
+pub fn SafeTensorsHeader.names(h: SafeTensorsHeader) -> [str] {
+    h.tensor_names.view_of()
+}
+
+pub fn SafeTensorsHeader.find_tensor(h: SafeTensorsHeader, name: str) -> Option<SafeTensorEntry> {
+    h.tensors.lookup(name)
+}
+
+pub fn SafeTensorsHeader.get_metadata(h: SafeTensorsHeader, key: str) -> Option<str> {
+    h.metadata.lookup(key)
+}
+
+pub fn SafeTensorsHeader.tensor_bytes(h: SafeTensorsHeader, bytes: [u8], t: SafeTensorEntry) -> Option<[u8]> {
+    if t.abs_offset < h.data_offset || t.abs_offset > bytes.len() || t.byte_len > bytes.len() - t.abs_offset {
+        return .None
+    }
+    .Some(bytes[t.abs_offset..t.abs_offset + t.byte_len])
+}

@@ -6,7 +6,7 @@ pub fn is_ident_b(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
-// blood-polyfill(0.0.28): ascii_lower_method -> retire when str.to_ascii_lowercase lands
+// blood-polyfill(0.0.30): ascii_lower_method -> retire when str.to_ascii_lowercase lands
 /// Converts ASCII uppercase letters in `s` to lowercase while leaving other bytes unchanged.
 pub fn ascii_lower(s: str) -> str {
     std.text.ascii_lower_str(s)

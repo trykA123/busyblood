@@ -256,7 +256,7 @@ priv fn resolve_node_ctx(doc: yaml.Doc, id: yaml.NodeId, mut ctx: EvalCtx) -> ya
 }
 
 priv fn doc_bytes(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> [u8] from { doc, src } {
-    if use_src { doc.as_bytes_with(src, id) } else { doc.as_bytes(id) }
+    (if use_src { doc.as_bytes_with(src, id) } else { doc.as_bytes(id) }) ?? []
 }
 
 priv fn doc_tag(doc: yaml.Doc, src: [u8], use_src: bool, id: yaml.NodeId) -> Option<[u8]> from { doc, src } {
@@ -1158,7 +1158,7 @@ priv fn doc_first_to_json_bytes_with_key(
 ) -> std.bytes.Bytes fails { yaml.Error, QueryError } {
     let scratch = yaml.ParseScratch.new()
     let doc = yaml.Doc.new()
-    yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
+    yaml.Doc.parse_view_into(mut doc, input, mut scratch, yaml.Options { documents: .Stream })?
     let .Some(root) = doc.root_id() else {
         let out = std.bytes.Bytes.with_capacity(8)
         out.push_str("null")
@@ -1335,7 +1335,7 @@ priv fn doc_get_bytes_with_key(
     let segs = parse_path(path)?
     let scratch = yaml.ParseScratch.new()
     let doc = yaml.Doc.new()
-    yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
+    yaml.Doc.parse_view_into(mut doc, input, mut scratch, yaml.Options { documents: .Stream })?
     let .Some(root) = doc.root_id() else {
         if segs.is_empty() {
             let out = std.bytes.Bytes.with_capacity(8)
@@ -1349,7 +1349,7 @@ priv fn doc_get_bytes_with_key(
     let target = eval_path_with(doc, input, true, root, segs, mut ctx)?
     let w = bjson.PrettyJson.new(opts.pretty)
     if opts.raw && scalar_is_string_with(doc, input, true, target) {
-        w.out.push_bytes(doc.as_bytes_with(input, target))
+        w.out.push_bytes(doc.as_bytes_with(input, target) ?? [])
     } else {
         write_node_json_core(doc, input, true, target, mut w, mut ctx, 0)?
     }
@@ -1368,7 +1368,7 @@ priv fn doc_keys_with_key(
     let segs = parse_path(path)?
     let scratch = yaml.ParseScratch.new()
     let doc = yaml.Doc.new()
-    yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
+    yaml.Doc.parse_view_into(mut doc, input, mut scratch, yaml.Options { documents: .Stream })?
     let .Some(root) = doc.root_id() else {
         fail QueryError { msg: "empty document has no mapping keys" }
     }
@@ -1470,7 +1470,7 @@ pub fn doc_all_to_json_bytes_budget(
 ) -> std.bytes.Bytes fails { yaml.Error, QueryError, bcore.StreamLimitError } {
     let scratch = yaml.ParseScratch.new()
     let doc = yaml.Doc.new()
-    yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
+    yaml.Doc.parse_view_into(mut doc, input, mut scratch, yaml.Options { documents: .Stream })?
     let count = doc.doc_count()
     let ctx = new_eval_ctx(sip_key, doc.node_count())
     let cap_hint = if opts.pretty { input.len() + 64 } else { (input.len() >> 1) + 64 }
@@ -1603,15 +1603,15 @@ pub fn check_yaml(input: [u8], strict: bool) -> CheckResult {
         yaml.Options {
             allow_duplicate_keys: false,
             validate_aliases: true,
-            ..yaml.Options.default()
+            documents: .Stream,
         }
     } else {
-        yaml.Options.default()
+        yaml.Options { documents: .Stream }
     }
     let scratch = yaml.ParseScratch.new()
     let doc = yaml.Doc.new()
     try {
-        yaml.Doc.parse_all_view_into_with(input, opts, mut scratch, mut doc)?
+        yaml.Doc.parse_view_into(mut doc, input, mut scratch, opts)?
     } catch {
         yaml.Error { kind, line, col, offset, msg } => return CheckResult {
             ok: false,

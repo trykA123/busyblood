@@ -97,7 +97,7 @@ priv fn event_matches_targets(ev_path: str, dir_roots: [str], file_targets: [str
 }
 
 /// Validates every target via `Fs.stat`, opens `watch.Watch`, and attaches every target root.
-pub fn open_waiter(cfg: WatchConfig) -> PreparedWatch needs { std.sys.Fs } fails { WatchError } {
+pub fn open_waiter(cfg: WatchConfig) -> PreparedWatch needs { std.os.Libc, std.sys.Fs } fails { WatchError } {
     let attach_roots: Vec<str> = []
     let dir_roots: Vec<str> = []
     let file_targets: Vec<str> = []
@@ -171,7 +171,7 @@ pub fn open_waiter(cfg: WatchConfig) -> PreparedWatch needs { std.sys.Fs } fails
 }
 
 /// Closes `pw` cleanly without waiting (used in error/cleanup paths).
-pub fn PreparedWatch.close(move pw: PreparedWatch) needs { std.sys.Fs } {
+pub fn PreparedWatch.close(move pw: PreparedWatch) needs { std.os.Libc, std.sys.Fs } {
     let PreparedWatch { w, .. } = move pw
     watch.Watch.close(move w)
 }

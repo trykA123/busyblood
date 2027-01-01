@@ -1,0 +1,411 @@
+/// Byte-level BPE shared types, Castagnoli CRC32C, UTF-8/GPT-2 byte tables,
+/// GPT-2/Qwen2/LLaMA-3/ARIX pre-tokenizers, and chat-template formatters (`caps: []`).
+namespace bbpe
+
+priv const CRC32C_POLY: u32 = 0x82F6_3B78u32
+
+/// Typed error returned by `ArixBpe`, `ByteBpe`, and `decode`.
+@derive(Eq, Show)
+pub enum BpeError {
+    BadMagic,
+    ChecksumMismatch,
+    Truncated { what: str },
+    InvalidFormat { reason: str },
+    InvalidMerge { reason: str },
+    ExpansionLimit { what: str },
+    InvalidSpecial { reason: str },
+    DuplicateToken { token: str },
+    InvalidUtf8,
+    EmptyVocab,
+}
+
+/// One registered special token entry (sorted longest-first for greedy matching).
+@derive(Eq, Show)
+pub struct SpecialToken {
+    pub id: u32,
+    pub text: str,
+}
+
+/// Half-open byte span `[start, end)` emitted by a pre-tokenizer.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Pre-tokenization strategy for `ByteBpe` / `pretokenize_ranges`.
+@derive(Copy, Eq, Show)
+pub enum PretokKind {
+    Qwen2,
+    Gpt2,
+    Llama3,
+    Arix,
+}
+
+/// Standard conversational role for chat-template helpers.
+@derive(Copy, Eq, Show)
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+pub fn ChatRole.as_str(role: ChatRole) -> str {
+    match role {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+    }
+}
+
+/// One turn in a chat-template prompt.
+@derive(Eq, Show)
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: str,
+}
+
+/// Computes the Castagnoli CRC32C digest (polynomial `0x82F6_3B78`) of `data`.
+pub fn crc32c(data: [u8]) -> u32 {
+    let table: [u32; 256] = [0u32; 256]
+    for i in 0..256u64 {
+        let c: u32 = i.to_u32()
+        for _b in 0..8u64 {
+            c = if (c & 1u32) != 0u32 { (c >> 1u32) ^ CRC32C_POLY } else { c >> 1u32 }
+        }
+        table[i] = c
+    }
+    let crc: u32 = 0xFFFF_FFFFu32
+    for i in 0..data.len() {
+        let idx: u64 = ((crc ^ data[i].to_u32()) & 0xFFu32).to_u64()
+        crc = (crc >> 8u32) ^ table[idx]
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn cmp_special_desc(a: SpecialToken, b: SpecialToken) -> Ordering {
+    let al: u64 = a.text.len()
+    let bl: u64 = b.text.len()
+    if al > bl { return .Less }
+    if al < bl { return .Greater }
+    let ab: [u8] = a.text
+    let bb: [u8] = b.text
+    std.bytes.cmp(ab, bb)
+}
+
+priv fn pair_key(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32u64) | b.to_u64()
+}
+
+/// Builds GPT-2's 256-entry byte -> Unicode codepoint bijection (`U+0021..=U+0143`).
+pub fn gpt2_byte_to_cp() -> [u32; 256] {
+    let map: [u32; 256] = [0u32; 256]
+    let direct: [bool; 256] = [false; 256]
+    for b in 33..=126u64 { direct[b] = true; map[b] = b.to_u32() }
+    for b in 161..=172u64 { direct[b] = true; map[b] = b.to_u32() }
+    for b in 174..=255u64 { direct[b] = true; map[b] = b.to_u32() }
+    let extra: u32 = 256u32
+    for b in 0..256u64 {
+        if !direct[b] {
+            map[b] = extra
+            extra += 1u32
+        }
+    }
+    map
+}
+
+priv fn cp_to_utf8_str(cp: u32) -> str {
+    let buf: Vec<u8> = []
+    if cp < 0x80u32 {
+        buf.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        buf.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        buf.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    std.text.from_utf8(buf) catch { std.Malformed { .. } => "?" }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+priv fn fold_contraction_cp(cp: u32) -> u32 {
+    if cp == 0x017Fu32 { return 115u32 }
+    if cp >= 65u32 && cp <= 90u32 { return cp + 32u32 }
+    cp
+}
+
+priv fn decode_utf8_at(bytes: [u8], pos: u64) -> (u32, u64) {
+    let n: u64 = bytes.len()
+    let b0: u32 = bytes[pos].to_u32()
+    if b0 < 0x80u32 { return (b0, 1u64) }
+    if (b0 & 0xE0u32) == 0xC0u32 && pos + 1u64 < n {
+        let b1: u32 = bytes[pos + 1u64].to_u32()
+        if (b1 & 0xC0u32) == 0x80u32 {
+            let cp: u32 = ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
+            if cp >= 0x80u32 { return (cp, 2u64) }
+        }
+    } else if (b0 & 0xF0u32) == 0xE0u32 && pos + 2u64 < n {
+        let b1: u32 = bytes[pos + 1u64].to_u32()
+        let b2: u32 = bytes[pos + 2u64].to_u32()
+        if (b1 & 0xC0u32) == 0x80u32 && (b2 & 0xC0u32) == 0x80u32 {
+            let cp: u32 = ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
+            if cp >= 0x800u32 && (cp < 0xD800u32 || cp > 0xDFFFu32) { return (cp, 3u64) }
+        }
+    } else if (b0 & 0xF8u32) == 0xF0u32 && pos + 3u64 < n {
+        let b1: u32 = bytes[pos + 1u64].to_u32()
+        let b2: u32 = bytes[pos + 2u64].to_u32()
+        let b3: u32 = bytes[pos + 3u64].to_u32()
+        if (b1 & 0xC0u32) == 0x80u32 && (b2 & 0xC0u32) == 0x80u32 && (b3 & 0xC0u32) == 0x80u32 {
+            let cp: u32 = ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32)
+            if cp >= 0x1_0000u32 && cp <= 0x10_FFFFu32 { return (cp, 4u64) }
+        }
+    }
+    (0xFFFDu32, 1u64)
+}
+
+priv fn match_contraction_len(cpts: [u32], pos: u64, fold_case: bool) -> u64 {
+    let nc: u64 = cpts.len()
+    if cpts[pos] != 39u32 || pos + 1u64 >= nc {
+        return 0u64
+    }
+    let c1: u32 = if fold_case { fold_contraction_cp(cpts[pos + 1u64]) } else { cpts[pos + 1u64] }
+    if c1 == 115u32 || c1 == 116u32 || c1 == 109u32 || c1 == 100u32 {
+        return 2u64
+    }
+    if pos + 2u64 < nc {
+        let c2: u32 = if fold_case { fold_contraction_cp(cpts[pos + 2u64]) } else { cpts[pos + 2u64] }
+        if (c1 == 114u32 && c2 == 101u32)
+            || (c1 == 118u32 && c2 == 101u32)
+            || (c1 == 108u32 && c2 == 108u32) {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+priv fn decode_stream(bytes: [u8]) -> (Vec<u32>, Vec<u8>, Vec<u64>) {
+    let n: u64 = bytes.len()
+    let cpts: Vec<u32> = Vec.with_capacity(n)
+    let clss: Vec<u8> = Vec.with_capacity(n)
+    let boffs: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let bp: u64 = 0u64
+    while bp < n {
+        boffs.push(bp)
+        let (cp, clen) = decode_utf8_at(bytes, bp)
+        cpts.push(cp)
+        clss.push(unicode_qwen2_class(cp))
+        bp += clen
+    }
+    boffs.push(n)
+    (move cpts, move clss, move boffs)
+}
+
+priv fn split_arix(bytes: [u8]) -> Vec<ByteRange> {
+    let out: Vec<ByteRange> = Vec.with_capacity(bytes.len() / 2u64 + 4u64)
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = i
+        let b: u8 = bytes[i]
+        if b == 32u8 && i + 1u64 < n && is_ascii_alpha(bytes[i + 1u64]) {
+            i += 2u64
+            while i < n && (i - start) < 64u64 && is_ascii_alpha(bytes[i]) { i += 1u64 }
+        } else if is_ascii_alpha(b) {
+            i += 1u64
+            while i < n && (i - start) < 64u64 && is_ascii_alpha(bytes[i]) { i += 1u64 }
+        } else if b == 32u8 && i + 1u64 < n && is_ascii_digit(bytes[i + 1u64]) {
+            i += 2u64
+            while i < n && (i - start) < 16u64 && is_ascii_digit(bytes[i]) { i += 1u64 }
+        } else if is_ascii_digit(b) {
+            i += 1u64
+            while i < n && (i - start) < 16u64 && is_ascii_digit(bytes[i]) { i += 1u64 }
+        } else if b >= 0x80u8 {
+            i += 1u64
+            while i < n && (i - start) < 64u64 && bytes[i] >= 0x80u8 { i += 1u64 }
+        } else if is_ascii_ws(b) {
+            i += 1u64
+            while i < n && (i - start) < 16u64 && is_ascii_ws(bytes[i]) {
+                if bytes[i] == 32u8 && i + 1u64 < n
+                    && (is_ascii_alpha(bytes[i + 1u64]) || is_ascii_digit(bytes[i + 1u64])) {
+                    break
+                }
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+        out.push(ByteRange { start, end: i })
+    }
+    out
+}
+
+priv fn split_qwen_llama3(bytes: [u8], max_digits: u64) -> Vec<ByteRange> {
+    let out: Vec<ByteRange> = Vec.with_capacity(bytes.len() / 2u64 + 4u64)
+    if bytes.is_empty() { return out }
+    let (cpts, clss, boffs) = decode_stream(bytes)
+    let nc: u64 = cpts.len()
+    let pos: u64 = 0u64
+    while pos < nc {
+        let start_pos: u64 = pos
+        let cpt: u32 = cpts[pos]
+        let cls: u8 = clss[pos]
+
+        let clen: u64 = match_contraction_len(cpts.view_of(), pos, true)
+        if clen > 0u64 {
+            pos += clen
+            out.push(ByteRange { start: boffs[start_pos], end: boffs[pos] })
+            continue
+        }
+        if cpt != 13u32 && cpt != 10u32 && cls != UCLS_NUMBER {
+            let next_is_letter: bool = (pos + 1u64 < nc) && (clss[pos + 1u64] == UCLS_LETTER)
+            if cls == UCLS_LETTER || next_is_letter {
+                pos += 1u64
+                while pos < nc && clss[pos] == UCLS_LETTER { pos += 1u64 }
+                out.push(ByteRange { start: boffs[start_pos], end: boffs[pos] })
+                continue
+            }
+        }
+        if cls == UCLS_NUMBER {
+            pos += 1u64
+            let dcount: u64 = 1u64
+            while pos < nc && dcount < max_digits && clss[pos] == UCLS_NUMBER {
+                pos += 1u64
+                dcount += 1u64
+            }
+            out.push(ByteRange { start: boffs[start_pos], end: boffs[pos] })
+            continue
+        }
+        let check_pos: u64 = if cpt == 32u32 { pos + 1u64 } else { pos }
+        if check_pos < nc && clss[check_pos] == UCLS_OTHER {
+            pos = check_pos
+            while pos < nc && clss[pos] == UCLS_OTHER { pos += 1u64 }
+            while pos < nc && (cpts[pos] == 13u32 || cpts[pos] == 10u32) { pos += 1u64 }
+            out.push(ByteRange { start: boffs[start_pos], end: boffs[pos] })
+            continue
+        }
+        let n_ws: u64 = 0u64
+        let last_nl_end: u64 = 0u64
+        while pos + n_ws < nc && clss[pos + n_ws] == UCLS_WHITESPACE {
+            let c2: u32 = cpts[pos + n_ws]
+            if c2 == 13u32 || c2 == 10u32 { last_nl_end = pos + n_ws + 1u64 }
+            n_ws += 1u64
+        }
+        if last_nl_end > 0u64 {
+            pos = last_nl_end
+        } else if n_ws > 1u64 && pos + n_ws < nc {
+            pos += n_ws - 1u64
+        } else {
+            pos += if n_ws > 0u64 { n_ws } else { 1u64 }
+        }
+        out.push(ByteRange { start: boffs[start_pos], end: boffs[pos] })
+    }
+    out
+}
+
+priv fn split_gpt2(bytes: [u8]) -> Vec<ByteRange> {
+    let out: Vec<ByteRange> = Vec.with_capacity(bytes.len() / 2u64 + 4u64)
+    if bytes.is_empty() { return out }
+    let (cpts, clss, boffs) = decode_stream(bytes)
+    let nc: u64 = cpts.len()
+    let pos: u64 = 0u64
+    while pos < nc {
+        let start_pos: u64 = pos
+        let cpt: u32 = cpts[pos]
+        let clen: u64 = match_contraction_len(cpts.view_of(), pos, false)
+        if clen > 0u64 {
+            pos += clen
+            out.push(ByteRange { start: boffs[start_pos], end: boffs[pos] })
+            continue
+        }
+        let check_pos: u64 = if cpt == 32u32 && pos + 1u64 < nc { pos + 1u64 } else { pos }
+        let target_cls: u8 = clss[check_pos]
+        if target_cls == UCLS_LETTER || target_cls == UCLS_NUMBER || target_cls == UCLS_OTHER {
+            pos = check_pos + 1u64
+            while pos < nc && clss[pos] == target_cls { pos += 1u64 }
+            out.push(ByteRange { start: boffs[start_pos], end: boffs[pos] })
+            continue
+        }
+        let n_ws: u64 = 0u64
+        while pos + n_ws < nc && clss[pos + n_ws] == UCLS_WHITESPACE { n_ws += 1u64 }
+        if n_ws > 1u64 && pos + n_ws < nc {
+            pos += n_ws - 1u64
+        } else {
+            pos += if n_ws > 0u64 { n_ws } else { 1u64 }
+        }
+        out.push(ByteRange { start: boffs[start_pos], end: boffs[pos] })
+    }
+    out
+}
+
+/// Splits `bytes` into pre-tokenized byte spans according to `kind`.
+pub fn pretokenize_ranges(kind: PretokKind, bytes: [u8]) -> Vec<ByteRange> {
+    match kind {
+        .Qwen2 => split_qwen_llama3(bytes, 1u64),
+        .Llama3 => split_qwen_llama3(bytes, 3u64),
+        .Gpt2 => split_gpt2(bytes),
+        .Arix => split_arix(bytes),
+    }
+}
+
+/// Formats messages in ChatML format (`<|im_start|>{role}\n{content}<|im_end|>\n`).
+pub fn format_chatml(messages: [ChatMessage], add_generation_prompt: bool) -> str {
+    let out: str = ""
+    for i in 0..messages.len() {
+        out.push("<|im_start|>")
+        out.push(messages[i].role.as_str())
+        out.push("\n")
+        out.push(messages[i].content)
+        out.push("<|im_end|>\n")
+    }
+    if add_generation_prompt {
+        out.push("<|im_start|>assistant\n")
+    }
+    out
+}
+
+/// Formats messages in LLaMA-3 chat format (`<|begin_of_text|><|start_header_id|>...`).
+pub fn format_llama3_chat(messages: [ChatMessage], add_generation_prompt: bool) -> str {
+    let out: str = "<|begin_of_text|>"
+    for i in 0..messages.len() {
+        out.push("<|start_header_id|>")
+        out.push(messages[i].role.as_str())
+        out.push("<|end_header_id|>\n\n")
+        out.push(messages[i].content)
+        out.push("<|eot_id|>")
+    }
+    if add_generation_prompt {
+        out.push("<|start_header_id|>assistant<|end_header_id|>\n\n")
+    }
+    out
+}
+
+/// Formats messages in ARIX chat format (`<|{role}|>{content}<|end|>`).
+pub fn format_arix_chat(messages: [ChatMessage], add_generation_prompt: bool) -> str {
+    let out: str = ""
+    for i in 0..messages.len() {
+        out.push("<|")
+        out.push(messages[i].role.as_str())
+        out.push("|>")
+        out.push(messages[i].content)
+        out.push("<|end|>")
+    }
+    if add_generation_prompt {
+        out.push("<|assistant|>")
+    }
+    out
+}

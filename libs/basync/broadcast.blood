@@ -1,5 +1,5 @@
 /// Bounded ring-buffer multi-subscriber broadcast channel for SSE fan-out (`caps: []`).
-// blood-polyfill(0.0.28): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.29+ lands
+// blood-polyfill(0.0.30): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.31+ lands
 namespace basync
 
 /// Error returned when receiving from a `BroadcastRx<T>`.

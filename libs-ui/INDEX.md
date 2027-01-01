@@ -29,7 +29,7 @@ Guidelines for adding, updating, and extending reusable frontend/UI primitives u
    - Structural dividers use explicit opaque linear-light tokens (`alpha = 1.0`, e.g. `Palette.link` and `Palette.rim`) rather than low-alpha white hairlines.
    - Zero frames at rest: `FrameClock.next_wake_ns()` returns `.None` at rest so `ui.app.Runner.next` schedules `sh.at(...)` ONLY while `is_animating()` is true.
    - Always advance `FrameClock.advance(ev.time_ns)` BEFORE stamping animation or toast deadlines.
-   - Tag every Blood `0.0.28` workaround with `// blood-polyfill(0.0.28): <gap> -> retire when <upstream feature> lands` and register it in `../libs/POLYFILLS.md`.
+   - Tag every Blood `0.0.30` workaround with `// blood-polyfill(0.0.30): <gap> -> retire when <upstream feature> lands` and register it in `../libs/POLYFILLS.md`.
 
 ## Verification Gate
 

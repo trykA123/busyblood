@@ -295,7 +295,7 @@ priv fn compute_swap_used_pct(swap_total_kb: u64, swap_free_kb: u64) -> u32 {
     if pct > 100u64 { 100u32 } else { pct.to_u32() }
 }
 
-// blood-polyfill(0.0.28): linux_proc_psi_meminfo -> retire when std.sys host telemetry lands
+// blood-polyfill(0.0.30): linux_proc_psi_meminfo -> retire when std.sys host telemetry lands
 /// Parses Linux `/proc/meminfo` (fail-closed if any required key is missing, duplicated, or corrupt).
 pub fn parse_meminfo(text: str) -> MemSample fails { ParseError } {
     if text.trim().is_empty() {

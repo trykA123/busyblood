@@ -1,0 +1,515 @@
+/// Pure-Blood BPE tokenizers (`caps: []`, zero filesystem/FFI dependencies):
+/// 1. `ArixBpe`: `ARXBPE01` / `ARXBPE02` binary format with fail-closed CRC32C verification.
+/// 2. `ByteBpe`: GPT-2 / Qwen2 / LLaMA-3 byte-level BPE constructed from vocab/merges slices.
+namespace bbpe
+
+pub const ARIX_BOS_ID: u32 = 256u32
+pub const ARIX_EOS_ID: u32 = 257u32
+pub const ARIX_PAD_ID: u32 = 258u32
+pub const ARIX_SEP_ID: u32 = 259u32
+pub const ARIX_FIRST_MERGE_ID: u32 = 260u32
+pub const ARIX_MAX_TOKEN_BYTES: u64 = 4_096u64
+pub const ARIX_MAX_TOTAL_VOCAB_BYTES: u64 = 33_554_432u64
+pub const BBPE_MAX_VOCAB_SIZE: u64 = 1_048_576u64
+
+priv fn match_special_at(
+    bytes: [u8],
+    i: u64,
+    first_mask: [bool; 256],
+    order: [SpecialToken],
+) -> Option<(u32, u64)> {
+    let b: u8 = bytes[i]
+    if !first_mask[b.to_u64()] {
+        return .None
+    }
+    let n: u64 = bytes.len()
+    for si in 0..order.len() {
+        let pat: [u8] = order[si].text
+        if pat.len() > 0u64 && pat[0u64] == b && n - i >= pat.len()
+            && std.bytes.eq(bytes[i..i + pat.len()], pat) {
+            return .Some((order[si].id, pat.len()))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Part 1: ARXBPE01 / ARXBPE02 Binary BPE Tokenizer
+// ============================================================================
+
+/// Pure-Blood `ARXBPE01` / `ARXBPE02` deterministic byte-level BPE tokenizer.
+pub struct ArixBpe {
+    pub vocab_size: u32,
+    pub crc32c_stored: u32,
+    priv merge_ranks: Map<u64, u32>,
+    priv token_bytes: Vec<Vec<u8>>,
+    priv specials: Vec<SpecialToken>,
+    priv special_lookup: Map<str, u32>,
+    priv special_first_mask: [bool; 256],
+    priv special_match_order: Vec<SpecialToken>,
+    priv tail_start: u32,
+}
+
+/// Parses and fail-closed validates an `ARXBPE01` or `ARXBPE02` byte buffer.
+pub fn ArixBpe.from_bytes(raw: [u8]) -> ArixBpe fails { BpeError } {
+    if raw.len() < 20u64 {
+        fail BpeError.Truncated { what: "ARXBPE buffer shorter than 20 bytes" }
+    }
+    let is_v1: bool = std.bytes.eq(raw[0u64..8u64], b"ARXBPE01")
+    let is_v2: bool = std.bytes.eq(raw[0u64..8u64], b"ARXBPE02")
+    if !is_v1 && !is_v2 {
+        fail BpeError.BadMagic
+    }
+    let payload_len: u64 = raw.len() - 4u64
+    let stored_crc: u32 = std.bytes.load_u32_le(raw, payload_len)
+    if stored_crc != crc32c(raw[0u64..payload_len]) {
+        fail BpeError.ChecksumMismatch
+    }
+    let header_len: u64 = if is_v2 { 20u64 } else { 16u64 }
+    if payload_len < header_len {
+        fail BpeError.Truncated { what: "ARXBPE header" }
+    }
+    let vocab_size: u32 = std.bytes.load_u32_le(raw, 8u64)
+    let n_merges: u32 = std.bytes.load_u32_le(raw, 12u64)
+    let n_specials: u32 = if is_v2 { std.bytes.load_u32_le(raw, 16u64) } else { 0u32 }
+
+    let expected_vocab: u64 = ARIX_FIRST_MERGE_ID.to_u64() + n_merges.to_u64() + n_specials.to_u64()
+    if vocab_size.to_u64() != expected_vocab {
+        fail BpeError.InvalidFormat { reason: "vocab_size != 260 + n_merges + n_specials" }
+    }
+    if vocab_size.to_u64() > BBPE_MAX_VOCAB_SIZE {
+        fail BpeError.ExpansionLimit { what: "vocab_size exceeds BBPE_MAX_VOCAB_SIZE" }
+    }
+    let avail: u64 = payload_len - header_len
+    if n_merges.to_u64() > avail / 8u64 {
+        fail BpeError.Truncated { what: "merge table" }
+    }
+    let rem_for_specials: u64 = avail - n_merges.to_u64() * 8u64
+    if n_specials.to_u64() > rem_for_specials / 7u64 {
+        fail BpeError.Truncated { what: "special token table" }
+    }
+
+    let token_bytes: Vec<Vec<u8>> = Vec.with_capacity(vocab_size.to_u64())
+    for b in 0..256u64 {
+        let v: Vec<u8> = [b.to_u8()]
+        token_bytes.push(move v)
+    }
+    for _s in 256..260u64 {
+        token_bytes.push([])
+    }
+
+    let merge_ranks: Map<u64, u32> = Map.new()
+    let total_vocab_bytes: u64 = 256u64
+    let off: u64 = header_len
+    for mi in 0..n_merges.to_u64() {
+        let a: u32 = std.bytes.load_u32_le(raw, off)
+        let b: u32 = std.bytes.load_u32_le(raw, off + 4u64)
+        off += 8u64
+        let new_id: u32 = ARIX_FIRST_MERGE_ID + mi.to_u32()
+        if a >= new_id || b >= new_id {
+            fail BpeError.InvalidMerge { reason: "merge references out-of-range token id" }
+        }
+        if (a >= ARIX_BOS_ID && a < ARIX_FIRST_MERGE_ID) || (b >= ARIX_BOS_ID && b < ARIX_FIRST_MERGE_ID) {
+            fail BpeError.InvalidMerge { reason: "merge references reserved token 256..259" }
+        }
+        let key: u64 = pair_key(a, b)
+        if merge_ranks.contains(key) {
+            fail BpeError.InvalidMerge { reason: "duplicate merge pair" }
+        }
+        merge_ranks.insert(key, new_id)
+
+        let .Some(va) = token_bytes.get_view(a.to_u64()) else {
+            fail BpeError.InvalidMerge { reason: "missing left merge bytes" }
+        }
+        let .Some(vb) = token_bytes.get_view(b.to_u64()) else {
+            fail BpeError.InvalidMerge { reason: "missing right merge bytes" }
+        }
+        let la: u64 = va.len()
+        let lb: u64 = vb.len()
+        if la > ARIX_MAX_TOKEN_BYTES || lb > ARIX_MAX_TOKEN_BYTES - la {
+            fail BpeError.ExpansionLimit { what: "merge expansion exceeds ARIX_MAX_TOKEN_BYTES" }
+        }
+        let merged_len: u64 = la + lb
+        if merged_len > ARIX_MAX_TOTAL_VOCAB_BYTES - total_vocab_bytes {
+            fail BpeError.ExpansionLimit { what: "vocab exceeds ARIX_MAX_TOTAL_VOCAB_BYTES" }
+        }
+        total_vocab_bytes += merged_len
+        let combined: Vec<u8> = Vec.with_capacity(merged_len)
+        for bi in 0..la { combined.push(va[bi]) }
+        for bi in 0..lb { combined.push(vb[bi]) }
+        token_bytes.push(move combined)
+    }
+
+    let tail_start: u32 = ARIX_FIRST_MERGE_ID + n_merges
+    let specials: Vec<SpecialToken> = Vec.with_capacity(n_specials.to_u64())
+    let special_lookup: Map<str, u32> = Map.new()
+    let special_first_mask: [bool; 256] = [false; 256]
+    let match_order: Vec<SpecialToken> = Vec.with_capacity(n_specials.to_u64())
+
+    for si in 0..n_specials.to_u64() {
+        if payload_len - off < 6u64 {
+            fail BpeError.Truncated { what: "special token header" }
+        }
+        let id: u32 = std.bytes.load_u32_le(raw, off)
+        let blen: u64 = std.bytes.load_u16_le(raw, off + 4u64).to_u64()
+        off += 6u64
+        if blen == 0u64 || blen > payload_len - off {
+            fail BpeError.InvalidSpecial { reason: "invalid special token payload length" }
+        }
+        if id != tail_start + si.to_u32() {
+            fail BpeError.InvalidSpecial { reason: "non-contiguous tail special token id" }
+        }
+        let tag: str = std.text.from_utf8_slice(raw[off..off + blen]) catch {
+            std.Malformed { .. } => fail BpeError.InvalidUtf8,
+        }
+        off += blen
+        if special_lookup.contains(tag.clone()) {
+            fail BpeError.DuplicateToken { token: tag }
+        }
+        special_first_mask[tag.byte(0u64).to_u64()] = true
+        special_lookup.insert(tag.clone(), id)
+        specials.push(SpecialToken { id, text: tag.clone() })
+        match_order.push(SpecialToken { id, text: move tag })
+        token_bytes.push([])
+    }
+    if off != payload_len {
+        fail BpeError.InvalidFormat { reason: "trailing unparsed bytes before CRC32C" }
+    }
+    match_order.sort_by { a, b => cmp_special_desc(a, b) }
+
+    ArixBpe {
+        vocab_size,
+        crc32c_stored: stored_crc,
+        merge_ranks: move merge_ranks,
+        token_bytes: move token_bytes,
+        specials: move specials,
+        special_lookup: move special_lookup,
+        special_first_mask,
+        special_match_order: move match_order,
+        tail_start,
+    }
+}
+
+pub fn ArixBpe.special_id(bpe: ArixBpe, tag: str) -> Option<u32> {
+    bpe.special_lookup.lookup(tag)
+}
+
+pub fn ArixBpe.special_count(bpe: ArixBpe) -> u64 {
+    bpe.specials.len()
+}
+
+/// Encodes raw bytes using ARIX byte-level pre-tokenization and BPE merges.
+pub fn ArixBpe.encode(bpe: ArixBpe, bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(bytes.len() / 2u64 + 8u64)
+    let spans: Vec<ByteRange> = pretokenize_ranges(.Arix, bytes)
+    let empty_out: Map<u64, u32> = Map.new()
+    for si in 0..spans.len() {
+        let sp: ByteRange = spans[si]
+        let toks: Vec<u32> = Vec.with_capacity(sp.end - sp.start)
+        for bi in sp.start..sp.end { toks.push(bytes[bi].to_u32()) }
+        apply_bpe_merges(mut toks, bpe.merge_ranks, empty_out, mut out)
+    }
+    out
+}
+
+/// Encodes raw bytes with longest-match-first recognition of `ARXBPE02` special tokens.
+pub fn ArixBpe.encode_with_specials(bpe: ArixBpe, bytes: [u8]) -> Vec<u32> {
+    if bpe.special_match_order.is_empty() {
+        return bpe.encode(bytes)
+    }
+    let out: Vec<u32> = Vec.with_capacity(bytes.len() / 2u64 + 8u64)
+    let plain_start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i < n {
+        if match_special_at(bytes, i, bpe.special_first_mask, bpe.special_match_order.view_of()) is .Some((id, plen)) {
+            if i > plain_start {
+                let sub: Vec<u32> = bpe.encode(bytes[plain_start..i])
+                for k in 0..sub.len() { out.push(sub[k]) }
+            }
+            out.push(id)
+            i += plen
+            plain_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if plain_start < n {
+        let sub: Vec<u32> = bpe.encode(bytes[plain_start..n])
+        for k in 0..sub.len() { out.push(sub[k]) }
+    }
+    out
+}
+
+/// Decodes token IDs back to exact bytes (special tokens expand to empty).
+pub fn ArixBpe.decode(bpe: ArixBpe, ids: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ids.len() * 2u64)
+    for i in 0..ids.len() {
+        if bpe.token_bytes.get_view(ids[i].to_u64()) is .Some(tb) {
+            for j in 0..tb.len() { out.push(tb[j]) }
+        }
+    }
+    out
+}
+
+/// Decodes token IDs to bytes, emitting UTF-8 text for registered tail special tokens.
+pub fn ArixBpe.decode_with_specials(bpe: ArixBpe, ids: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ids.len() * 2u64)
+    let ts: u64 = bpe.tail_start.to_u64()
+    for i in 0..ids.len() {
+        let idx: u64 = ids[i].to_u64()
+        if idx >= ts {
+            if bpe.specials.get_view(idx - ts) is .Some(sp) {
+                let sb: [u8] = sp.text
+                for j in 0..sb.len() { out.push(sb[j]) }
+            }
+        } else if bpe.token_bytes.get_view(idx) is .Some(tb) {
+            for j in 0..tb.len() { out.push(tb[j]) }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Part 2: GPT-2 / Qwen2 / LLaMA-3 Byte-Level BPE Tokenizer
+// ============================================================================
+
+/// Configuration for constructing a `ByteBpe` from vocab and merge slices.
+@derive(Copy, Eq, Show)
+pub struct ByteBpeOptions {
+    pub pretok: PretokKind,
+    pub bos_id: Option<u32>,
+    pub eos_id: Option<u32>,
+    pub pad_id: Option<u32>,
+}
+
+/// Pure-Blood GPT-2 / Qwen2 / LLaMA-3 byte-level BPE tokenizer.
+pub struct ByteBpe {
+    pub vocab_size: u32,
+    pub pretok: PretokKind,
+    pub bos_id: Option<u32>,
+    pub eos_id: Option<u32>,
+    pub pad_id: Option<u32>,
+    pub tokens: Vec<str>,
+    priv token_to_id: Map<str, u32>,
+    priv byte_to_tok: [u32; 256],
+    priv merge_rank: Map<u64, u32>,
+    priv merge_out: Map<u64, u32>,
+    priv cp_to_byte: Map<u32, u8>,
+    priv is_special: Vec<bool>,
+    priv special_first_mask: [bool; 256],
+    priv special_match_order: Vec<SpecialToken>,
+}
+
+/// Constructs and fail-closed validates a `ByteBpe` from vocab strings, `"a b"` merge strings,
+/// and optional GGUF `token_types` (`3 = CONTROL`, `4 = USER_DEFINED`; pass `[]` if unused).
+pub fn ByteBpe.from_vocab_merges(
+    tokens: [str],
+    merges: [str],
+    token_types: [i32],
+    opts: ByteBpeOptions,
+) -> ByteBpe fails { BpeError } {
+    if tokens.is_empty() {
+        fail BpeError.EmptyVocab
+    }
+    if tokens.len() > BBPE_MAX_VOCAB_SIZE {
+        fail BpeError.ExpansionLimit { what: "vocab_size exceeds BBPE_MAX_VOCAB_SIZE" }
+    }
+    if !token_types.is_empty() && token_types.len() != tokens.len() {
+        fail BpeError.InvalidFormat { reason: "token_types length != tokens length" }
+    }
+
+    let owned_tokens: Vec<str> = Vec.with_capacity(tokens.len())
+    let is_special_vec: Vec<bool> = Vec.with_capacity(tokens.len())
+    let token_to_id: Map<str, u32> = Map.new()
+    let special_first_mask: [bool; 256] = [false; 256]
+    let special_order: Vec<SpecialToken> = []
+
+    for i in 0..tokens.len() {
+        let ts: str = tokens[i].clone()
+        let id: u32 = i.to_u32()
+        if token_to_id.contains(ts.clone()) {
+            fail BpeError.DuplicateToken { token: ts }
+        }
+        token_to_id.insert(ts.clone(), id)
+        owned_tokens.push(ts.clone())
+
+        let is_special: bool = if !token_types.is_empty() {
+            token_types[i] == 3 || token_types[i] == 4
+        } else {
+            false
+        }
+        is_special_vec.push(is_special)
+        if is_special && !ts.is_empty() {
+            special_first_mask[ts.byte(0u64).to_u64()] = true
+            special_order.push(SpecialToken { id, text: move ts })
+        }
+    }
+    special_order.sort_by { a, b => cmp_special_desc(a, b) }
+
+    let b2cp: [u32; 256] = gpt2_byte_to_cp()
+    let cp_to_byte: Map<u32, u8> = Map.new()
+    let byte_to_tok: [u32; 256] = [0u32; 256]
+    for b in 0..256u64 {
+        let cp: u32 = b2cp[b]
+        cp_to_byte.insert(cp, b.to_u8())
+        let .Some(tid) = token_to_id.lookup(cp_to_utf8_str(cp)) else {
+            fail BpeError.InvalidFormat { reason: "vocab missing required GPT-2 byte token" }
+        }
+        byte_to_tok[b] = tid
+    }
+
+    let merge_rank: Map<u64, u32> = Map.new()
+    let merge_out: Map<u64, u32> = Map.new()
+    for mi in 0..merges.len() {
+        let mbytes: [u8] = merges[mi]
+        let sp: u64 = 0u64
+        let sp_count: u64 = 0u64
+        for bi in 0..mbytes.len() {
+            if mbytes[bi] == 32u8 {
+                if sp_count == 0u64 { sp = bi }
+                sp_count += 1u64
+            }
+        }
+        if sp_count != 1u64 || sp == 0u64 || sp + 1u64 >= mbytes.len() {
+            fail BpeError.InvalidMerge { reason: "merge must have exactly one space separator" }
+        }
+        let left: str = std.text.from_utf8_slice(mbytes[0u64..sp]) catch {
+            std.Malformed { .. } => fail BpeError.InvalidUtf8,
+        }
+        let right: str = std.text.from_utf8_slice(mbytes[sp + 1u64..mbytes.len()]) catch {
+            std.Malformed { .. } => fail BpeError.InvalidUtf8,
+        }
+        let .Some(id_a) = token_to_id.lookup(left.clone()) else {
+            fail BpeError.InvalidMerge { reason: "merge left token absent from vocab" }
+        }
+        let .Some(id_b) = token_to_id.lookup(right.clone()) else {
+            fail BpeError.InvalidMerge { reason: "merge right token absent from vocab" }
+        }
+        let merged_s: str = left
+        merged_s.push(right)
+        let .Some(id_m) = token_to_id.lookup(merged_s) else {
+            fail BpeError.InvalidMerge { reason: "merged token absent from vocab" }
+        }
+        let key: u64 = pair_key(id_a, id_b)
+        if !merge_rank.contains(key) {
+            merge_rank.insert(key, mi.to_u32())
+            merge_out.insert(key, id_m)
+        }
+    }
+
+    ByteBpe {
+        vocab_size: owned_tokens.len().to_u32(),
+        pretok: opts.pretok,
+        bos_id: opts.bos_id,
+        eos_id: opts.eos_id,
+        pad_id: opts.pad_id,
+        tokens: move owned_tokens,
+        token_to_id: move token_to_id,
+        byte_to_tok,
+        merge_rank: move merge_rank,
+        merge_out: move merge_out,
+        cp_to_byte: move cp_to_byte,
+        is_special: move is_special_vec,
+        special_first_mask,
+        special_match_order: move special_order,
+    }
+}
+
+pub fn ByteBpe.token_id(bpe: ByteBpe, tok: str) -> Option<u32> {
+    bpe.token_to_id.lookup(tok)
+}
+
+pub fn ByteBpe.special_count(bpe: ByteBpe) -> u64 {
+    bpe.special_match_order.len()
+}
+
+priv fn byte_bpe_encode_bytes(bpe: ByteBpe, bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(bytes.len() / 2u64 + 8u64)
+    let spans: Vec<ByteRange> = pretokenize_ranges(bpe.pretok, bytes)
+    for si in 0..spans.len() {
+        let sp: ByteRange = spans[si]
+        let toks: Vec<u32> = Vec.with_capacity(sp.end - sp.start)
+        for bi in sp.start..sp.end {
+            toks.push(bpe.byte_to_tok[bytes[bi].to_u64()])
+        }
+        apply_bpe_merges(mut toks, bpe.merge_rank, bpe.merge_out, mut out)
+    }
+    out
+}
+
+/// Encodes plain text using the configured pre-tokenizer and byte-level BPE merges.
+pub fn ByteBpe.encode(bpe: ByteBpe, text: str) -> Vec<u32> {
+    let bytes: [u8] = text
+    byte_bpe_encode_bytes(bpe, bytes)
+}
+
+/// Encodes raw bytes (preserving arbitrary non-UTF-8 byte sequences) without special tokens.
+pub fn ByteBpe.encode_bytes(bpe: ByteBpe, bytes: [u8]) -> Vec<u32> {
+    byte_bpe_encode_bytes(bpe, bytes)
+}
+
+/// Encodes text with longest-match-first recognition of control/user-defined special tokens.
+pub fn ByteBpe.encode_with_specials(bpe: ByteBpe, text: str) -> Vec<u32> {
+    if bpe.special_match_order.is_empty() {
+        return bpe.encode(text)
+    }
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let out: Vec<u32> = Vec.with_capacity(n / 2u64 + 8u64)
+    let plain_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if match_special_at(bytes, i, bpe.special_first_mask, bpe.special_match_order.view_of()) is .Some((id, plen)) {
+            if i > plain_start {
+                let sub: Vec<u32> = byte_bpe_encode_bytes(bpe, bytes[plain_start..i])
+                for k in 0..sub.len() { out.push(sub[k]) }
+            }
+            out.push(id)
+            i += plen
+            plain_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if plain_start < n {
+        let sub: Vec<u32> = byte_bpe_encode_bytes(bpe, bytes[plain_start..n])
+        for k in 0..sub.len() { out.push(sub[k]) }
+    }
+    out
+}
+
+/// Decodes token IDs back to exact raw bytes (inverting GPT-2 byte-to-Unicode mapping).
+pub fn ByteBpe.decode_bytes(bpe: ByteBpe, ids: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ids.len() * 3u64)
+    for i in 0..ids.len() {
+        let tid: u64 = ids[i].to_u64()
+        let .Some(tv) = bpe.tokens.get_view(tid) else { continue }
+        let ts: str = tv.to_owned()
+        if tid < bpe.is_special.len() && bpe.is_special[tid] {
+            let raw_s: [u8] = ts
+            for bi in 0..raw_s.len() { out.push(raw_s[bi]) }
+            continue
+        }
+        let pos: u64 = 0u64
+        while pos < ts.len() {
+            let dec: std.text.Decoded = std.text.decode_char(ts, pos)
+            let next_pos: u64 = pos + dec.len
+            if bpe.cp_to_byte.lookup(dec.c) is .Some(raw_b) {
+                out.push(raw_b)
+            } else {
+                let raw_s: [u8] = ts
+                for bi in pos..next_pos { out.push(raw_s[bi]) }
+            }
+            pos = next_pos
+        }
+    }
+    out
+}
+
+/// Decodes token IDs into a strict UTF-8 string, failing closed on invalid UTF-8 bytes.
+pub fn ByteBpe.decode(bpe: ByteBpe, ids: [u32]) -> str fails { BpeError } {
+    std.text.from_utf8(bpe.decode_bytes(ids)) catch {
+        std.Malformed { .. } => fail BpeError.InvalidUtf8,
+    }
+}

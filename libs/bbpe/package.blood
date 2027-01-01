@@ -1,0 +1,8 @@
+/// bbpe: pure Blood byte-level BPE tokenizer (GPT-2/Qwen2/LLaMA-3 pre-tokenizers, ARXBPE01/02 binary format, special tokens, and chat-template helpers).
+Package {
+    name: "bbpe"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+}

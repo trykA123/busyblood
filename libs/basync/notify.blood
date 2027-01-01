@@ -1,5 +1,5 @@
 /// Tokio-style multi-fire wakeup primitive with stored-permit semantics (`caps: []`).
-// blood-polyfill(0.0.28): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.29+ lands
+// blood-polyfill(0.0.30): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.31+ lands
 namespace basync
 
 /// Internal mutex-guarded state for `Notify`.

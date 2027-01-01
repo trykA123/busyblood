@@ -1,7 +1,7 @@
 /// Pure Blood RFC 2104 HMAC-SHA256 streaming authenticator and constant-time equality.
 namespace bcrypto
 
-// blood-polyfill(0.0.28): audited_local_sha256_hmac -> evaluate graduation when std.crypto completes security audit
+// blood-polyfill(0.0.30): audited_local_sha256_hmac -> evaluate graduation when std.crypto completes security audit
 
 priv const HMAC_BLOCK_SIZE: u64 = 64u64
 

@@ -2,7 +2,7 @@
 /// bare control characters, leading zeros, and trailing content under explicit resource caps.
 namespace bjson
 
-// blood-polyfill(0.0.28): rfc8259_strict_dup_keys -> retire when std.json adds strict duplicate-key rejection
+// blood-polyfill(0.0.30): rfc8259_strict_dup_keys -> retire when std.json adds strict duplicate-key rejection
 
 /// Maximum nested container depth accepted by `validate_no_duplicate_keys`.
 pub const MAX_STRICT_JSON_DEPTH: u64 = STRICT_DEFAULT_MAX_DEPTH

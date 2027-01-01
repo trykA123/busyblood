@@ -247,7 +247,7 @@ priv fn extract_service_slots(
             },
             .None => {
                 let tag: u8 = if scalar_key_is_raw_str(doc, src, true, k_id) {
-                    classify_service_key(doc.as_bytes_with(src, k_id))
+                    classify_service_key(doc.as_bytes_with(src, k_id) ?? [])
                 } else {
                     let ks = yaml_key_to_str(doc, src, true, k_id, mut ctx, depth + 1)?
                     let kb: [u8] = ks
@@ -1068,7 +1068,7 @@ pub fn doc_services_bytes_budget(
 ) -> std.bytes.Bytes fails { yaml.Error, QueryError, bcore.StreamLimitError } {
     let scratch = yaml.ParseScratch.new()
     let doc = yaml.Doc.new()
-    yaml.Doc.parse_all_view_into(input, mut scratch, mut doc)?
+    yaml.Doc.parse_view_into(mut doc, input, mut scratch, yaml.Options { documents: .Stream })?
 
     let doc_count = doc.doc_count()
     let node_count = doc.node_count()

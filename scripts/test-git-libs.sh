@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# End-to-end regression test proving all 20 busyblood libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, bproxy, bhttp_mw, bpinyin, bthumbhash, btest)
+# End-to-end regression test proving all 22 busyblood libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, bproxy, bhttp_mw, bpinyin, bthumbhash, bmodel, bbpe, btest)
 # lock, type-check, lint (0 findings), and pass tests when imported as external `.Git` dependencies.
 #
 # Usage:
@@ -63,7 +63,7 @@ CONSUMER="$TMP_WORK/consumer"
 mkdir -p "$CONSUMER"
 
 cat > "$CONSUMER/package.blood" <<EOF
-/// Standalone external .Git consumer regression package for all 20 busyblood libraries.
+/// Standalone external .Git consumer regression package for all 22 busyblood libraries.
 Package {
     name: "consumer"
     src: "."
@@ -90,6 +90,8 @@ Package {
         Dep { name: "bhttp_mw", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bhttp_mw" }, caps: [] }
         Dep { name: "bpinyin", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bpinyin" }, caps: [] }
         Dep { name: "bthumbhash", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bthumbhash" }, caps: [] }
+        Dep { name: "bmodel", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bmodel" }, caps: [] }
+        Dep { name: "bbpe", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bbpe" }, caps: [] }
     ]
     test_deps: [
         Dep { name: "btest", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/btest" }, caps: [] }
@@ -98,7 +100,7 @@ Package {
 EOF
 
 cat > "$CONSUMER/main.blood" <<'EOF'
-/// External consumer exercising all 15 runtime busyblood libraries via .Git dependencies.
+/// External consumer exercising all 21 runtime busyblood libraries via .Git dependencies.
 namespace consumer
 
 /// Verifies version formatting, JSON strict/canonical encoding, bcrypto, bstats, bsched, bseed, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, and stdout writing.
@@ -140,13 +142,15 @@ pub fn main() -> u8 {
         let mw_ok = bhttp_mw.accepts_gzip("gzip, deflate") && !bhttp_mw.accepts_gzip("gzip;q=0")
         let py_ok = bpinyin.to_pinyin_initials("星际穿越") == "xjcy"
         let th_ok = bthumbhash.Orientation.Rotate90.swaps_dimensions()
+        let model_ok = bmodel.ggml_row_bytes(bmodel.GGML_Q4_0, 32u64) == .Some(18u64)
+        let bpe_ok = bbpe.crc32c(b"123456789") == 0xE306_9283u32
         let key_ok = try {
             let _ = bseed.random_sip_key()?
             true
         } catch {
             std.os.Errno { .. } => false,
         }
-        if !key_ok || err_line.is_empty() || !strict_ok || !crypto_ok || !stats_ok || !(bkt is .Heavy) || nbnc != 1 || !lang_ok || !async_ok || !spring_ok || !html_ok || !url_ok || !net_ok || !ab_ok || !proxy_ok || !mw_ok || !py_ok || !th_ok {
+        if !key_ok || err_line.is_empty() || !strict_ok || !crypto_ok || !stats_ok || !(bkt is .Heavy) || nbnc != 1 || !lang_ok || !async_ok || !spring_ok || !html_ok || !url_ok || !net_ok || !ab_ok || !proxy_ok || !mw_ok || !py_ok || !th_ok || !model_ok || !bpe_ok {
             return 1u8
         }
         bio.write_stdout("consumer", ver)
@@ -155,10 +159,10 @@ pub fn main() -> u8 {
 EOF
 
 cat > "$CONSUMER/consumer_tests.blood" <<'EOF'
-/// Integration tests exercising all 16 .Git-imported libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, btest).
+/// Integration tests exercising all 22 .Git-imported libraries (bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, bproxy, bhttp_mw, bpinyin, bthumbhash, bmodel, bbpe, btest).
 namespace consumer
 
-test "external .Git imports work across all 16 busyblood libraries" {
+test "external .Git imports work across all 22 busyblood libraries" {
     assert bcore.cpu_arch_name(.Some(.X86_64)) == "x86_64"
     assert bcore.cpu_arch_name(.Some(.Aarch64)) == "aarch64"
     assert bcore.cpu_arch_name(.None) == "unknown"
@@ -251,6 +255,10 @@ test "external .Git imports work across all 16 busyblood libraries" {
     assert bpinyin.search_fold("Amélie") == "amelie"
     assert bthumbhash.Orientation.from_u16(6u16) == .Some(.Rotate90)
     assert bthumbhash.rgba_to_thumb_hash(0u32, 1u32, []) == .Err(.InvalidDimensions)
+    assert bmodel.ggml_block_layout(bmodel.GGML_Q8_0) == .Some(bmodel.GgmlBlockLayout { elements: 32u64, bytes: 34u64 })
+    assert bmodel.f16_to_f32(bmodel.f32_to_f16(1.5f32)) == 1.5f32
+    assert bbpe.unicode_qwen2_class(65u32) == bbpe.UCLS_LETTER
+    assert bbpe.crc32c(b"123456789") == 0xE306_9283u32
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/r/src")?
@@ -331,7 +339,7 @@ echo "test-git-libs: repo=$REPO rev=$REV"
 (
     cd "$CONSUMER"
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/consumer" blood pkg lock
-    for dep in bcore bjson bcrypto bstats bsched bseed bio blex bwalk basync bmotion bhtml burl bnet badblock bproxy bhttp_mw bpinyin bthumbhash btest; do
+    for dep in bcore bjson bcrypto bstats bsched bseed bio blex bwalk basync bmotion bhtml burl bnet badblock bproxy bhttp_mw bpinyin bthumbhash bmodel bbpe btest; do
         if ! grep -Fq "name: \"$dep\"" package.lock; then
             echo "FAIL [test-git-libs]: package.lock missing locked dep '$dep'" >&2
             exit 1
@@ -532,4 +540,53 @@ EOF
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bproxy-only" blood check
 )
 
-echo "test-git-libs: PASS (20/20 .Git deps + standalone bio, bstats, bnet, & bproxy transitive lock, check, lint=0, and test)"
+# Also verify standalone transitive resolution when importing only bmodel via .Git
+BMODEL_ONLY="$TMP_WORK/bmodel-only"
+mkdir -p "$BMODEL_ONLY"
+
+cat > "$BMODEL_ONLY/package.blood" <<EOF
+/// Transitive .Git consumer importing only bmodel (must lock bjson automatically).
+Package {
+    name: "bmodel_only"
+    src: "."
+    entry: "bmodel_only.main"
+    caps: []
+    deps: [
+        Dep { name: "bmodel", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bmodel" }, caps: [] }
+    ]
+}
+EOF
+
+cat > "$BMODEL_ONLY/main.blood" <<'EOF'
+/// Verifies bmodel works standalone via .Git without an explicit bjson dep.
+namespace bmodel_only
+
+/// Parses a minimal Safetensors header using only a direct bmodel .Git dependency.
+pub fn main() -> u8 {
+    let hdr = "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}"
+    let hb: [u8] = hdr
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u64_le(hb.len())
+    buf.push_bytes(hb)
+    buf.push_u32_le(0u32)
+    if (try bmodel.parse_safetensors_bytes(buf.view_of())) is .Ok(_) {
+        0u8
+    } else {
+        1u8
+    }
+}
+EOF
+
+(
+    cd "$BMODEL_ONLY"
+    BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bmodel-only" blood pkg lock
+    for dep in bmodel bjson; do
+        if ! grep -Fq "name: \"$dep\"" package.lock; then
+            echo "FAIL [test-git-libs]: bmodel-only package.lock missing transitive dep '$dep'" >&2
+            exit 1
+        fi
+    done
+    BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bmodel-only" blood check
+)
+
+echo "test-git-libs: PASS (22/22 .Git deps + standalone bio, bstats, bnet, bproxy, & bmodel transitive lock, check, lint=0, and test)"

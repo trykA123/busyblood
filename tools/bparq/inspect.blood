@@ -782,26 +782,26 @@ priv fn stats_from_full_scan(
         e => fail .Parquet { msg: format_parquet_error(e) }
     }
 
-    let min_opt: Option<str> = if leaf.is_unsigned && st.has_uint {
-        .Some(std.text.show<u64>(st.min_uint))
-    } else if st.has_int {
-        .Some(std.text.show<i64>(st.min_int))
-    } else if st.has_float {
-        .Some(std.text.show<f64>(st.min_float))
-    } else if st.has_bytes {
-        .Some(format_bytes_value(st.min_bytes.view_of()))
+    let min_opt: Option<str> = if leaf.is_unsigned && st.uint_bounds is .Some((mn, _)) {
+        .Some(std.text.show<u64>(mn))
+    } else if st.int_bounds is .Some((mn, _)) {
+        .Some(std.text.show<i64>(mn))
+    } else if st.float_bounds is .Some((mn, _)) {
+        .Some(std.text.show<f64>(mn))
+    } else if st.bytes_bounds is .Some((mn, _)) {
+        .Some(format_bytes_value(mn.view_of()))
     } else {
         .None
     }
 
-    let max_opt: Option<str> = if leaf.is_unsigned && st.has_uint {
-        .Some(std.text.show<u64>(st.max_uint))
-    } else if st.has_int {
-        .Some(std.text.show<i64>(st.max_int))
-    } else if st.has_float {
-        .Some(std.text.show<f64>(st.max_float))
-    } else if st.has_bytes {
-        .Some(format_bytes_value(st.max_bytes.view_of()))
+    let max_opt: Option<str> = if leaf.is_unsigned && st.uint_bounds is .Some((_, mx)) {
+        .Some(std.text.show<u64>(mx))
+    } else if st.int_bounds is .Some((_, mx)) {
+        .Some(std.text.show<i64>(mx))
+    } else if st.float_bounds is .Some((_, mx)) {
+        .Some(std.text.show<f64>(mx))
+    } else if st.bytes_bounds is .Some((_, mx)) {
+        .Some(format_bytes_value(mx.view_of()))
     } else {
         .None
     }
@@ -2073,6 +2073,10 @@ pub fn inspect_sum(
         let res = parquet.filter_sum_slice(data, meta, std_preds, sum_cols) catch {
             e => fail .Parquet { msg: format_parquet_error(e) }
         }
+        let (has_value, sum_str) = match res.sums[0] {
+            .Some(v) => (true, i128_to_str(v)),
+            .None => (false, "0"),
+        }
         return SumReport {
             file: file.clone(),
             column: leaf.name.clone(),
@@ -2082,8 +2086,8 @@ pub fn inspect_sum(
             predicates: move pred_strs,
             count: res.count,
             null_count: .None,
-            has_value: res.has_val[0],
-            sum: i128_to_str(res.sums[0]),
+            has_value,
+            sum: sum_str,
         }
     }
 

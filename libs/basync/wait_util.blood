@@ -1,5 +1,5 @@
 /// Shared wait-queue and cancellation helpers for basync coordination primitives (`caps: []`).
-// blood-polyfill(0.0.28): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.29+ lands
+// blood-polyfill(0.0.30): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.31+ lands
 namespace basync
 
 /// Outcome of a cancellable or timed wait on a coordination primitive.

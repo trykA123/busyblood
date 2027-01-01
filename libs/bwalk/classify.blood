@@ -19,7 +19,7 @@ pub const TEST_SUFFIXES: [str; 15] = [
     ".spec.tsx", ".spec.js", ".spec.jsx", "test.java", "test.kt",
 ]
 
-// blood-polyfill(0.0.28): slice_str_membership -> retire when std slice.contains lands
+// blood-polyfill(0.0.30): slice_str_membership -> retire when std slice.contains lands
 /// Returns true if `needle` matches any element of `items`.
 pub fn str_in_slice(needle: str, items: [str]) -> bool {
     for it in items {
@@ -30,7 +30,7 @@ pub fn str_in_slice(needle: str, items: [str]) -> bool {
     false
 }
 
-// blood-polyfill(0.0.28): ascii_lower_method -> retire when str.to_ascii_lowercase lands
+// blood-polyfill(0.0.30): ascii_lower_method -> retire when str.to_ascii_lowercase lands
 /// Converts ASCII uppercase letters in `s` to lowercase while preserving all other bytes.
 pub fn ascii_lower(s: str) -> str {
     std.text.ascii_lower_str(s)

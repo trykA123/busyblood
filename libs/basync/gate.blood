@@ -1,5 +1,5 @@
 /// Reusable pause/resume `Gate` and thread-safe lazy single-init `OnceCell<T>` (`caps: []`).
-// blood-polyfill(0.0.28): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.29+ lands
+// blood-polyfill(0.0.30): tokio-style coordination primitives & non-blocking poll reactor -> evaluate against upstream std.sync/std.async when Blood 0.0.31+ lands
 namespace basync
 
 /// Internal mutex-guarded state for `Gate`.

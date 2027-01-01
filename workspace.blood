@@ -1,6 +1,6 @@
-/// busyblood: 24 capability-confined native CLI tools (23 agent CLIs + busyblood) and 16 workspace libraries in pure Blood.
+/// busyblood: 24 capability-confined native CLI tools (23 agent CLIs + busyblood) and 22 workspace libraries in pure Blood.
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: ["libs/*", "tools/*"]
     grants: []
 }

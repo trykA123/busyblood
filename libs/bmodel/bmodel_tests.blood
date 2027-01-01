@@ -1,0 +1,299 @@
+/// Pure in-memory unit and malformed-input regression tests for `bmodel`.
+namespace bmodel
+
+priv fn approx_eq(a: f32, b: f32, tol: f64) -> bool {
+    std.f64.abs((a - b).to_f64()) <= tol
+}
+
+priv fn make_st(hdr_json: str, payload_len: u64) -> Vec<u8> {
+    let hb: [u8] = hdr_json
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u64_le(hb.len())
+    out.push_bytes(hb)
+    for _i in 0..payload_len { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    b.push_u64_le(sb.len())
+    b.push_bytes(sb)
+}
+
+priv fn make_gguf_hdr(ver: u32, n_tensors: u64, n_kv: u64) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(GGUF_MAGIC_LE)
+    b.push_u32_le(ver)
+    b.push_u64_le(n_tensors)
+    b.push_u64_le(n_kv)
+    b
+}
+
+priv fn pad_align(mut b: std.bytes.Bytes, align: u64) {
+    while (b.len() % align) != 0u64 {
+        b.push_byte(0u8)
+    }
+}
+
+priv fn make_gguf_v3_full() -> Vec<u8> {
+    let b = make_gguf_hdr(3u32, 2u64, 7u64)
+    push_gguf_str(mut b, "general.alignment"); b.push_u32_le(4u32); b.push_u32_le(64u32)
+    push_gguf_str(mut b, "general.architecture"); b.push_u32_le(8u32); push_gguf_str(mut b, "llama")
+    push_gguf_str(mut b, "flag.ok"); b.push_u32_le(7u32); b.push_byte(1u8)
+    push_gguf_str(mut b, "num.i32"); b.push_u32_le(5u32); b.push_u32_le((-42i32).to_u32())
+    push_gguf_str(mut b, "num.f32"); b.push_u32_le(6u32); b.push_u32_le((2.5f32).to_bits())
+    push_gguf_str(mut b, "arr.str"); b.push_u32_le(9u32); b.push_u32_le(8u32); b.push_u64_le(2u64)
+    push_gguf_str(mut b, "tok0"); push_gguf_str(mut b, "tok1")
+    push_gguf_str(mut b, "arr.bool"); b.push_u32_le(9u32); b.push_u32_le(7u32); b.push_u64_le(2u64)
+    b.push_byte(1u8); b.push_byte(0u8)
+
+    // Tensor 0: 2D F32 [dim=4, vocab=2] -> 32 B @ rel 0 (aligned to 64 -> next expected 64)
+    push_gguf_str(mut b, "token_embd.weight")
+    b.push_u32_le(2u32); b.push_u64_le(4u64); b.push_u64_le(2u64)
+    b.push_u32_le(GGML_F32); b.push_u64_le(0u64)
+
+    // Tensor 1: >63B PyTorch-style name, 1D Q4_0 [32] -> 18 B @ rel 64 (unpadded EOF OK)
+    let long_name: str = "blocks.0.attn.q_proj.very_long_diffusion_pytorch_layer_name_exceeding_63_bytes.weight"
+    push_gguf_str(mut b, long_name)
+    b.push_u32_le(1u32); b.push_u64_le(32u64)
+    b.push_u32_le(GGML_Q4_0); b.push_u64_le(64u64)
+
+    pad_align(mut b, 64u64)
+    // Row 0: [1, 2, 3, 4], Row 1: [5, 6, 7, 8]
+    for v in [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32] {
+        b.push_u32_le(v.to_bits())
+    }
+    pad_align(mut b, 64u64)
+    b.push_u16_le(f32_to_f16(1.0f32))
+    for _i in 0..16u64 { b.push_byte(0x98u8) } // lo=8->0, hi=9->+1
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "bmodel: GGUF v2 and v3 roundtrip with long names, arrays, and embedding gather" {
+    let raw = make_gguf_v3_full()
+    let meta = parse_gguf_bytes(raw.view_of())?
+    assert meta.version == 3u32
+    assert meta.alignment == 64u64
+    assert meta.kv_count == 7u64
+    assert meta.tensor_count == 2u64
+    assert meta.get_str("general.architecture") == .Some("llama")
+    assert meta.get_bool("flag.ok") == .Some(true)
+    assert meta.get_i32("num.i32") == .Some(-42i32)
+    assert meta.get_f32("num.f32") == .Some(2.5f32)
+    let .Some(sarr) = meta.read_str_array(raw.view_of(), "arr.str") else { assert false; return }
+    assert sarr.len() == 2u64 && sarr[0u64] == "tok0" && sarr[1u64] == "tok1"
+    let .Some(barr) = meta.read_bool_array(raw.view_of(), "arr.bool") else { assert false; return }
+    assert barr.len() == 2u64 && barr[0u64] && !barr[1u64]
+    let .Some(emb) = meta.gather_embeddings(raw.view_of(), "token_embd.weight", [1u32, 0u32]) else {
+        assert false; return
+    }
+    assert emb.len() == 8u64 && emb[0u64] == 5.0f32 && emb[4u64] == 1.0f32
+
+    // 3D tensor must be rejected by gather_embeddings (requires exact rank 2)
+    let b3 = make_gguf_hdr(3u32, 1u64, 0u64)
+    push_gguf_str(mut b3, "t3d")
+    b3.push_u32_le(3u32); b3.push_u64_le(2u64); b3.push_u64_le(2u64); b3.push_u64_le(2u64)
+    b3.push_u32_le(GGML_F32); b3.push_u64_le(0u64)
+    pad_align(mut b3, 32u64)
+    for _i in 0..32u64 { b3.push_byte(0u8) }
+    let raw3 = std.bytes.Bytes.into_vec(move b3)
+    let m3 = parse_gguf_bytes(raw3.view_of())?
+    assert m3.gather_embeddings(raw3.view_of(), "t3d", [0u32]).is_none()
+
+    // Valid GGUF v2 with n_kv == 0
+    let b2 = make_gguf_hdr(2u32, 0u64, 0u64)
+    let raw2 = std.bytes.Bytes.into_vec(move b2)
+    let m2 = parse_gguf_bytes(raw2.view_of())?
+    assert m2.version == 2u32 && m2.kv_count == 0u64 && m2.tensor_count == 0u64
+}
+
+priv fn assert_gguf_err(raw: [u8], want: GgufError) {
+    let got: Option<GgufError> = try {
+        let _ = parse_gguf_bytes(raw)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    assert got == .Some(want.clone())
+}
+
+priv fn assert_st_err(raw: [u8], want: SafeTensorError) {
+    let got: Option<SafeTensorError> = try {
+        let _ = parse_safetensors_bytes(raw)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    assert got == .Some(want.clone())
+}
+
+test "bmodel: GGUF parser fails closed on malformed headers, KVs, and tensors" {
+    assert_gguf_err([], .Truncated)
+    let bad_magic = make_gguf_hdr(3u32, 0u64, 0u64)
+    bad_magic.put_u32_le(0u64, 0xDEAD_BEEFu32)
+    assert_gguf_err(bad_magic.view_of(), .BadMagic)
+
+    assert_gguf_err(make_gguf_hdr(4u32, 0u64, 0u64).view_of(), .UnsupportedVersion { version: 4u32 })
+
+    let bad_al = make_gguf_hdr(3u32, 0u64, 1u64)
+    push_gguf_str(mut bad_al, "general.alignment"); bad_al.push_u32_le(4u32); bad_al.push_u32_le(48u32)
+    assert_gguf_err(bad_al.view_of(), .BadAlignment { alignment: 48u64 })
+
+    let bad_bool = make_gguf_hdr(3u32, 0u64, 1u64)
+    push_gguf_str(mut bad_bool, "b"); bad_bool.push_u32_le(7u32); bad_bool.push_byte(2u8)
+    assert_gguf_err(bad_bool.view_of(), .BadBool { value: 2u8 })
+
+    let dup_kv = make_gguf_hdr(3u32, 0u64, 2u64)
+    push_gguf_str(mut dup_kv, "k"); dup_kv.push_u32_le(4u32); dup_kv.push_u32_le(1u32)
+    push_gguf_str(mut dup_kv, "k"); dup_kv.push_u32_le(4u32); dup_kv.push_u32_le(2u32)
+    assert_gguf_err(dup_kv.view_of(), .DuplicateKey { key: "k" })
+
+    let bad_vty = make_gguf_hdr(3u32, 0u64, 1u64)
+    push_gguf_str(mut bad_vty, "x"); bad_vty.push_u32_le(99u32)
+    assert_gguf_err(bad_vty.view_of(), .BadValueType { tag: 99u32 })
+
+    // Duplicate tensor name
+    let dup_t = make_gguf_hdr(3u32, 2u64, 0u64)
+    push_gguf_str(mut dup_t, "dup"); dup_t.push_u32_le(1u32); dup_t.push_u64_le(8u64); dup_t.push_u32_le(0u32); dup_t.push_u64_le(0u64)
+    push_gguf_str(mut dup_t, "dup"); dup_t.push_u32_le(1u32); dup_t.push_u64_le(8u64); dup_t.push_u32_le(0u32); dup_t.push_u64_le(32u64)
+    assert_gguf_err(dup_t.view_of(), .DuplicateTensor { name: "dup" })
+
+    // Unknown GGML type tag
+    let unk_t = make_gguf_hdr(3u32, 1u64, 0u64)
+    push_gguf_str(mut unk_t, "t"); unk_t.push_u32_le(1u32); unk_t.push_u64_le(8u64); unk_t.push_u32_le(44u32); unk_t.push_u64_le(0u64)
+    assert_gguf_err(unk_t.view_of(), .UnknownGgmlType { elem_type: 44u32 })
+
+    // Dim overflow
+    let ovf_t = make_gguf_hdr(3u32, 1u64, 0u64)
+    push_gguf_str(mut ovf_t, "big"); ovf_t.push_u32_le(2u32); ovf_t.push_u64_le(0x1000_0000_0000u64); ovf_t.push_u64_le(0x1000_0000_0000u64); ovf_t.push_u32_le(0u32); ovf_t.push_u64_le(0u64)
+    assert_gguf_err(ovf_t.view_of(), .Overflow)
+
+    // Gap / misaligned tensor offset
+    let gap_t = make_gguf_hdr(3u32, 1u64, 0u64)
+    push_gguf_str(mut gap_t, "g"); gap_t.push_u32_le(1u32); gap_t.push_u64_le(8u64); gap_t.push_u32_le(0u32); gap_t.push_u64_le(32u64)
+    pad_align(mut gap_t, 32u64); for _i in 0..64u64 { gap_t.push_byte(0u8) }
+    assert_gguf_err(gap_t.view_of(), .BadTensor { reason: "non-contiguous or misaligned tensor offset" })
+
+    // Invalid n_dims (0 and 5) and zero dim
+    let zdim_n = make_gguf_hdr(3u32, 1u64, 0u64)
+    push_gguf_str(mut zdim_n, "z"); zdim_n.push_u32_le(0u32)
+    assert_gguf_err(zdim_n.view_of(), .BadTensor { reason: "n_dims must be in 1..=4" })
+
+    // Truncated payload
+    let trunc_t = make_gguf_hdr(3u32, 1u64, 0u64)
+    push_gguf_str(mut trunc_t, "t"); trunc_t.push_u32_le(1u32); trunc_t.push_u64_le(8u64); trunc_t.push_u32_le(0u32); trunc_t.push_u64_le(0u64)
+    pad_align(mut trunc_t, 32u64); for _i in 0..16u64 { trunc_t.push_byte(0u8) }
+    assert_gguf_err(trunc_t.view_of(), .Truncated)
+}
+
+test "bmodel: Safetensors roundtrip and malformed-header fail-closed checks" {
+    let ok_buf = make_st("{\"__metadata__\":{\"format\":\"pt\"},\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"e\":{\"dtype\":\"BF16\",\"shape\":[0,4],\"data_offsets\":[8,8]}}", 8u64)
+    let hdr = parse_safetensors_bytes(ok_buf.view_of())?
+    assert hdr.tensor_count() == 2u64
+    assert hdr.get_metadata("format") == .Some("pt")
+    let .Some(w) = hdr.find_tensor("w") else { assert false; return }
+    assert w.dtype == .F32 && w.byte_len == 8u64
+    let .Some(wb) = hdr.tensor_bytes(ok_buf.view_of(), w) else { assert false; return }
+    assert wb.len() == 8u64
+
+    assert_st_err([1u8, 2u8], .HeaderTooShort)
+    assert_st_err(make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"b\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[4,12]}}", 12u64).view_of(), .OverlappingOffsets)
+    assert_st_err(make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]}}", 12u64).view_of(), .PayloadGap)
+    assert_st_err(make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", 8u64).view_of(), .TrailingBytes)
+    assert_st_err(make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}", 8u64).view_of(), .MalformedJson)
+    assert_st_err(make_st("{\"a\":{\"dtype\":\"FP8\",\"shape\":[1],\"data_offsets\":[0,1]}}", 1u64).view_of(), .UnsupportedDType { dtype: "FP8" })
+    assert_st_err(make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,4]}}", 4u64).view_of(), .ShapeOverflow { name: "a" })
+    assert_st_err(make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[4611686018427387904,1],\"data_offsets\":[0,4]}}", 4u64).view_of(), .ShapeOverflow { name: "a" })
+    assert_st_err(make_st("{\"__metadata__\":{\"bad\":1}}", 0u64).view_of(), .InvalidMetadata)
+}
+
+test "bmodel: IEEE-754 F16/BF16 conversion and all 7 GGML quant dequantizers" {
+    let vals: [f32; 6] = [0.0f32, -1.5f32, 0.125f32, 3.25f32, -42.5f32, 65000.0f32]
+    for v in vals {
+        let h: u16 = f32_to_f16(v)
+        let back_h: f32 = f16_to_f32(h)
+        if std.f64.abs(v.to_f64()) < 100.0 {
+            assert approx_eq(v, back_h, 1.0e-3)
+        } else {
+            assert approx_eq(v, back_h, 32.0)
+        }
+        let bf: u16 = f32_to_bf16(v)
+        let back_bf: f32 = bf16_to_f32(bf)
+        if std.f64.abs(v.to_f64()) < 100.0 {
+            assert approx_eq(v, back_bf, 0.25)
+        }
+    }
+    // Subnormal F16, -0.0, +inf, NaN
+    assert f16_to_f32(0x8000u16).to_bits() == 0x8000_0000u32
+    assert f16_to_f32(0x7C00u16).to_bits() == 0x7F80_0000u32
+    assert f16_to_f32(0x0001u16) > 0.0f32
+    assert std.f32.is_nan(f16_to_f32(0x7E00u16))
+    assert std.f32.is_nan(bf16_to_f32(f32_to_bf16(std.f32.NAN)))
+
+    let dst32: Vec<f32> = Vec.filled(32u64, 0.0f32)
+    // Q4_0: d=0.5, byte 0xA3 -> lo=3-8=-5 (-2.5), hi=10-8=+2 (+1.0)
+    let q4_0: std.bytes.Bytes = std.bytes.Bytes.new()
+    q4_0.push_u16_le(f32_to_f16(0.5f32))
+    for _i in 0..16u64 { q4_0.push_byte(0xA3u8) }
+    assert dequantize_row_into(GGML_Q4_0, q4_0.view_of(), 0u64, 32u64, mut dst32.view_of_mut(), 0u64)
+    assert approx_eq(dst32[0u64], -2.5f32, 1.0e-5) && approx_eq(dst32[16u64], 1.0f32, 1.0e-5)
+
+    // Q5_0: d=1.0, qh=0x0001_0001 (high bit set for l=0 and l+16=16), byte 0=0x01 -> x0=17-16=1, x1=16-16=0
+    let q5_0: std.bytes.Bytes = std.bytes.Bytes.new()
+    q5_0.push_u16_le(f32_to_f16(1.0f32))
+    q5_0.push_u32_le(0x0001_0001u32)
+    q5_0.push_byte(0x01u8)
+    for _i in 1..16u64 { q5_0.push_byte(0x00u8) }
+    assert dequantize_row_into(GGML_Q5_0, q5_0.view_of(), 0u64, 32u64, mut dst32.view_of_mut(), 0u64)
+    assert approx_eq(dst32[0u64], 1.0f32, 1.0e-5) && approx_eq(dst32[16u64], 0.0f32, 1.0e-5) && approx_eq(dst32[1u64], -16.0f32, 1.0e-5)
+
+    // Q8_0: d=0.25, q[0]=-128 (0x80), q[1]=127 (0x7F)
+    let q8_0: std.bytes.Bytes = std.bytes.Bytes.new()
+    q8_0.push_u16_le(f32_to_f16(0.25f32))
+    q8_0.push_byte(0x80u8); q8_0.push_byte(0x7Fu8)
+    for _i in 2..32u64 { q8_0.push_byte(0u8) }
+    assert dequantize_row_into(GGML_Q8_0, q8_0.view_of(), 0u64, 32u64, mut dst32.view_of_mut(), 0u64)
+    assert approx_eq(dst32[0u64], -32.0f32, 1.0e-5) && approx_eq(dst32[1u64], 31.75f32, 1.0e-5)
+
+    let dst256: Vec<f32> = Vec.filled(256u64, 0.0f32)
+    // Q4_K: d=1, dmin=0.5, j=0 sc=2 mn=1, j=1 sc=3 mn=2, qs[0]=0x45 (lo=5 -> 9.5, hi=4 -> 11.0)
+    // Also exercise j=4 (high 2 bits from byte[4] and byte[8]): byte[4]=(1<<6)|2=66, byte[8]=(2<<6)|1=129, byte[12]=0x35
+    // -> j=4: sc = 5|(1<<4) = 21, mn = 3|(2<<4) = 35 -> qs[64]=0x02 -> 21*2 - 0.5*35 = 24.5
+    let q4k: Vec<u8> = Vec.filled(144u64, 0u8)
+    let h1: u16 = f32_to_f16(1.0f32); let h05: u16 = f32_to_f16(0.5f32)
+    q4k[0u64] = (h1 & 0xFFu16).to_u8(); q4k[1u64] = (h1 >> 8u16).to_u8()
+    q4k[2u64] = (h05 & 0xFFu16).to_u8(); q4k[3u64] = (h05 >> 8u16).to_u8()
+    q4k[4u64] = 66u8; q4k[5u64] = 3u8; q4k[8u64] = 129u8; q4k[9u64] = 2u8; q4k[12u64] = 0x35u8
+    q4k[16u64] = 0x45u8; q4k[80u64] = 0x02u8
+    assert dequantize_row_into(GGML_Q4_K, q4k.view_of(), 0u64, 256u64, mut dst256.view_of_mut(), 0u64)
+    assert approx_eq(dst256[0u64], 9.5f32, 1.0e-4) && approx_eq(dst256[32u64], 11.0f32, 1.0e-4)
+    assert approx_eq(dst256[128u64], 24.5f32, 1.0e-4)
+
+    // Q5_K: d=1, dmin=0, j=0 sc=1, qh[0]=0x01 (+16 to lo), qs[0]=0x03 -> 3+16=19
+    let q5k: Vec<u8> = Vec.filled(176u64, 0u8)
+    q5k[0u64] = (h1 & 0xFFu16).to_u8(); q5k[1u64] = (h1 >> 8u16).to_u8()
+    q5k[4u64] = 1u8; q5k[16u64] = 0x01u8; q5k[48u64] = 0x03u8
+    assert dequantize_row_into(GGML_Q5_K, q5k.view_of(), 0u64, 256u64, mut dst256.view_of_mut(), 0u64)
+    assert approx_eq(dst256[0u64], 19.0f32, 1.0e-4)
+
+    // Q6_K: d=1.0 at [208..210], scale[0]=-2 (0xFE) at [192], ql[0]=5, qh[0]=0x01 (+16) -> (21-32)*(-2) = +22
+    let q6k: Vec<u8> = Vec.filled(210u64, 0u8)
+    q6k[0u64] = 5u8; q6k[128u64] = 1u8; q6k[192u64] = 0xFEu8
+    q6k[208u64] = (h1 & 0xFFu16).to_u8(); q6k[209u64] = (h1 >> 8u16).to_u8()
+    assert dequantize_row_into(GGML_Q6_K, q6k.view_of(), 0u64, 256u64, mut dst256.view_of_mut(), 0u64)
+    assert approx_eq(dst256[0u64], 22.0f32, 1.0e-4)
+
+    // IQ4_XS: d=1.0, scales_h=0x0002 (ls high bits for ib32=0 = 2 -> 32), scales_l[0]=0x01 (lo=1 -> ls=33 -> dl=+1)
+    // qs[0] = 0xF0 -> lo=0 (-127), hi=15 (+113)
+    let iq4: Vec<u8> = Vec.filled(136u64, 0u8)
+    iq4[0u64] = (h1 & 0xFFu16).to_u8(); iq4[1u64] = (h1 >> 8u16).to_u8()
+    iq4[2u64] = 2u8; iq4[4u64] = 1u8; iq4[8u64] = 0xF0u8
+    assert dequantize_row_into(GGML_IQ4_XS, iq4.view_of(), 0u64, 256u64, mut dst256.view_of_mut(), 0u64)
+    assert approx_eq(dst256[0u64], -127.0f32, 1.0e-4) && approx_eq(dst256[16u64], 113.0f32, 1.0e-4)
+
+    // Fail-closed bounds and overflow checks
+    assert ggml_row_bytes(GGML_F32, 0x5000_0000_0000_0000u64).is_none()
+    assert !dequantize_row_into(GGML_Q4_0, q4_0.view_of(), 0u64, 30u64, mut dst32.view_of_mut(), 0u64)
+    assert !dequantize_row_into(999u32, q4_0.view_of(), 0u64, 32u64, mut dst32.view_of_mut(), 0u64)
+    assert gather_embedding_rows(GGML_F32, [], 0u64, 0x2000_0000_0000_0000u64, [0u32, 0u32]).is_none()
+}

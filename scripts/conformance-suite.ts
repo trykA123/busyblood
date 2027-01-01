@@ -374,7 +374,7 @@ for (const t of allTools) {
   const rj2 = run(t, ["--json", "--version"]);
   const jv = jsonOf(rj, `ver_json_${t}`);
   check(rv.rc === 0 && rv.out.startsWith(`${t} ${expectedVersion} `) && rV.rc === 0 && rV.out === rv.out, `ver_text_${t}`, rv.out);
-  check(rj.rc === 0 && rj2.rc === 0 && rj2.out === rj.out && jv?.name === t && jv?.version === expectedVersion && jv?.blood === "0.0.28" && jv?.impl === "blood" && (jv?.arch === "x86_64" || jv?.arch === "aarch64" || jv?.arch === "unknown"), `ver_json_${t}`, rj.out);
+  check(rj.rc === 0 && rj2.rc === 0 && rj2.out === rj.out && jv?.name === t && jv?.version === expectedVersion && jv?.blood === "0.0.30" && jv?.impl === "blood" && (jv?.arch === "x86_64" || jv?.arch === "aarch64" || jv?.arch === "unknown"), `ver_json_${t}`, rj.out);
   check(run(t, ["--version=foo", "--json"]).rc === 2 && run(t, ["--version", "--json=bad"]).rc === 2 && run(t, ["--max-bytes=abc", "--json"]).rc === 2, `flag_err_${t}`, "");
 }
 {
